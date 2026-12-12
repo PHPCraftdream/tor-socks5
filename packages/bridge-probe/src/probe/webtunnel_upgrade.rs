@@ -15,9 +15,12 @@ pub(crate) const MIN_WEBTUNNEL_TIMEOUT: Duration = Duration::from_secs(12);
 /// Largest response head we will read while looking for the status line.
 pub(crate) const WEBTUNNEL_HEAD_LIMIT: usize = 8 * 1024;
 
-#[derive(Debug)]
-enum UpgradeFailure {
-    Connection(String),
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpgradeFailure {
+    Connection {
+        reason: String,
+        network_unreachable: bool,
+    },
     Protocol(String),
 }
 
@@ -82,11 +85,18 @@ pub(crate) async fn webtunnel_upgrade_probe_observed(
         let mut last = "hostname resolved to no usable address".to_owned();
         let mut tried = Vec::with_capacity(addrs.len());
         let mut saw_protocol_failure = false;
+        let mut saw_network_unreachable = false;
+        let mut saw_other_connection_failure = false;
         for addr in addrs {
             tried.push(*addr);
             match webtunnel_upgrade_attempt(*addr, plan, per_addr_budget).await {
                 Ok(()) => return Ok(()),
-                Err(UpgradeFailure::Connection(reason)) => {
+                Err(UpgradeFailure::Connection {
+                    reason,
+                    network_unreachable,
+                }) => {
+                    saw_network_unreachable |= network_unreachable;
+                    saw_other_connection_failure |= !network_unreachable;
                     last = format!("{addr}: {reason}");
                 }
                 Err(UpgradeFailure::Protocol(reason)) => {
@@ -96,9 +106,14 @@ pub(crate) async fn webtunnel_upgrade_probe_observed(
             }
         }
         if saw_protocol_failure {
-            Err((last, Vec::new()))
+            Err((Outcome::Unreachable { reason: last }, Vec::new()))
         } else {
-            Err((last, tried))
+            Err(super::connection_failure_outcome(
+                last,
+                tried,
+                saw_network_unreachable,
+                saw_other_connection_failure,
+            ))
         }
     };
     match timeout(budget, attempt).await {
@@ -108,7 +123,7 @@ pub(crate) async fn webtunnel_upgrade_probe_observed(
             },
             Vec::new(),
         ),
-        Ok(Err((reason, failed))) => (Outcome::Unreachable { reason }, failed),
+        Ok(Err((outcome, failed))) => (outcome, failed),
         Err(_) => (
             Outcome::Unreachable {
                 reason: format!("webtunnel upgrade timed out after {budget:?}"),
@@ -126,8 +141,14 @@ async fn webtunnel_upgrade_attempt(
     let deadline = tokio::time::Instant::now() + budget;
     let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
         .await
-        .map_err(|_| UpgradeFailure::Connection(format!("tcp connect timed out after {budget:?}")))?
-        .map_err(|e| UpgradeFailure::Connection(format!("tcp connect: {e}")))?;
+        .map_err(|_| UpgradeFailure::Connection {
+            reason: format!("tcp connect timed out after {budget:?}"),
+            network_unreachable: false,
+        })?
+        .map_err(|e| UpgradeFailure::Connection {
+            reason: format!("tcp connect: {e}"),
+            network_unreachable: super::is_local_network_unreachable(&e),
+        })?;
     tokio::time::timeout_at(deadline, upgrade_after_connect(tcp, plan))
         .await
         .map_err(|_| UpgradeFailure::Protocol(format!("upgrade timed out after {budget:?}")))?
@@ -156,19 +177,26 @@ async fn upgrade_after_connect(
         let server_name = ServerName::try_from(plan.sni.clone())
             .map_err(|e| UpgradeFailure::Protocol(format!("invalid SNI {:?}: {e}", plan.sni)))?;
         let connector = tokio_rustls::TlsConnector::from(webtunnel_tls_config());
-        let tls = connector
-            .connect(server_name, tcp)
-            .await
-            .map_err(|e| UpgradeFailure::Protocol(format!("tls: {e}")))?;
-        send_upgrade_request(tls, &request)
-            .await
-            .map_err(UpgradeFailure::Protocol)
+        let tls = connector.connect(server_name, tcp).await.map_err(|e| {
+            // The handshake performs real socket I/O over the established
+            // TCP connection, so a mid-handshake route loss can surface as
+            // a network-unreachable style io::Error. A rustls alert or
+            // protocol failure arrives as a non-io ErrorKind, so this stays
+            // a precise kind/errno check, not string matching.
+            if super::is_local_network_unreachable(&e) {
+                UpgradeFailure::Connection {
+                    reason: format!("tls: {e}"),
+                    network_unreachable: true,
+                }
+            } else {
+                UpgradeFailure::Protocol(format!("tls: {e}"))
+            }
+        })?;
+        send_upgrade_request(tls, &request).await
     } else {
         // Plain http:// : the transport speaks cleartext too, so the probe
         // must not demand a certificate the bridge never offers.
-        send_upgrade_request(tcp, &request)
-            .await
-            .map_err(UpgradeFailure::Protocol)
+        send_upgrade_request(tcp, &request).await
     }
 }
 
@@ -176,17 +204,37 @@ async fn upgrade_after_connect(
 ///
 /// Generic over the stream so the TLS and plain-http paths share this
 /// verbatim without boxing or an enum wrapper.
-async fn send_upgrade_request<S>(mut stream: S, request: &str) -> Result<(), String>
+/// Classify an IO error raised after a successful TCP connect.
+pub(crate) fn post_connect_io_failure(stage: &str, e: &std::io::Error) -> UpgradeFailure {
+    if super::is_local_network_unreachable(e) {
+        UpgradeFailure::Connection {
+            reason: format!("{stage}: {e}"),
+            network_unreachable: true,
+        }
+    } else {
+        UpgradeFailure::Protocol(format!("{stage}: {e}"))
+    }
+}
+
+async fn send_upgrade_request<S>(mut stream: S, request: &str) -> Result<(), UpgradeFailure>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // Even after a successful TCP connect, a route loss can surface as a
+    // network-unreachable style error on the next write/read of the
+    // established socket. Only those local-route errors classify as
+    // Connection(network_unreachable) so the round reports Unmeasured;
+    // every other IO error is a protocol-level failure (empty failed
+    // addresses) so a remote reset must not invalidate the DNS cache.
+    let io_failure = |stage: &str, e: std::io::Error| post_connect_io_failure(stage, &e);
+
     stream
         .write_all(request.as_bytes())
         .await
-        .map_err(|e| format!("write request: {e}"))?;
-    stream.flush().await.map_err(|e| format!("flush: {e}"))?;
+        .map_err(|e| io_failure("write request", e))?;
+    stream.flush().await.map_err(|e| io_failure("flush", e))?;
 
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
@@ -194,9 +242,11 @@ where
         let n = stream
             .read(&mut chunk)
             .await
-            .map_err(|e| format!("read response: {e}"))?;
+            .map_err(|e| io_failure("read response", e))?;
         if n == 0 {
-            return Err("connection closed before a status line arrived".to_owned());
+            return Err(UpgradeFailure::Protocol(
+                "connection closed before a status line arrived".to_owned(),
+            ));
         }
         buf.extend_from_slice(&chunk[..n]);
 
@@ -206,16 +256,26 @@ where
             Ok(httparse::Status::Complete(_)) => {
                 return match response.code {
                     Some(101) => Ok(()),
-                    Some(code) => Err(format!("not a webtunnel endpoint (HTTP {code})")),
-                    None => Err("response had no status code".to_owned()),
+                    Some(code) => Err(UpgradeFailure::Protocol(format!(
+                        "not a webtunnel endpoint (HTTP {code})"
+                    ))),
+                    None => Err(UpgradeFailure::Protocol(
+                        "response had no status code".to_owned(),
+                    )),
                 };
             }
             Ok(httparse::Status::Partial) => {
                 if buf.len() >= WEBTUNNEL_HEAD_LIMIT {
-                    return Err("response head exceeded the probe limit".to_owned());
+                    return Err(UpgradeFailure::Protocol(
+                        "response head exceeded the probe limit".to_owned(),
+                    ));
                 }
             }
-            Err(e) => return Err(format!("malformed HTTP response: {e}")),
+            Err(e) => {
+                return Err(UpgradeFailure::Protocol(format!(
+                    "malformed HTTP response: {e}"
+                )))
+            }
         }
     }
 }

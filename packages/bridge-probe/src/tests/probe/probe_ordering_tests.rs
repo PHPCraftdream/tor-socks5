@@ -333,10 +333,16 @@ async fn probe_times_out_within_budget() {
     let reports = probe_all(vec![bridge_for(stub_addr)], Duration::from_millis(500)).await;
     let elapsed = started.elapsed();
 
+    // 192.0.2.1 is TEST-NET-1: no real host. Depending on the local network
+    // the probe either times out (Unreachable) or the OS reports a
+    // routing failure (Unmeasured — that verdict is about our own network,
+    // not the bridge). Either way it must not hang past the budget and must
+    // not be reported reachable.
     assert!(!reports[0].is_reachable());
+    assert!(reports[0].latency().is_none());
     assert!(elapsed < Duration::from_secs(3));
     match &reports[0].outcome {
-        Outcome::Unreachable { reason } => {
+        Outcome::Unreachable { reason } | Outcome::Unmeasured { reason } => {
             assert!(
                 reason.contains("timed out")
                     || reason.contains("unreachable")
@@ -344,6 +350,6 @@ async fn probe_times_out_within_budget() {
                 "unexpected reason: {reason}",
             );
         }
-        _ => panic!("expected Unreachable"),
+        other => panic!("expected Unreachable or Unmeasured, got {other:?}"),
     }
 }

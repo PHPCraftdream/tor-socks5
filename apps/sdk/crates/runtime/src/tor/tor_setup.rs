@@ -34,6 +34,13 @@ pub(crate) const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `MAX_ACTIVE_BRIDGES`.
 pub(crate) const MAX_ACTIVE_BRIDGES: usize = 30;
 
+const STARTUP_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
+const STARTUP_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
+
+fn next_startup_retry_delay(delay: Duration) -> Duration {
+    delay.saturating_mul(2).min(STARTUP_RETRY_MAX_DELAY)
+}
+
 fn settings_for_config(cfg: &Config) -> Settings {
     if cfg.tor.guard_spread > 1 {
         info!(
@@ -80,7 +87,7 @@ pub async fn build_tor_settings_with_pt(
     config_path: &Path,
     pt: PtBinary,
 ) -> Result<Settings> {
-    build_tor_settings_inner(cfg, config_path, &[], pt).await
+    build_tor_settings_inner(cfg, config_path, &[], pt, StartupProbeMode::Cold).await
 }
 
 #[cfg(test)]
@@ -98,7 +105,18 @@ pub(crate) async fn build_tor_settings_preserving_live_with_pt(
     live: &[BridgeLine],
     pt: PtBinary,
 ) -> Result<Settings> {
-    build_tor_settings_inner(cfg, config_path, live, pt).await
+    build_tor_settings_inner(cfg, config_path, live, pt, StartupProbeMode::PreserveLive).await
+}
+
+/// Whether the startup probe may retry on a dead round. Decided explicitly
+/// by the caller, never inferred from `live` being empty: a preserving-live
+/// caller with no live bridges still runs exactly one round — retries there
+/// would keep failing while live traffic may still flow through those
+/// bridges, and an empty `live` slice alone is not a retry signal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartupProbeMode {
+    Cold,
+    PreserveLive,
 }
 
 async fn build_tor_settings_inner(
@@ -106,6 +124,7 @@ async fn build_tor_settings_inner(
     config_path: &Path,
     live: &[BridgeLine],
     pt: PtBinary,
+    mode: StartupProbeMode,
 ) -> Result<Settings> {
     if let Some(pool) = cfg.pre_proxies.as_ref() {
         let endpoint = owner_settings::select_anchor(pool).await?;
@@ -113,120 +132,33 @@ async fn build_tor_settings_inner(
         settings.pre_endpoint = Some(arti_wrapper::Socks5PreEndpoint::from_pool_member(endpoint));
         return Ok(settings);
     }
-    let parsed = cfg
-        .bridges
-        .parsed()
-        .context("parsing bridges from config")?;
-    if parsed.duplicates > 0 {
-        warn!(
-            duplicates = parsed.duplicates,
-            unique = parsed.bridges.len(),
-            "config contains duplicate bridge entries — skipped"
-        );
-    }
-    if parsed.rejected > 0 {
-        warn!(
-            rejected = parsed.rejected,
-            configured = cfg.bridges.lines.len(),
-            "ignored documentation/local-only bridge addresses"
-        );
-    }
-    let mut parsed_bridges = parsed.bridges;
-    let loaded = crate::bridge_maintenance::run_blocking_at(
-        Site::SetupStoreLoad,
-        BridgeStore::resolve_path(config_path),
-        |path| BridgeStore::load(path.to_path_buf()),
-    )
-    .await;
-    if let Ok(store) = loaded {
-        parsed_bridges.retain(|bridge| {
-            !store.is_retired(bridge) && store.circuit_fails(bridge) < cfg.bridges.max_circuit_fails
-        });
-    }
-
-    // Exhaust the preferred pool before considering obfs4 fallback.
-    let preferred_bridges = preferred_transport_bridges(&parsed_bridges, cfg);
-    let active_probe_bridges = select_active_probe_bridges(&preferred_bridges, config_path).await;
-    let probing_all_preferred = active_probe_bridges.len() == preferred_bridges.len();
-
-    // Everything we attempt this round, for the health store. Starts with
-    // the bridges actually probed this round (covers both obfs4 and
-    // webtunnel — the store is transport-agnostic) and grows if we fall
-    // back to the full preferred pool or to seeds.
-    let mut probed: Vec<BridgeLine> = Vec::new();
-
-    // Probe the active pool and keep only the reachable ones, sorted by
-    // latency (fastest first). Arti's guard manager tries bridges roughly
-    // in list order with long per-bridge back-offs, so a list pre-filtered
-    // by reachability dramatically speeds up cold start when some
-    // configured bridges are dead.
-    let mut alive = if active_probe_bridges.is_empty() {
-        Vec::new()
+    // Identity exclusions shared across retries: a bridge pruned by an
+    // earlier round's `update_health_and_prune` (store entry removed or
+    // retired) must not be re-probed from ANY source in later rounds.
+    let exclusions = Arc::new(Mutex::new(HashSet::<BridgeIdentity>::new()));
+    let (mut probed, mut alive) = if mode == StartupProbeMode::Cold {
+        let exclusions = exclusions.clone();
+        retry_startup_probe(move || {
+            let exclusions = exclusions.clone();
+            async move {
+                let excluded = exclusions.lock().unwrap().clone();
+                let outcome =
+                    probe_round_for_settings(cfg, config_path, &[], true, &excluded).await?;
+                exclusions.lock().unwrap().extend(outcome.newly_pruned);
+                Ok(outcome.result)
+            }
+        })
+        .await?
     } else {
-        info!(
-            count = active_probe_bridges.len(),
-            configured = parsed_bridges.len(),
-            timeout_ms = BRIDGE_PROBE_TIMEOUT.as_millis() as u64,
-            "probing active bridge pool for reachability"
-        );
-        let (measured, alive) = probe_measured(active_probe_bridges, cfg).await;
-        probed.extend(measured);
-        alive
+        // Preserving-live runs exactly one round — even when `live` is empty.
+        // With nothing live the round may still use the obfs4/seed fallbacks,
+        // as it did before the retry loop existed.
+        let excluded = exclusions.lock().unwrap().clone();
+        probe_round_for_settings(cfg, config_path, live, live.is_empty(), &excluded)
+            .await?
+            .result
+            .ok_or_else(|| no_reachable_bridge_error(cfg))?
     };
-
-    // Check the rest of the preferred pool before declaring it unavailable.
-    if let Some(pool) =
-        fallback_probe_pool(alive.is_empty(), &preferred_bridges, probing_all_preferred)
-    {
-        info!(
-            count = pool.len(),
-            "active bridge pool was unreachable; probing full preferred pool as fallback"
-        );
-        let (measured, fallback_alive) = probe_measured(pool, cfg).await;
-        probed.extend(measured);
-        alive = fallback_alive;
-    }
-
-    if alive.is_empty() && live.is_empty() && cfg.bridges.preferred_transport() == Some("webtunnel")
-    {
-        let probed_keys: HashSet<BridgeIdentity> = probed.iter().map(bridge_identity).collect();
-        let fallback: Vec<_> = parsed_bridges
-            .iter()
-            .filter(|b| {
-                b.transport.as_deref() == Some("obfs4")
-                    && !probed_keys.contains(&bridge_identity(b))
-            })
-            .cloned()
-            .collect();
-        if !fallback.is_empty() {
-            warn!("no reachable WebTunnel bridges; probing obfs4 fallback");
-            let (measured, fallback_alive) = probe_measured(fallback, cfg).await;
-            probed.extend(measured);
-            alive = fallback_alive;
-        }
-    }
-
-    // Chicken-and-egg fallback: if no configured bridge is reachable,
-    // probe the binary's built-in seed bridges so a fresh or stale config
-    // can still bootstrap. `auto_fetch` will then replenish the config.
-    if alive.is_empty() && live.is_empty() && cfg.bridges.use_seeds {
-        let seeds = crate::bridge_maintenance::run_blocking_at(
-            Site::SetupSeedLoad,
-            crate::seed::resolve_seed_path(config_path),
-            |path| Ok(crate::seed::seed_bridges_from_seed_file(path)),
-        )
-        .await
-        .unwrap_or_default();
-        if !seeds.is_empty() {
-            warn!(
-                count = seeds.len(),
-                "no configured bridge is reachable — falling back to seed bridges (*.seeds)"
-            );
-            let (measured, seed_alive) = probe_measured(seeds, cfg).await;
-            probed.extend(measured);
-            alive = seed_alive;
-        }
-    }
 
     // Update bridge health (success resets, failure bumps once per window)
     // and prune any bridge that reached `max_fails` — from both the store
@@ -262,15 +194,7 @@ async fn build_tor_settings_inner(
     }
 
     if alive.is_empty() {
-        bail!(
-            "no reachable bridge responded to a TCP handshake within {BRIDGE_PROBE_TIMEOUT:?} \
-             (configured bridges{})",
-            if cfg.bridges.use_seeds {
-                " and built-in seeds"
-            } else {
-                ""
-            }
-        );
+        return Err(no_reachable_bridge_error(cfg));
     }
 
     let bridges: Vec<_> = alive.into_iter().map(|(bridge, _)| bridge).collect();
@@ -372,12 +296,397 @@ pub(crate) fn preferred_transport_bridges(
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static FORBID_STARTUP_PROBE: ();
+    /// Test-only: scripted `probe_measured` rounds, consumed in order by the
+    /// real settings-building chain. Rounds run with tokio's virtual time,
+    /// so the exponential retry sleeps advance deterministically.
+    static STARTUP_PROBE_SCRIPT: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<bridge_probe::ProbeRound>>>;
+    /// Test-only: the bridge lists handed to each scripted `probe_measured`
+    /// call, so tests can assert the exact inputs of every round.
+    static STARTUP_PROBE_INPUTS: std::sync::Arc<std::sync::Mutex<Vec<Vec<BridgeLine>>>>;
+    /// Test-only: retry-sleep entry signals. Each configured delay is
+    /// recorded the moment the retry loop enters its sleep (before any
+    /// time passes), so cancellation tests can observe the exact signal
+    /// instead of inferring "inside the sleep" from a store write.
+    static STARTUP_RETRY_SLEEP_SIGNAL: std::sync::Arc<std::sync::Mutex<Vec<Duration>>>;
+}
+
+/// Run `fut` with a scripted startup probe sequence (test-only).
+#[cfg(test)]
+pub(crate) async fn with_startup_probe_script<T>(
+    rounds: Vec<bridge_probe::ProbeRound>,
+    fut: impl std::future::Future<Output = T>,
+) -> T {
+    let (output, _inputs) = with_startup_probe_script_and_input_log(rounds, fut).await;
+    output
+}
+
+/// [`with_startup_probe_script`] plus the log of scripted `probe_measured`
+/// call inputs, for tests asserting exactly what each round probed.
+#[cfg(test)]
+pub(crate) async fn with_startup_probe_script_and_input_log<T>(
+    rounds: Vec<bridge_probe::ProbeRound>,
+    fut: impl std::future::Future<Output = T>,
+) -> (T, std::sync::Arc<std::sync::Mutex<Vec<Vec<BridgeLine>>>>) {
+    let inputs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = STARTUP_PROBE_SCRIPT
+        .scope(
+            std::sync::Arc::new(std::sync::Mutex::new(rounds.into())),
+            STARTUP_PROBE_INPUTS.scope(inputs.clone(), fut),
+        )
+        .await;
+    (output, inputs)
+}
+
+/// Apply one scripted round to the bridges of this `probe_measured` call.
+#[cfg(test)]
+fn scripted_probe_round(
+    bridges: Vec<BridgeLine>,
+    round: bridge_probe::ProbeRound,
+) -> (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>) {
+    let alive_keys: HashSet<BridgeIdentity> = round
+        .alive
+        .iter()
+        .map(|(bridge, _)| bridge_identity(bridge))
+        .collect();
+    let alive = bridges
+        .iter()
+        .filter(|bridge| alive_keys.contains(&bridge_identity(bridge)))
+        .cloned()
+        .map(|bridge| (bridge, Duration::from_millis(1)))
+        .collect();
+    (filter_measured(bridges, &round.unmeasured), alive)
+}
+
+/// Runs inside the startup/shutdown `select!`; dropping this future is the
+/// cancellation path, and earlier probe rounds may already have persisted
+/// health before cancellation lands.
+async fn retry_startup_probe<T, F, Fut>(probe: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+{
+    #[cfg(test)]
+    if STARTUP_RETRY_SLEEP_SIGNAL.try_with(|_| ()).is_ok() {
+        return retry_startup_probe_with_sleep(probe, retry_sleep_signaling).await;
+    }
+    #[allow(unused_mut, clippy::let_and_return)]
+    let result = retry_startup_probe_with_sleep(probe, tokio::time::sleep).await;
+    result
+}
+
+/// Test seam: record the configured delay the moment the retry loop enters
+/// its sleep (before awaiting), then await the real (virtual-time) sleep.
+#[cfg(test)]
+async fn retry_sleep_signaling(delay: Duration) {
+    let _ = STARTUP_RETRY_SLEEP_SIGNAL.try_with(|log| log.lock().unwrap().push(delay));
+    tokio::time::sleep(delay).await;
+}
+
+async fn retry_startup_probe_with_sleep<T, F, Fut, S, Sleep>(
+    mut probe: F,
+    mut sleep: S,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>>>,
+    S: FnMut(Duration) -> Sleep,
+    Sleep: std::future::Future<Output = ()>,
+{
+    let mut attempt = 0u64;
+    let mut delay = STARTUP_RETRY_INITIAL_DELAY;
+    loop {
+        attempt = attempt.saturating_add(1);
+        info!(attempt, "startup bridge probe attempt");
+        if let Some(result) = probe().await? {
+            return Ok(result);
+        }
+        warn!(
+            attempt,
+            retry_in_ms = delay.as_millis() as u64,
+            "no bridge responded; retrying startup probe"
+        );
+        sleep(delay).await;
+        delay = next_startup_retry_delay(delay);
+    }
+}
+
+fn no_reachable_bridge_error(cfg: &Config) -> anyhow::Error {
+    anyhow::anyhow!(
+        "no reachable bridge responded to a TCP handshake within {BRIDGE_PROBE_TIMEOUT:?} \
+         (configured bridges{})",
+        if cfg.bridges.use_seeds {
+            " and built-in seeds"
+        } else {
+            ""
+        }
+    )
+}
+
+/// One probe round's measured outcome: every attempted bridge with its
+/// result, plus the alive subset with latencies.
+type MeasuredRound = (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>);
+
+/// Candidate sources shared by `probe_startup_round`'s fallback probes.
+struct RoundSources<'a> {
+    excluded: &'a HashSet<BridgeIdentity>,
+    cfg: &'a Config,
+    config_path: &'a Path,
+}
+
+/// Outcome of one startup probe round. `result` is `Some` when anything
+/// answered; `newly_pruned` holds identities the round's health write
+/// pruned (store entry removed at `max_fails`, or retired) — added to the
+/// retry-shared exclusion set.
+struct RoundOutcome {
+    result: Option<MeasuredRound>,
+    newly_pruned: HashSet<BridgeIdentity>,
+}
+
+/// Probe one startup round against the CURRENT state: the bridge list is
+/// re-filtered against the health store and the retry-shared exclusions, so a
+/// bridge pruned by the previous round's `update_health_and_prune` is neither
+/// re-probed nor able to reach the resulting settings. `live` bridges are
+/// protected before any health write. Every candidate source (config,
+/// obfs4 fallback, seed file) is also filtered by the retry-shared
+/// `excluded` identity set. Returns `None` when a full round ran but
+/// nothing responded.
+async fn probe_round_for_settings(
+    cfg: &Config,
+    config_path: &Path,
+    live: &[BridgeLine],
+    allow_transport_and_seed_fallback: bool,
+    excluded: &HashSet<BridgeIdentity>,
+) -> Result<RoundOutcome> {
+    let parsed_bridges = fresh_parsed_bridges(cfg, config_path).await?;
+    // Pruned identities stay excluded no matter which source lists them
+    // again (config row or `.seeds` entry).
+    let parsed_bridges: Vec<BridgeLine> = parsed_bridges
+        .into_iter()
+        .filter(|bridge| !excluded.contains(&bridge_identity(bridge)))
+        .collect();
+    let preferred_bridges = preferred_transport_bridges(&parsed_bridges, cfg);
+    let active_probe_bridges = select_active_probe_bridges(&preferred_bridges, config_path).await;
+    let probing_all_preferred = active_probe_bridges.len() == preferred_bridges.len();
+    let Some((mut probed, alive)) = probe_startup_round(
+        &parsed_bridges,
+        &preferred_bridges,
+        &active_probe_bridges,
+        probing_all_preferred,
+        allow_transport_and_seed_fallback,
+        &RoundSources {
+            excluded,
+            cfg,
+            config_path,
+        },
+    )
+    .await
+    else {
+        return Err(no_reachable_bridge_error(cfg));
+    };
+    if alive.is_empty() {
+        // Before writing any health failure: a live bridge identity that did
+        // not answer this round must not be recorded as a probe failure.
+        retain_probe_observations(&mut probed, live, &alive);
+        let mut newly_pruned = HashSet::new();
+        if !probed.is_empty() {
+            // The prune pass covers the whole store, so it can also remove a
+            // bridge that was `Unmeasured` (not in `probed`) this round.
+            if let Some((_, pruned)) =
+                update_health_and_prune_reporting(config_path, &probed, &[], cfg, None, &[]).await
+            {
+                newly_pruned.extend(pruned.iter().map(bridge_identity));
+            }
+        }
+        newly_pruned.extend(detect_pruned_identities(config_path, &probed).await);
+        Ok(RoundOutcome {
+            result: None,
+            newly_pruned,
+        })
+    } else {
+        Ok(RoundOutcome {
+            result: Some((probed, alive)),
+            newly_pruned: HashSet::new(),
+        })
+    }
+}
+
+/// After a round's `update_health_and_prune`, identify which of the round's
+/// probed identities were pruned: their store entry was removed (reached
+/// `max_fails`) or retired. Detection is by store membership — NOT config
+/// membership — so a seed-only bridge with no config row is caught too. A
+/// merely dead probe still inside its `max_fails` window keeps its store
+/// entry and remains eligible for later rounds.
+async fn detect_pruned_identities(
+    config_path: &Path,
+    probed: &[BridgeLine],
+) -> HashSet<BridgeIdentity> {
+    let Ok(store) = crate::bridge_maintenance::run_blocking_at(
+        Site::SetupStoreLoad,
+        BridgeStore::resolve_path(config_path),
+        |path| BridgeStore::load(path.to_path_buf()),
+    )
+    .await
+    else {
+        // Store unreadable: nothing was provably pruned; keep retrying the
+        // full candidate list rather than excluding on a guess.
+        return HashSet::new();
+    };
+    probed
+        .iter()
+        .filter(|bridge| store.health_snapshot(bridge).is_none() || store.is_retired(bridge))
+        .map(bridge_identity)
+        .collect()
+}
+
+/// Parsed bridges for one startup round: the caller's config (it may be an
+/// in-memory one that differs from the file; bridges pruned by an earlier
+/// round are dropped by the `excluded` set, not by re-reading the file),
+/// then the health-store retirement filter.
+async fn fresh_parsed_bridges(cfg: &Config, config_path: &Path) -> Result<Vec<BridgeLine>> {
+    let parsed = cfg
+        .bridges
+        .parsed()
+        .context("parsing bridges from config")?;
+    if parsed.duplicates > 0 {
+        warn!(
+            duplicates = parsed.duplicates,
+            unique = parsed.bridges.len(),
+            "config contains duplicate bridge entries — skipped"
+        );
+    }
+    if parsed.rejected > 0 {
+        warn!(
+            rejected = parsed.rejected,
+            configured = parsed.bridges.len(),
+            "ignored documentation/local-only bridge addresses"
+        );
+    }
+    let mut parsed_bridges = parsed.bridges;
+    let loaded = crate::bridge_maintenance::run_blocking_at(
+        Site::SetupStoreLoad,
+        BridgeStore::resolve_path(config_path),
+        |path| BridgeStore::load(path.to_path_buf()),
+    )
+    .await;
+    if let Ok(store) = loaded {
+        parsed_bridges.retain(|bridge| {
+            !store.is_retired(bridge) && store.circuit_fails(bridge) < cfg.bridges.max_circuit_fails
+        });
+    }
+    Ok(parsed_bridges)
+}
+
+async fn probe_startup_round(
+    configured_bridges: &[BridgeLine],
+    preferred_bridges: &[BridgeLine],
+    active_probe_bridges: &[BridgeLine],
+    probing_all_preferred: bool,
+    allow_transport_and_seed_fallback: bool,
+    sources: &RoundSources<'_>,
+) -> Option<MeasuredRound> {
+    let mut probed = Vec::new();
+    let mut attempted = false;
+    let mut alive = if active_probe_bridges.is_empty() {
+        Vec::new()
+    } else {
+        attempted = true;
+        info!(
+            count = active_probe_bridges.len(),
+            configured = preferred_bridges.len(),
+            timeout_ms = BRIDGE_PROBE_TIMEOUT.as_millis() as u64,
+            "probing active bridge pool for reachability"
+        );
+        let (measured, alive) = probe_measured(active_probe_bridges.to_vec(), sources.cfg).await;
+        probed.extend(measured);
+        alive
+    };
+
+    if let Some(pool) =
+        fallback_probe_pool(alive.is_empty(), preferred_bridges, probing_all_preferred)
+    {
+        attempted = true;
+        info!(
+            count = pool.len(),
+            "active bridge pool was unreachable; probing full preferred pool as fallback"
+        );
+        let (measured, fallback_alive) = probe_measured(pool, sources.cfg).await;
+        probed.extend(measured);
+        alive = fallback_alive;
+    }
+
+    if alive.is_empty()
+        && allow_transport_and_seed_fallback
+        && sources.cfg.bridges.preferred_transport() == Some("webtunnel")
+    {
+        let probed_keys: HashSet<BridgeIdentity> = probed.iter().map(bridge_identity).collect();
+        let fallback: Vec<_> = configured_bridges
+            .iter()
+            .filter(|bridge| {
+                bridge.transport.as_deref() == Some("obfs4")
+                    && !probed_keys.contains(&bridge_identity(bridge))
+            })
+            .cloned()
+            .collect();
+        if !fallback.is_empty() {
+            attempted = true;
+            warn!("no reachable WebTunnel bridges; probing obfs4 fallback");
+            let (measured, fallback_alive) = probe_measured(fallback, sources.cfg).await;
+            probed.extend(measured);
+            alive = fallback_alive;
+        }
+    }
+
+    if alive.is_empty() && allow_transport_and_seed_fallback && sources.cfg.bridges.use_seeds {
+        let seeds = crate::bridge_maintenance::run_blocking_at(
+            Site::SetupSeedLoad,
+            crate::seed::resolve_seed_path(sources.config_path),
+            |path| Ok(crate::seed::seed_bridges_from_seed_file(path)),
+        )
+        .await
+        .unwrap_or_default();
+        // A pruned identity must not be re-probed just because the seed file
+        // still lists it.
+        let seeds: Vec<BridgeLine> = seeds
+            .into_iter()
+            .filter(|bridge| !sources.excluded.contains(&bridge_identity(bridge)))
+            .collect();
+        if !seeds.is_empty() {
+            attempted = true;
+            warn!(
+                count = seeds.len(),
+                "no configured bridge is reachable — falling back to seed bridges (*.seeds)"
+            );
+            let (measured, seed_alive) = probe_measured(seeds, sources.cfg).await;
+            probed.extend(measured);
+            alive = seed_alive;
+        }
+    }
+
+    attempted.then_some((probed, alive))
 }
 
 pub(crate) async fn probe_measured(
     bridges: Vec<BridgeLine>,
     cfg: &Config,
 ) -> (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>) {
+    #[cfg(test)]
+    {
+        // Fail-closed: inside a scripted context, an exhausted script must
+        // panic — never fall through to a real `probe_round_with_policy`
+        // network probe. Outside a scripted context this is a no-op.
+        match STARTUP_PROBE_SCRIPT.try_with(|script| script.lock().unwrap().pop_front()) {
+            Ok(Some(round)) => {
+                let _ = STARTUP_PROBE_INPUTS
+                    .try_with(|inputs| inputs.lock().unwrap().push(bridges.clone()));
+                return scripted_probe_round(bridges, round);
+            }
+            Ok(None) => panic!(
+                "scripted startup probe context ran out of rounds; refusing to fall through \
+                 to a real network probe"
+            ),
+            Err(_) => {}
+        }
+    }
     #[cfg(test)]
     if crate::pt::sdk14_observer().is_some() {
         let alive = bridges
@@ -532,6 +841,28 @@ pub(crate) async fn update_health_and_prune(
     observation_sink: Option<&crate::arti_observability::ObservationSink>,
     candidates: &[BridgeLine],
 ) -> Option<Vec<BridgeLine>> {
+    update_health_and_prune_reporting(
+        config_path,
+        probed,
+        alive,
+        cfg,
+        observation_sink,
+        candidates,
+    )
+    .await
+    .map(|(ranked, _)| ranked)
+}
+
+/// [`update_health_and_prune`] that also returns the bridges the prune pass
+/// removed (the second element).
+async fn update_health_and_prune_reporting(
+    config_path: &Path,
+    probed: &[BridgeLine],
+    alive: &[(BridgeLine, Duration)],
+    cfg: &Config,
+    observation_sink: Option<&crate::arti_observability::ObservationSink>,
+    candidates: &[BridgeLine],
+) -> Option<(Vec<BridgeLine>, Vec<BridgeLine>)> {
     let window = Duration::from_secs(cfg.bridges.fail_window_mins.saturating_mul(60));
     let circuit_window = Duration::from_secs(
         cfg.bridges
@@ -618,7 +949,7 @@ pub(crate) async fn update_health_and_prune(
     let ranked = Arc::try_unwrap(ranked)
         .map(|lock| lock.into_inner().unwrap())
         .unwrap_or_default();
-    Some(ranked)
+    Some((ranked, pruned))
 }
 
 /// Remove the given (dead) bridges from `lines` in the bridges file on disk,
@@ -649,351 +980,5 @@ fn prune_bridges_from_config(path: &Path, dead: &[BridgeLine]) -> Result<usize> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn settings_for_config_forwards_circuit_hops() {
-        let cfg: Config = ktav::from_str("tor.circuit_hops: 2\n").expect("config parses");
-        assert_eq!(settings_for_config(&cfg).circuit_hops, 2);
-    }
-
-    #[test]
-    fn settings_for_config_forwards_guard_spread() {
-        for (value, expected) in [("1", 1), ("2", 2), ("3", 3)] {
-            let cfg: Config =
-                ktav::from_str(&format!("tor.guard_spread: {value}\n")).expect("config parses");
-            assert_eq!(settings_for_config(&cfg).guard_spread, expected);
-        }
-    }
-
-    #[test]
-    fn settings_for_config_defaults_guard_spread_to_one() {
-        assert_eq!(settings_for_config(&Config::default()).guard_spread, 1);
-    }
-
-    fn config_with_service(enabled: bool, circuit_hops: u8) -> Config {
-        Config {
-            onion_services: vec![crate::config::OnionServiceEntry {
-                nickname: "web".to_owned(),
-                enabled,
-                address: None,
-                key: None,
-                circuit_hops,
-                bridge_group: None,
-                bridges: None,
-                ports: vec!["80=127.0.0.1:8080".parse().expect("a port mapping")],
-            }],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn settings_for_config_forwards_service_circuit_hops() {
-        let cfg = config_with_service(true, 2);
-        assert_eq!(settings_for_config(&cfg).service_circuit_hops, 2);
-    }
-
-    #[test]
-    fn settings_for_config_defaults_service_circuit_hops_without_enabled_services() {
-        let disabled = config_with_service(false, 2);
-        assert_eq!(settings_for_config(&disabled).service_circuit_hops, 4);
-        let empty = Config::default();
-        assert_eq!(settings_for_config(&empty).service_circuit_hops, 4);
-    }
-
-    fn obfs4_line(addr: &str) -> BridgeLine {
-        format!("obfs4 {addr} ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0")
-            .parse()
-            .expect("valid obfs4 bridge line")
-    }
-
-    fn webtunnel_line(addr: &str) -> BridgeLine {
-        format!(
-            "webtunnel {addr} ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=https://example.com/x"
-        )
-        .parse()
-        .expect("valid webtunnel bridge line")
-    }
-
-    const CERT_OLD: &str = "EREREREREREREREREREREREREREiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIg";
-    const CERT_NEW: &str = "EREREREREREREREREREREREREREzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMw";
-
-    fn prune_test_config_path() -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("tor-socks5-prune-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create prune test directory");
-        dir.join("config.ktav")
-    }
-
-    fn webtunnel_variant(path: &str) -> BridgeLine {
-        format!(
-            "webtunnel 192.0.2.10:443 1111111111111111111111111111111111111111 url=https://edge.example{path}"
-        )
-        .parse()
-        .expect("valid WebTunnel bridge line")
-    }
-
-    fn obfs4_variant(cert: &str) -> BridgeLine {
-        format!(
-            "obfs4 192.0.2.20:443 2222222222222222222222222222222222222222 cert={cert} iat-mode=0"
-        )
-        .parse()
-        .expect("valid obfs4 bridge line")
-    }
-
-    #[test]
-    fn prune_removes_only_dead_full_identity_and_preserves_neighbors() {
-        let path = prune_test_config_path();
-        let old_webtunnel = webtunnel_variant("/old");
-        let new_webtunnel = webtunnel_variant("/new");
-        let old_obfs4 = obfs4_variant(CERT_OLD);
-        let new_obfs4 = obfs4_variant(CERT_NEW);
-        let other_transport: BridgeLine = "192.0.2.20:443 2222222222222222222222222222222222222222"
-            .parse()
-            .expect("valid plain bridge line");
-        let invalid = "this is not a bridge";
-
-        let mut cfg = Config::default();
-        cfg.bridges.lines = vec![
-            old_webtunnel.to_string(),
-            new_webtunnel.to_string(),
-            old_obfs4.to_string(),
-            new_obfs4.to_string(),
-            other_transport.to_string(),
-            invalid.to_owned(),
-        ];
-        cfg.write(&path).expect("save prune test config");
-
-        let removed = prune_bridges_from_config(&path, &[old_webtunnel, old_obfs4])
-            .expect("prune dead bridges");
-        assert_eq!(removed, 2);
-
-        let loaded = Config::load_with_override(Some(&path))
-            .expect("reload pruned config")
-            .into_config();
-        assert_eq!(loaded.bridges.lines.len(), 4);
-        assert!(loaded.bridges.lines.iter().any(|line| line == invalid));
-        let parsed: Vec<BridgeLine> = loaded
-            .bridges
-            .lines
-            .iter()
-            .filter_map(|line| line.parse().ok())
-            .collect();
-        assert!(parsed.contains(&new_webtunnel));
-        assert!(parsed.contains(&new_obfs4));
-        assert!(parsed.contains(&other_transport));
-        assert!(!parsed.contains(&webtunnel_variant("/old")));
-        assert!(!parsed.contains(&obfs4_variant(CERT_OLD)));
-        let _ = std::fs::remove_dir_all(path.parent().expect("test config parent"));
-    }
-
-    #[test]
-    fn prune_waits_for_config_transaction_and_preserves_its_concurrent_addition() {
-        let dir = tempfile::tempdir().expect("create config directory");
-        let path = dir.path().join("config.ktav");
-        let dead = webtunnel_variant("/dead");
-        let survivor = webtunnel_variant("/survivor");
-        let newcomer = obfs4_variant(CERT_NEW);
-        let mut cfg = Config::default();
-        cfg.bridges.lines = vec![dead.to_string(), survivor.to_string()];
-        cfg.write(&path).expect("save config");
-
-        // Hold the same path lock that a promotion/migration writer uses.
-        // The prune worker must load after this transaction publishes, so the
-        // newcomer cannot be lost to a stale snapshot.
-        let lock = PathLock::acquire(&path).expect("acquire config lock");
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let prune_path = path.clone();
-        let dead_for_worker = dead.clone();
-        let worker = std::thread::spawn(move || {
-            started_tx.send(()).expect("signal prune start");
-            prune_bridges_from_config(&prune_path, std::slice::from_ref(&dead_for_worker))
-        });
-        started_rx.recv().expect("wait for prune worker");
-
-        let mut latest = Config::load_with_override(Some(&path))
-            .expect("load config under transaction lock")
-            .into_config();
-        latest.bridges.lines.push(newcomer.to_string());
-        latest.write(&path).expect("publish concurrent addition");
-        drop(lock);
-
-        assert_eq!(worker.join().expect("join prune worker").unwrap(), 1);
-        let final_cfg = Config::load_with_override(Some(&path))
-            .expect("reload final config")
-            .into_config();
-        let parsed = final_cfg.bridges.parsed().expect("parse final bridges");
-        assert!(!parsed.bridges.contains(&dead));
-        assert!(parsed.bridges.contains(&survivor));
-        assert!(parsed.bridges.contains(&newcomer));
-    }
-
-    #[test]
-    fn preferred_transport_bridges_no_preference_keeps_full_list() {
-        let bridges = vec![obfs4_line("1.2.3.4:443"), webtunnel_line("5.6.7.8:443")];
-        let cfg = Config::default();
-        assert_eq!(cfg.bridges.transport, "any");
-        assert_eq!(preferred_transport_bridges(&bridges, &cfg), bridges);
-    }
-
-    #[test]
-    fn preferred_transport_bridges_narrows_to_matching_transport() {
-        let bridges = vec![
-            obfs4_line("1.2.3.4:443"),
-            webtunnel_line("5.6.7.8:443"),
-            obfs4_line("9.10.11.12:443"),
-        ];
-        let cfg = Config {
-            bridges: proxy_config::BridgesConfig {
-                transport: "webtunnel".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let narrowed = preferred_transport_bridges(&bridges, &cfg);
-        assert_eq!(narrowed.len(), 1);
-        assert_eq!(narrowed[0].transport.as_deref(), Some("webtunnel"));
-    }
-
-    #[test]
-    fn preferred_transport_bridges_falls_back_when_nothing_matches() {
-        let bridges = vec![obfs4_line("1.2.3.4:443")];
-        let cfg = Config {
-            bridges: proxy_config::BridgesConfig {
-                transport: "webtunnel".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(preferred_transport_bridges(&bridges, &cfg), bridges);
-    }
-
-    #[tokio::test]
-    async fn select_active_probe_bridges_keeps_small_list_unchanged() {
-        let bridges: Vec<BridgeLine> = (0..5)
-            .map(|i| obfs4_line(&format!("10.0.0.{i}:443")))
-            .collect();
-        assert_eq!(
-            select_active_probe_bridges(&bridges, Path::new("tor-socks5.ktav")).await,
-            bridges
-        );
-    }
-
-    #[tokio::test]
-    async fn select_active_probe_bridges_bounds_large_list_without_a_health_store() {
-        let bridges: Vec<BridgeLine> = (0..(MAX_ACTIVE_BRIDGES + 10))
-            .map(|i| obfs4_line(&format!("10.0.{}.{}:443", i / 256, i % 256)))
-            .collect();
-        // A path with no sibling `.alive-bridges.log` behaves like a fresh
-        // install: the health store loads empty, so this falls back to the
-        // first `MAX_ACTIVE_BRIDGES` bridges in configured order.
-        let missing_config = Path::new("/nonexistent/does-not-exist/tor-socks5.ktav");
-        let active = select_active_probe_bridges(&bridges, missing_config).await;
-        assert_eq!(active.len(), MAX_ACTIVE_BRIDGES);
-        assert_eq!(active, bridges[..MAX_ACTIVE_BRIDGES]);
-    }
-
-    #[test]
-    fn fallback_probe_pool_stays_within_formed_preferred_transport() {
-        // The webtunnel preference matched (the slice is non-empty), but the
-        // whole slice comes back unreachable at probing, while live obfs4
-        // bridges exist in the full configured pool. The fallback re-probe
-        // must stay inside the preferred slice — never widen to obfs4.
-        let configured = vec![
-            obfs4_line("1.2.3.4:443"),
-            webtunnel_line("5.6.7.8:443"),
-            webtunnel_line("9.10.11.12:443"),
-            obfs4_line("13.14.15.16:443"),
-        ];
-        let cfg = Config {
-            bridges: proxy_config::BridgesConfig {
-                transport: "webtunnel".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let preferred_bridges = preferred_transport_bridges(&configured, &cfg);
-        assert_eq!(preferred_bridges.len(), 2);
-
-        let pool = fallback_probe_pool(true, &preferred_bridges, false)
-            .expect("dead preferred slice must produce a fallback probe");
-        assert_eq!(pool, preferred_bridges);
-        assert!(
-            pool.iter()
-                .all(|b| b.transport.as_deref() == Some("webtunnel")),
-            "fallback must not widen to other transports"
-        );
-    }
-
-    #[test]
-    fn fallback_probe_pool_skips_when_nothing_new_to_probe() {
-        let preferred = vec![webtunnel_line("5.6.7.8:443")];
-        // The startup probe already covered the whole preferred pool.
-        assert_eq!(fallback_probe_pool(true, &preferred, true), None);
-        // A still-live active slice never triggers the fallback.
-        assert_eq!(fallback_probe_pool(false, &preferred, false), None);
-    }
-
-    #[test]
-    fn probe_indexes_keep_full_endpoint_identity_and_rank_order() {
-        let old_webtunnel = webtunnel_variant("/old");
-        let new_webtunnel = webtunnel_variant("/new");
-        let old_obfs4 = obfs4_variant(CERT_OLD);
-        let new_obfs4 = obfs4_variant(CERT_NEW);
-
-        let measured = filter_measured(
-            vec![
-                old_webtunnel.clone(),
-                new_webtunnel.clone(),
-                old_obfs4.clone(),
-                new_obfs4.clone(),
-            ],
-            &[old_webtunnel.clone(), old_obfs4.clone()],
-        );
-        assert_eq!(measured, vec![new_webtunnel.clone(), new_obfs4.clone()]);
-
-        let mut probed = vec![old_webtunnel.clone(), new_webtunnel.clone()];
-        retain_probe_observations(
-            &mut probed,
-            std::slice::from_ref(&old_webtunnel),
-            &[(new_webtunnel.clone(), Duration::from_millis(1))],
-        );
-        assert_eq!(probed, vec![new_webtunnel.clone()]);
-
-        let mut allowed = vec![
-            (old_webtunnel.clone(), Duration::from_millis(4)),
-            (new_webtunnel.clone(), Duration::from_millis(4)),
-        ];
-        retain_allowed_alive(&mut allowed, std::slice::from_ref(&new_webtunnel));
-        assert_eq!(allowed.len(), 1);
-        assert_eq!(allowed[0].0, new_webtunnel);
-
-        let mut ranked = vec![
-            (old_obfs4.clone(), Duration::from_millis(2)),
-            (new_obfs4.clone(), Duration::from_millis(2)),
-        ];
-        retain_and_rank_alive(&mut ranked, &[new_obfs4.clone(), old_obfs4.clone()]);
-        assert_eq!(ranked[0].0, new_obfs4);
-        assert_eq!(ranked[1].0, old_obfs4);
-
-        let mut duplicate = vec![
-            (new_obfs4.clone(), Duration::from_millis(1)),
-            (old_obfs4.clone(), Duration::from_millis(9)),
-            (old_obfs4.clone(), Duration::from_millis(3)),
-        ];
-        retain_and_rank_alive(&mut duplicate, &[old_obfs4.clone(), new_obfs4, old_obfs4]);
-        assert_eq!(
-            duplicate
-                .iter()
-                .map(|(_, latency)| *latency)
-                .collect::<Vec<_>>(),
-            vec![
-                Duration::from_millis(9),
-                Duration::from_millis(3),
-                Duration::from_millis(1)
-            ]
-        );
-    }
-}
+#[path = "tor_setup_tests.rs"]
+mod tests;

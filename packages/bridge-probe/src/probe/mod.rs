@@ -5,6 +5,7 @@
 // `crate::probe::<name>` compile unchanged.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -23,6 +24,47 @@ pub use batch::{
     ProbeRound,
 };
 pub use dns_resolution::resolve_addrs;
+
+pub(crate) fn is_local_network_unreachable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+    ) || match error.raw_os_error() {
+        // Windows WSA network codes.
+        #[cfg(windows)]
+        Some(10050 | 10051 | 10064 | 10065) => true,
+        // Linux/Android network codes.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Some(100 | 101 | 112 | 113) => true,
+        // BSD/macOS/iOS network codes.
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        Some(50 | 51 | 64 | 65) => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn connection_failure_outcome(
+    reason: String,
+    tried: Vec<SocketAddr>,
+    saw_network_unreachable: bool,
+    saw_other_failure: bool,
+) -> (Outcome, Vec<SocketAddr>) {
+    if saw_network_unreachable && !saw_other_failure {
+        (Outcome::Unmeasured { reason }, tried)
+    } else {
+        (Outcome::Unreachable { reason }, tried)
+    }
+}
+
 #[allow(unused_imports)]
 pub(crate) use dns_resolution::{
     order_candidates, order_candidates_with_limit, race_doh_wave, race_first_answer,
@@ -52,6 +94,8 @@ pub(crate) use webtunnel_upgrade::{
 
 #[cfg(test)]
 pub(crate) use webtunnel_upgrade::webtunnel_upgrade_probe;
+#[cfg(test)]
+pub(crate) use webtunnel_upgrade::{post_connect_io_failure, UpgradeFailure};
 
 /// Return whether a bridge address is a real network endpoint rather than a
 /// documentation/test placeholder.  The public webtunnel collector currently
@@ -102,7 +146,8 @@ pub enum Outcome {
         reason: String,
     },
     /// The round never got far enough to learn anything about this bridge —
-    /// its hostname would not resolve.
+    /// either its hostname would not resolve or the local network could not
+    /// route a connection attempt to it.
     ///
     /// Distinct from [`Outcome::Unreachable`] because it is a statement about
     /// our own resolver, not about the bridge. Counting it as a failure was
@@ -505,7 +550,7 @@ pub(super) async fn resolve_and_probe(
     // Invalidate only the exact DNS answer that supplied every tried address.
     // A newer answer, a different network generation, or a protocol-level
     // WebTunnel failure must remain cached for other bridge variants.
-    if resolved_by_dns {
+    if !matches!(&outcome, Outcome::Unmeasured { .. }) && resolved_by_dns {
         if let Some(identity) = resolved.cache_identity {
             let tried_ips: Vec<IpAddr> = tried_addrs.iter().map(SocketAddr::ip).collect();
             invalidate_if_current(host.trim_end_matches('.'), identity, &tried_ips);
