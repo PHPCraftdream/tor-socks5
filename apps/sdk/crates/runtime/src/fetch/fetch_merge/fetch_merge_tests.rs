@@ -184,6 +184,37 @@ async fn resolver_failure_keeps_webtunnel_for_a_later_successful_attempt() {
 }
 
 #[tokio::test]
+async fn local_network_unreachable_defers_candidate_without_health_damage() {
+    let (_dir, path, candidate) = promotion_fixture();
+    let no_route: ProbeCheck<'static> = Box::new(|_| {
+        Box::pin(async {
+            bridge_probe::Outcome::Unmeasured {
+                reason: "local network unreachable".into(),
+            }
+        })
+    });
+
+    assert_eq!(
+        drain_with(&path, 1, Some(&check(true)), &no_route, &aw())
+            .await
+            .unwrap(),
+        0
+    );
+    let mut pool = CandidatePool::load(CandidatePool::resolve_path(&path)).unwrap();
+    assert_eq!(
+        pool.len(),
+        1,
+        "a local route failure must defer the candidate"
+    );
+    assert_eq!(pool.take(1), vec![candidate.clone()]);
+    let store = BridgeStore::load(BridgeStore::resolve_path(&path)).unwrap();
+    assert!(
+        store.health_snapshot(&candidate).is_none(),
+        "an unmeasured local route failure must not create a dead health record"
+    );
+}
+
+#[tokio::test]
 async fn transient_channel_failure_does_not_discard_a_candidate() {
     let (_dir, path, _) = discovery_fixture();
     assert_eq!(

@@ -706,13 +706,30 @@ pub(crate) async fn tcp_probe_observed(
     addrs: &[SocketAddr],
     per_bridge_timeout: Duration,
 ) -> (Outcome, Vec<SocketAddr>) {
+    tcp_probe_with(addrs, per_bridge_timeout, |addr| async move {
+        TcpStream::connect(addr).await.map(|_| ())
+    })
+    .await
+}
+
+async fn tcp_probe_with<F, Fut>(
+    addrs: &[SocketAddr],
+    per_bridge_timeout: Duration,
+    mut connect: F,
+) -> (Outcome, Vec<SocketAddr>)
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
     let started = Instant::now();
     let mut last = "hostname resolved to no usable address".to_owned();
     let mut tried = Vec::with_capacity(addrs.len());
+    let mut saw_network_unreachable = false;
+    let mut saw_other_failure = false;
     for addr in addrs {
         tried.push(*addr);
-        match timeout(per_bridge_timeout, TcpStream::connect(*addr)).await {
-            Ok(Ok(_)) => {
+        match timeout(per_bridge_timeout, connect(*addr)).await {
+            Ok(Ok(())) => {
                 return (
                     Outcome::Reachable {
                         latency: started.elapsed(),
@@ -721,14 +738,40 @@ pub(crate) async fn tcp_probe_observed(
                 );
             }
             Ok(Err(e)) => {
+                saw_network_unreachable |= super::is_local_network_unreachable(&e);
+                saw_other_failure |= !super::is_local_network_unreachable(&e);
                 last = format!("{addr}: {e}");
             }
             Err(_) => {
+                saw_other_failure = true;
                 last = format!("{addr}: timed out after {per_bridge_timeout:?}");
             }
         }
     }
-    (Outcome::Unreachable { reason: last }, tried)
+    super::connection_failure_outcome(last, tried, saw_network_unreachable, saw_other_failure)
+}
+
+#[cfg(test)]
+mod local_network_error_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_unreachable_errors_are_unmeasured_but_endpoint_errors_are_dead() {
+        let address: SocketAddr = "192.0.2.1:443".parse().unwrap();
+        let (outcome, tried) = tcp_probe_with(&[address], Duration::from_secs(1), |_| async {
+            Err(std::io::Error::from(std::io::ErrorKind::NetworkUnreachable))
+        })
+        .await;
+        assert!(matches!(outcome, Outcome::Unmeasured { .. }));
+        assert_eq!(tried, vec![address]);
+
+        let (outcome, tried) = tcp_probe_with(&[address], Duration::from_secs(1), |_| async {
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+        })
+        .await;
+        assert!(matches!(outcome, Outcome::Unreachable { .. }));
+        assert_eq!(tried, vec![address]);
+    }
 }
 
 #[cfg(test)]
