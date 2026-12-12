@@ -442,9 +442,9 @@ struct RoundOutcome {
     newly_pruned: HashSet<BridgeIdentity>,
 }
 
-/// Probe one startup round against the CURRENT config/state: the bridge
-/// list is reloaded (and re-filtered against the health store) so a bridge
-/// pruned by the previous round's `update_health_and_prune` is neither
+/// Probe one startup round against the CURRENT state: the bridge list is
+/// re-filtered against the health store and the retry-shared exclusions, so a
+/// bridge pruned by the previous round's `update_health_and_prune` is neither
 /// re-probed nor able to reach the resulting settings. `live` bridges are
 /// protected before any health write. Every candidate source (config,
 /// obfs4 fallback, seed file) is also filtered by the retry-shared
@@ -538,16 +538,15 @@ async fn detect_pruned_identities(
         .collect()
 }
 
-/// Parsed bridges for one startup round: reload the config from disk (a
-/// prior round may have pruned it), falling back to the caller's config
-/// when the file cannot be read, then apply the same health-store
-/// retirement filter as the initial load.
+/// Parsed bridges for one startup round: the caller's config (it may be an
+/// in-memory one that differs from the file; bridges pruned by an earlier
+/// round are dropped by the `excluded` set, not by re-reading the file),
+/// then the health-store retirement filter.
 async fn fresh_parsed_bridges(cfg: &Config, config_path: &Path) -> Result<Vec<BridgeLine>> {
-    let parsed = match crate::bridge_maintenance::load_config_off_worker(config_path).await {
-        Ok(loaded) => loaded.bridges.parsed(),
-        Err(_) => cfg.bridges.parsed(),
-    }
-    .context("parsing bridges from config")?;
+    let parsed = cfg
+        .bridges
+        .parsed()
+        .context("parsing bridges from config")?;
     if parsed.duplicates > 0 {
         warn!(
             duplicates = parsed.duplicates,
