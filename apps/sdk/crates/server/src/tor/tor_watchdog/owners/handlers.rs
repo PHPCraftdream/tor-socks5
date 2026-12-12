@@ -6,6 +6,63 @@ use tracing::{debug, error};
 
 static RETAINED_HANDLERS: std::sync::Mutex<Option<Arc<HandlerTasks>>> = std::sync::Mutex::new(None);
 
+/// Emits the final per-connection warning. The caller must classify with
+/// `classify_conn_failure` and call `conn_health.record_failure` *before*
+/// invoking this — the counter-before-warning order is preserved from the
+/// original code. `accepted_at` is the `Instant` captured at accept: every
+/// final record carries `elapsed` since accept (permit wait included),
+/// including handshake/connect failures. Relay failures (and established-but-
+/// not-relaying failures) also carry sanitized final metadata (byte counts/
+/// close attribution, no addresses or raw error text) as a downcastable
+/// `anyhow` context (`RelayFinalMeta`); its `handler_elapsed` is measured
+/// from handler entry. Final records carry no raw error text or cause chain
+/// in any branch — only the sanitized fields (plus the io error's `kind`,
+/// never its message) for relay failures, and only stage/kind/elapsed for
+/// non-relay failures.
+fn log_connection_error(
+    conn_id: u64,
+    peer: std::net::SocketAddr,
+    accepted_at: std::time::Instant,
+    error: &anyhow::Error,
+    stage: tor_socks5_runtime::conn_health::ConnStage,
+    kind: tor_socks5_runtime::conn_health::ConnErrorKind,
+) {
+    if let Some(meta) = error.downcast_ref::<RelayFinalMeta>() {
+        warn!(
+            conn_id,
+            %peer,
+            stage = ?stage,
+            kind = ?kind,
+            elapsed = ?accepted_at.elapsed(),
+            // From handler entry, not relay start and not accept — see
+            // `RelayFinalMeta`.
+            handler_elapsed = ?meta.elapsed,
+            bytes_client_to_remote = meta.bytes_client_to_remote,
+            bytes_remote_to_client = meta.bytes_remote_to_client,
+            first_closing_party = meta.first_closing_party,
+            io_error_side = meta.io_error_side,
+            // The SDK wraps its io errors, so look through the whole chain.
+            io_kind = ?error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .map(|e| e.kind()),
+            "connection finished with error"
+        );
+    } else {
+        // No raw error text or cause chain in the final record; the caller
+        // classifies the failure into `stage`/`kind` and the structured
+        // fields below are the only diagnostic content emitted.
+        warn!(
+            conn_id,
+            %peer,
+            stage = ?stage,
+            kind = ?kind,
+            elapsed = ?accepted_at.elapsed(),
+            "connection finished with error"
+        );
+    }
+}
+
 const HANDLER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -164,6 +221,10 @@ impl HandlerTasks {
                     continue;
                 }
                 let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
+                // Captured at accept so every final error record below can
+                // report the connection elapsed duration, even when the
+                // failure happens before Tor/upstream is established.
+                let accepted_at = std::time::Instant::now();
                 let egress = egress.clone();
                 let auth = auth.clone();
                 let conn_health = conn_health.clone();
@@ -188,20 +249,11 @@ impl HandlerTasks {
                     ))
                     .await
                     {
+                        // Counter update strictly before the final warning,
+                        // preserving the original record ordering.
                         let (stage, kind) = classify_conn_failure(&e);
                         conn_health.record_failure(stage, kind);
-                        // `{:#}` (anyhow's alternate Display) prints the full cause
-                        // chain ("top: cause1: cause2: ..."); plain `%e` would only
-                        // print the outermost context tag (e.g. "SOCKS5 handshake")
-                        // and silently swallow the real root cause.
-                        warn!(
-                            conn_id,
-                            %peer,
-                            stage = ?stage,
-                            kind = ?kind,
-                            error = format!("{:#}", e),
-                            "connection finished with error"
-                        );
+                        log_connection_error(conn_id, peer, accepted_at, &e, stage, kind);
                     }
                     drop(permit);
                     drop(pending_guard);
@@ -459,5 +511,160 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn final_connection_error_record_includes_relay_final_meta() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || LogBuffer(Arc::clone(&writer)))
+            .finish();
+
+        // Same construction the relay error-return path in `server.rs` performs.
+        // The cause text is a stand-in for private detail that must never reach
+        // the final record.
+        let io_err =
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private-error-marker");
+        let meta = RelayFinalMeta {
+            elapsed: Duration::from_millis(34),
+            bytes_client_to_remote: 19,
+            bytes_remote_to_client: 23,
+            first_closing_party: "tor",
+            io_error_side: "tor",
+        };
+        let error = anyhow::Error::new(io_err)
+            .context(meta)
+            .context(STAGE_RELAY);
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Same order as the caller: classify first, then emit the final
+            // warning via the actual log emitter (the caller records the
+            // counter in between — see `accept_loop_tracked`).
+            let (stage, kind) = classify_conn_failure(&error);
+            log_connection_error(
+                21,
+                "127.0.0.1:0".parse().unwrap(),
+                std::time::Instant::now(),
+                &error,
+                stage,
+                kind,
+            );
+            assert_eq!(stage, ConnStage::Relay);
+            assert_eq!(kind, ConnErrorKind::Relay);
+        });
+
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = logs.lines().collect();
+        assert_eq!(lines.len(), 1, "{logs}");
+        let line = lines[0];
+        // This is the actual last per-connection error record.
+        assert!(line.contains("connection finished with error"), "{line}");
+        assert!(line.contains("conn_id=21"), "{line}");
+        // Loopback peer is recorded instead of any public test-network literal.
+        assert!(line.contains("peer=127.0.0.1:0"), "{line}");
+        assert!(line.contains("handler_elapsed=34ms"), "{line}");
+        assert!(line.contains("bytes_client_to_remote=19"), "{line}");
+        assert!(line.contains("bytes_remote_to_client=23"), "{line}");
+        assert!(line.contains("first_closing_party=\"tor\""), "{line}");
+        assert!(line.contains("io_error_side=\"tor\""), "{line}");
+        // Classification fields are preserved.
+        assert!(line.contains("stage=Relay"), "{line}");
+        assert!(line.contains("kind=Relay"), "{line}");
+        // Only the sanitized io error kind is present — no error-text field,
+        // no cause chain, no private detail.
+        assert!(line.contains("io_kind=Some(ConnectionReset)"), "{line}");
+        assert!(!line.contains("private-error-marker"), "{line}");
+        assert!(!line.contains("error="), "{line}");
+    }
+
+    /// A handshake-stage failure (no relay, no final metadata) must still
+    /// produce a final `connection finished with error` record that carries
+    /// the connection elapsed duration, stage and kind — and must never
+    /// leak the raw error text or cause chain into the record.
+    #[test]
+    fn non_relay_final_record_includes_accept_elapsed() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || LogBuffer(Arc::clone(&writer)))
+            .finish();
+
+        // A plain handshake-stage error: no RelayFinalMeta in the chain.
+        let error = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "client hung up mid-greeting private-error-marker-nonrelay-9f3a",
+        ))
+        .context(STAGE_HANDSHAKE);
+        let accepted_at = std::time::Instant::now();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let (stage, kind) = classify_conn_failure(&error);
+            log_connection_error(
+                22,
+                "127.0.0.1:0".parse().unwrap(),
+                accepted_at,
+                &error,
+                stage,
+                kind,
+            );
+            assert_eq!(stage, ConnStage::Handshake);
+        });
+
+        let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        let lines: Vec<_> = logs.lines().collect();
+        assert_eq!(lines.len(), 1, "{logs}");
+        let line = lines[0];
+        assert!(line.contains("connection finished with error"), "{line}");
+        assert!(line.contains("conn_id=22"), "{line}");
+        // Every final record carries the connection elapsed duration —
+        // including handshake failures that never reached the relay.
+        assert!(line.contains("elapsed="), "{line}");
+        assert!(line.contains("stage=Handshake"), "{line}");
+        assert!(line.contains("kind="), "{line}");
+        // The unique private marker from the io error's message must not
+        // appear anywhere in the final record, and there must be no
+        // `error=` field at all (no raw text, no cause chain).
+        assert!(
+            !line.contains("private-error-marker-nonrelay-9f3a"),
+            "{line}"
+        );
+        assert!(!line.contains("error="), "{line}");
     }
 }
