@@ -379,6 +379,108 @@ async fn cancellation_cuts_the_pause_between_attempts() {
     );
 }
 
+/// The retry warn must keep a stuck attempt (`timeout`) logically apart
+/// from a failed one (`bootstrap`): same retry behavior, different class.
+struct ClassLogBuffer(Arc<Mutex<Vec<u8>>>);
+impl std::io::Write for ClassLogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+async fn captured_class(
+    run: impl FnOnce(
+        &CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>,
+) -> String {
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&logs);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || ClassLogBuffer(Arc::clone(&output)))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let token = CancellationToken::new();
+    run(&token).await;
+    let bytes = logs.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn assert_class(logged: &str, expected: &str, what: &str) {
+    let other = if expected == "timeout" {
+        "bootstrap"
+    } else {
+        "timeout"
+    };
+    assert!(
+        logged.contains(&format!("error_class=\"{expected}\"")),
+        "{what} must log error_class={expected}, got: {logged}"
+    );
+    assert!(
+        !logged.contains(&format!("error_class=\"{other}\"")),
+        "{what} must not carry the other class, got: {logged}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_attempt_is_logged_as_timeout() {
+    let logged = captured_class(|token| {
+        Box::pin(async move {
+            let canceller = token.clone();
+            tokio::spawn(async move {
+                // Past the first attempt's deadline plus its pause: exactly
+                // one warn has fired by the time cancellation lands.
+                tokio::time::sleep(
+                    BOOTSTRAP_ATTEMPT_LIMIT + retry_delay(1) + Duration::from_secs(1),
+                )
+                .await;
+                canceller.cancel();
+            });
+            let _ = bootstrap_until_ready(
+                || async move {
+                    std::future::pending::<()>().await;
+                    Ok::<(), anyhow::Error>(())
+                },
+                token,
+            )
+            .await;
+            // The awaited value is unused; `let _ =` keeps the unit outcome
+            // without needing `FutureExt` just for a `.map`.
+        })
+    })
+    .await;
+    assert_class(&logged, "timeout", "a stuck attempt");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_attempt_is_logged_as_bootstrap() {
+    let logged = captured_class(|token| {
+        Box::pin(async move {
+            let canceller = token.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(retry_delay(1) + Duration::from_secs(1)).await;
+                canceller.cancel();
+            });
+            let _ = bootstrap_until_ready(
+                || async move { Err::<(), anyhow::Error>(anyhow::anyhow!("no bridge answers")) },
+                token,
+            )
+            .await;
+            // The awaited value is unused; `let _ =` keeps the unit outcome
+            // without needing `FutureExt` just for a `.map`.
+        })
+    })
+    .await;
+    assert_class(&logged, "bootstrap", "a failed attempt");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_pause_grows_and_stops_at_the_ceiling() {
     let token = CancellationToken::new();

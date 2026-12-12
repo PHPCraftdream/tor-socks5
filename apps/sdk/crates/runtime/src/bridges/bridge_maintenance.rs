@@ -194,7 +194,7 @@ pub fn spawn(
                 result = cycle => result,
             };
             if let Err(error) = outcome {
-                warn!(%error, "bridge refresh failed; keeping current routes");
+                log_bridge_refresh_error("bridge refresh failed; keeping current routes", &error);
             }
             next_allowed = Instant::now() + CONNECTION_REFRESH_INTERVAL;
             #[cfg(test)]
@@ -340,7 +340,10 @@ async fn refresh_with_pt(
                     {
                         Ok(count) => usable = count,
                         Err(error) => {
-                            warn!(%error, "bridge recovery recheck failed; keeping current routes");
+                            log_bridge_refresh_error(
+                                "bridge recovery recheck failed; keeping current routes",
+                                &error,
+                            );
                         }
                     }
                     handle.bridge_refresh().set_needed(
@@ -454,6 +457,14 @@ pub(crate) async fn pre_channel_ready(tor: &arti_wrapper::TorTunnel, bridge: &Br
     )
 }
 
+/// The refresh error chain can carry the raw `BridgesConfig::parsed` source line
+/// (webtunnel `url=` / `cert=`), so it is never rendered: only the static message
+/// and the `bridge_refresh` class are logged.
+fn log_bridge_refresh_error<E: std::fmt::Display>(message: &'static str, error: &E) {
+    let _ = error;
+    warn!(error_class = "bridge_refresh", "{message}");
+}
+
 fn refresh_routes_with_pt<'a>(
     handle: &'a TorHandle,
     path: &'a Path,
@@ -546,10 +557,16 @@ fn refresh_routes_with_pt<'a>(
             }
             Err(error) => {
                 if keep_current {
-                    info!(%error, "keeping the working route despite failed new-connection probes");
+                    log_bridge_refresh_error(
+                        "keeping the working route despite failed new-connection probes",
+                        &error,
+                    );
                     return Ok(1);
                 }
-                warn!(%error, "no configured route passed the probe; trying discovery");
+                log_bridge_refresh_error(
+                    "no configured route passed the probe; trying discovery",
+                    &error,
+                );
                 Ok(0)
             }
         }

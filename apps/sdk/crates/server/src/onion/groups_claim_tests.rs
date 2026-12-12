@@ -58,6 +58,51 @@ fn seeded(name: &str, bridges: Vec<BridgeLine>) -> Arc<GroupBridges> {
 }
 
 #[test]
+fn bridge_claim_log_shows_only_safe_summaries() {
+    use std::sync::{Arc, Mutex};
+
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let output = Arc::clone(&logs);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(move || LogBuffer(Arc::clone(&output)))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let bridge: BridgeLine = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 cert=SECRET_CERT"
+        .parse()
+        .expect("test bridge line parses");
+    let claim = Claim {
+        bridges: vec![bridge.clone()],
+        dead: vec![bridge.clone()],
+        taken: vec![bridge],
+    };
+
+    // The test submodule is `#[path]`-included inside `groups_claim`, so
+    // `log_replaced` is reached through `super::`.
+    super::log_replaced(&claim);
+    let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(logged.contains("bridge group replaced the bridges"));
+    assert!(logged.contains("webtunnel [2001:db8::1]:443 01234567"));
+    assert!(!logged.contains("secret-path"));
+    assert!(!logged.contains("URLSECRET"));
+    assert!(!logged.contains("SECRET_CERT"));
+}
+
+#[test]
 fn a_bridge_the_process_dropped_is_replaced_from_its_working_list() {
     let group = pool(2);
     let free = pool(3)[2].clone();

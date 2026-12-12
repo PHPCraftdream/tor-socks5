@@ -192,8 +192,10 @@ pub(crate) async fn candidates_with_health(
 ) -> Vec<(BridgeLine, Health)> {
     let parsed = match cfg.bridges.parsed() {
         Ok(p) => p.bridges,
-        Err(e) => {
-            warn!(error = %e, "config has invalid bridges");
+        Err(_error) => {
+            // The parse error's `Display` can echo config file lines (bridge
+            // lines included), so only a static class is logged.
+            warn!(error_class = "config_parse", "config has invalid bridges");
             return Vec::new();
         }
     };

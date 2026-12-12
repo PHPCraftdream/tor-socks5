@@ -31,6 +31,58 @@ pub mod bridge_warmer;
 #[path = "bridges/candidate_pool.rs"]
 pub mod candidate_pool;
 
+/// The single bridge-safe log formatter shared by runtime and server log
+/// sites. A `BridgeLine`'s `Display`/`Debug` renders its params verbatim, and
+/// params carry transport secrets (`cert=`, webtunnel `url=` with embedded
+/// credentials), so log fields must go through [`bridge_log::summary`], never
+/// through `%bridge` or `?bridge`.
+pub mod bridge_log {
+    /// One safe line for logs: `transport addr:port first-8-fingerprint`.
+    /// Contains nothing from the bridge-line params, so no transport secret,
+    /// URL path, or certificate material can leak.
+    pub fn summary(bridge: &bridge_line::BridgeLine) -> String {
+        let transport = bridge.transport.as_deref().unwrap_or("plain");
+        let fingerprint = bridge
+            .fingerprint
+            .as_deref()
+            .map(|fingerprint| fingerprint.chars().take(8).collect::<String>())
+            .unwrap_or_else(|| "unknown".to_owned());
+        format!("{transport} {} {fingerprint}", bridge.addr)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The formatter's exact output contract: safe summary only, and no
+        /// accidental dependence on `BridgeLine`'s secret-bearing
+        /// `Display`/`Debug`.
+        #[test]
+        fn summary_is_exact_and_carries_no_param_material() {
+            let bridge: bridge_line::BridgeLine =
+                "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 \
+                 url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 \
+                 cert=SECRET_CERT"
+                    .parse()
+                    .expect("test bridge line parses");
+            assert_eq!(summary(&bridge), "webtunnel [2001:db8::1]:443 ABCDEF01");
+            assert!(!summary(&bridge).contains("secret-path"));
+            assert!(!summary(&bridge).contains("URLSECRET"));
+            assert!(!summary(&bridge).contains("SECRET_CERT"));
+            let plain: bridge_line::BridgeLine =
+                "1.2.3.4:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+                    .parse()
+                    .expect("test bridge line parses");
+            assert_eq!(summary(&plain), "plain 1.2.3.4:443 ABCDEF01");
+            let no_fingerprint: bridge_line::BridgeLine =
+                "obfs4 5.6.7.8:443 cert=SECRET_CERT iat-mode=0"
+                    .parse()
+                    .expect("test bridge line parses");
+            assert_eq!(summary(&no_fingerprint), "obfs4 5.6.7.8:443 unknown");
+        }
+    }
+}
+
 /// Compatibility re-export: the Ktav config schema lives in the
 /// `proxy-config` workspace crate. Inline module keeps the historical
 /// `crate::config` path.

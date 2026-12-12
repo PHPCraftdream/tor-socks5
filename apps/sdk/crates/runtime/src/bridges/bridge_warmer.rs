@@ -75,10 +75,46 @@ async fn load_warmer_config_off_worker_inner(
     .await
     {
         Ok(cfg) => Some(cfg),
-        Err(error) => {
-            warn!(error = %error, "warm-pool: could not reload config");
+        Err(_error) => {
+            // The config error's `Display` can echo config file lines (which
+            // contain bridge lines), so only a static class is logged.
+            warn!(
+                error_class = "config_reload",
+                "warm-pool: could not reload config"
+            );
             None
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WarmBridgeLog {
+    Warmed,
+    Reused,
+    Failed,
+    TimedOut,
+}
+
+fn log_warm_bridge(bridge: &BridgeLine, event: WarmBridgeLog) {
+    match event {
+        WarmBridgeLog::Warmed => info!(
+            bridge = %crate::bridge_log::summary(bridge),
+            "warm-pool: channel warmed"
+        ),
+        WarmBridgeLog::Reused => debug!(
+            bridge = %crate::bridge_log::summary(bridge),
+            "warm-pool: channel reused from another endpoint; no channel proof"
+        ),
+        WarmBridgeLog::Failed => warn!(
+            bridge = %crate::bridge_log::summary(bridge),
+            error_class = "warm_channel",
+            "warm-pool: failed to warm channel"
+        ),
+        WarmBridgeLog::TimedOut => warn!(
+            bridge = %crate::bridge_log::summary(bridge),
+            timeout_secs = WARM_BRIDGE_TIMEOUT.as_secs(),
+            "warm-pool: warm channel attempt timed out"
+        ),
     }
 }
 
@@ -180,7 +216,7 @@ pub fn spawn_bridge_warmer(
                 };
                 match outcome {
                     Ok(Ok(true)) => {
-                        info!(bridge = %bridge, "warm-pool: channel warmed");
+                        log_warm_bridge(bridge, WarmBridgeLog::Warmed);
                         warmed.push(bridge.clone());
                     }
                     // `warm_bridge` reused a channel opened through a
@@ -189,18 +225,16 @@ pub fn spawn_bridge_warmer(
                     // line's own endpoint, so record nothing (and record no
                     // failure either — the check simply did not happen).
                     Ok(Ok(false)) => {
-                        debug!(bridge = %bridge, "warm-pool: channel reused from another endpoint; no channel proof");
+                        log_warm_bridge(bridge, WarmBridgeLog::Reused);
                     }
-                    Ok(Err(e)) => {
-                        warn!(bridge = %bridge, error = %e, "warm-pool: failed to warm channel");
+                    Ok(Err(_error)) => {
+                        log_warm_bridge(bridge, WarmBridgeLog::Failed);
                     }
                     // Timed out: treat it like a failed warm (the handshake
                     // may still complete in the background of arti's own
                     // channel manager, so record no failure).
                     Err(_elapsed) => {
-                        warn!(bridge = %bridge,
-                            timeout_secs = WARM_BRIDGE_TIMEOUT.as_secs(),
-                            "warm-pool: warm channel attempt timed out");
+                        log_warm_bridge(bridge, WarmBridgeLog::TimedOut);
                     }
                 }
             }
@@ -245,6 +279,89 @@ mod tests {
 
     const OBFS4_A: &str =
         "obfs4 1.2.3.4:80 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=ZZZ iat-mode=0";
+
+    #[test]
+    fn warm_failure_log_keeps_only_the_safe_bridge_summary() {
+        use std::sync::{Arc, Mutex};
+
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bridge: BridgeLine = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 cert=SECRET_CERT"
+            .parse()
+            .expect("test bridge line parses");
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || LogBuffer(Arc::clone(&output)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        log_warm_bridge(&bridge, WarmBridgeLog::Failed);
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("warm-pool: failed to warm channel"));
+        assert!(logged.contains("webtunnel [2001:db8::1]:443 01234567"));
+        assert!(!logged.contains("secret-path"));
+        assert!(!logged.contains("URLSECRET"));
+        assert!(!logged.contains("SECRET_CERT"));
+    }
+
+    /// The success path (`Warmed`, INFO) must render the same safe summary
+    /// as the failure path: exact summary, no URL path, no query token, no
+    /// certificate material.
+    #[test]
+    fn warm_success_log_keeps_only_the_safe_bridge_summary() {
+        use std::sync::{Arc, Mutex};
+
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let bridge: BridgeLine = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 cert=SECRET_CERT"
+            .parse()
+            .expect("test bridge line parses");
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let output = Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || LogBuffer(Arc::clone(&output)))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        log_warm_bridge(&bridge, WarmBridgeLog::Warmed);
+        let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("warm-pool: channel warmed"));
+        assert!(
+            logged.contains("bridge=webtunnel [2001:db8::1]:443 01234567"),
+            "exact safe summary expected, got: {logged}"
+        );
+        assert!(!logged.contains("secret-path"));
+        assert!(!logged.contains("URLSECRET"));
+        assert!(!logged.contains("SECRET_CERT"));
+        assert!(!logged.contains("secret.invalid"));
+    }
 
     /// Routing proof: 16 concurrent recorders must all land (16 = count),
     /// which only the single-writer path can guarantee — racing inline

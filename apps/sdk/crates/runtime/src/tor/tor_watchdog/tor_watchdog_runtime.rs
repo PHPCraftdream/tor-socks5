@@ -358,11 +358,7 @@ pub fn spawn_bridge_failover_watchdog(
                 }
 
                 if !evidence_is_fresh(health.cobs, task_start) {
-                    debug!(
-                        bridge = %bridge,
-                        "soft-failover: circuit-failure evidence predates this process — \
-                         ignoring stale evidence"
-                    );
+                    log_bridge_event(bridge, BridgeLogEvent::StaleEvidence);
                     continue;
                 }
 
@@ -393,31 +389,29 @@ pub fn spawn_bridge_failover_watchdog(
                 }
                 if !signal_budget_available(record.count) {
                     if !record.exhausted_logged {
-                        info!(
-                            bridge = %bridge,
-                            signals_sent = record.count,
-                            "soft-failover: giving up on signalling this bridge — \
-                             per-bridge signal budget exhausted"
+                        log_bridge_event(
+                            bridge,
+                            BridgeLogEvent::SignalBudgetExhausted(record.count as u64),
                         );
                         record.exhausted_logged = true;
                     }
                     continue;
                 }
 
-                warn!(
-                    bridge = %bridge,
-                    circuit_fails = health.circuit_fails,
-                    best_alternative_circuit_fails = best.circuit_fails,
-                    "bridge health degraded relative to a healthier alternative — \
-                     signalling guard failure to arti"
+                log_bridge_event(
+                    bridge,
+                    BridgeLogEvent::Degraded {
+                        circuit_fails: health.circuit_fails,
+                        alternative_fails: best.circuit_fails,
+                    },
                 );
                 match tor.signal_bridge_failure(bridge, arti_wrapper::ExternalActivity::DirCache) {
                     Ok(()) => {
                         record.last = Some(Instant::now());
                         record.count += 1;
                     }
-                    Err(e) => {
-                        warn!(bridge = %bridge, error = %e, "soft-failover: failed to signal guard failure");
+                    Err(_error) => {
+                        log_bridge_event(bridge, BridgeLogEvent::SignalFailed);
                     }
                 }
             }
@@ -893,6 +887,44 @@ pub(crate) async fn live_bridge_count_off_worker(config_path: &Path) -> usize {
     })
     .await
     .unwrap_or(0)
+}
+
+pub(super) enum BridgeLogEvent {
+    StaleEvidence,
+    SignalBudgetExhausted(u64),
+    Degraded {
+        circuit_fails: u32,
+        alternative_fails: u32,
+    },
+    SignalFailed,
+}
+
+pub(super) fn log_bridge_event(bridge: &BridgeLine, event: BridgeLogEvent) {
+    match event {
+        BridgeLogEvent::StaleEvidence => debug!(
+            bridge = %crate::bridge_log::summary(bridge),
+            "soft-failover: circuit-failure evidence predates this process — ignoring stale evidence"
+        ),
+        BridgeLogEvent::SignalBudgetExhausted(signals_sent) => info!(
+            bridge = %crate::bridge_log::summary(bridge),
+            signals_sent,
+            "soft-failover: giving up on signalling this bridge — per-bridge signal budget exhausted"
+        ),
+        BridgeLogEvent::Degraded {
+            circuit_fails,
+            alternative_fails,
+        } => warn!(
+            bridge = %crate::bridge_log::summary(bridge),
+            circuit_fails,
+            best_alternative_circuit_fails = alternative_fails,
+            "bridge health degraded relative to a healthier alternative — signalling guard failure to arti"
+        ),
+        BridgeLogEvent::SignalFailed => warn!(
+            bridge = %crate::bridge_log::summary(bridge),
+            error_class = "signal_guard_failure",
+            "soft-failover: failed to signal guard failure"
+        ),
+    }
 }
 
 /// Current wall-clock time in Unix seconds. `SystemTime` rather than

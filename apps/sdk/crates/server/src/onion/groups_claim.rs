@@ -235,11 +235,12 @@ impl GroupBridges {
     }
 }
 
-/// One line per bridge, for logs.
+/// A short safe list for logs; bridge-line params contain transport secrets,
+/// so each line goes through the shared runtime formatter, never `Display`.
 fn bridge_list(bridges: &[BridgeLine]) -> String {
     bridges
         .iter()
-        .map(ToString::to_string)
+        .map(tor_socks5_runtime::bridge_log::summary)
         .collect::<Vec<_>>()
         .join(", ")
 }
