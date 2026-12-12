@@ -170,8 +170,8 @@ fn bridge_log_fields_must_route_through_bridge_log_summary() {
     }
 }
 
-/// Tracing event macros covered by the span scan (bare or `tracing::`-qualified).
-const EVENT_MACROS: &[&str] = &["info!", "warn!", "error!", "debug!", "trace!", "event!"];
+/// Tracing event macro names (without the `!`) covered by the span scan.
+const EVENT_MACROS: &[&str] = &["info", "warn", "error", "debug", "trace", "event"];
 
 /// Extracts the full (possibly multiline) span of a tracing event macro
 /// starting at byte `start` (the `(` is the byte at `open_paren`).

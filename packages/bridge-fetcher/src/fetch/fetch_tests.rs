@@ -96,7 +96,7 @@ fn non200_error_logs_class_and_status_without_url_material() {
     let (logged, outcome_count) = run_under_capture(vec![("secret-source", Err(error))]);
     assert_eq!(outcome_count, 1);
     assert!(
-        logged.contains("error_class=\"non_200\""),
+        logged.contains("error_class=non_200"),
         "must log error_class=non_200, got: {logged}"
     );
     assert!(
@@ -124,7 +124,7 @@ fn http_error_control_logs_class_only_with_no_status() {
     let (logged, _) = run_under_capture(vec![("control-source", Err(error))]);
 
     assert!(
-        logged.contains("error_class=\"http\""),
+        logged.contains("error_class=http"),
         "must log error_class=http, got: {logged}"
     );
     assert!(
