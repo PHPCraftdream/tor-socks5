@@ -59,12 +59,15 @@ pub mod bridge_log {
         /// `Display`/`Debug`.
         #[test]
         fn summary_is_exact_and_carries_no_param_material() {
-            let bridge: bridge_line::BridgeLine =
-                "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 \
-                 url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 \
-                 cert=SECRET_CERT"
-                    .parse()
-                    .expect("test bridge line parses");
+            // No line-continued literal: the facade source oracle in
+            // `apps/sdk/tests/surface.rs` rejects a newline inside a quoted literal.
+            let bridge: bridge_line::BridgeLine = concat!(
+                "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 ",
+                "url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 ",
+                "cert=SECRET_CERT"
+            )
+            .parse()
+            .expect("test bridge line parses");
             assert_eq!(summary(&bridge), "webtunnel [2001:db8::1]:443 ABCDEF01");
             assert!(!summary(&bridge).contains("secret-path"));
             assert!(!summary(&bridge).contains("URLSECRET"));
