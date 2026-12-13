@@ -206,7 +206,6 @@ async fn publish_snapshots_are_copy_on_write() {
         s.save()
     });
     let writer = StoreWriter::spawn(BridgeStore::resolve_path(&path), inner, INITIAL_BACKOFF);
-    let mut settled = writer.settled_watch();
 
     // Mutation A: the job deep-copies (the actor keeps its own Arc, so
     // make_mut is unconditional), stores the copy back, and the publisher
@@ -282,18 +281,17 @@ async fn publish_snapshots_are_copy_on_write() {
         "quiet publish again shares the actor's stored allocation"
     );
 
-    // The LAST publish is the only guaranteed-clean one: the follow-up may
-    // complete dirty if mutation C was absorbed while it ran. The final
-    // clean publish carries every mutation, so epoch 1 proves all three
-    // writes are on disk.
-    wait_settled(&mut settled, 1, "all three publishes persisted").await;
+    // The settle epoch is not a stable marker here: if C lands after publish
+    // #2 went clean, epoch 1 belongs to #2 and #3 still runs. `close` drains
+    // the in-flight publish and flushes any dirty tail, so after it every
+    // mutation is on disk whatever the interleaving.
+    let closed = writer.close().await;
+    assert!(closed.is_ok(), "close after clean publishes: {closed:?}");
     assert_eq!(
         reload(&path).channel_ok_count(&b),
         3,
         "all three publishes persisted"
     );
-    let closed = writer.close().await;
-    assert!(closed.is_ok(), "close after clean publishes: {closed:?}");
     assert!(
         leftover_tmp_files(dir.path()).is_empty(),
         "no leftover temp files"

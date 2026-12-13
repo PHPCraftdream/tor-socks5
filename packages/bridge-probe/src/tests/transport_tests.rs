@@ -446,6 +446,29 @@ fn plan_rejects_addr_without_port_and_without_colon() {
     assert!(err.contains("invalid addr"), "got: {err}");
 }
 
+#[test]
+fn plan_errors_never_echo_the_url_path() {
+    // The path of a webtunnel url is the bridge secret; probe errors end up in
+    // logs, so no parse/scheme/host failure may repeat it.
+    for url in [
+        "ftp://example.com/SECRET_PATH_TOKEN",
+        "xyzzy://example.com/SECRET_PATH_TOKEN",
+        "https://[::1/SECRET_PATH_TOKEN",
+        "https://bad^host/SECRET_PATH_TOKEN",
+    ] {
+        let bridge: BridgeLine =
+            format!("webtunnel 192.0.2.3:1 2852538D49D7D73C1A6694FC492104983A9C4FA2 url={url}")
+                .parse()
+                .unwrap();
+        let err = PreparedTarget::new(&bridge.params).unwrap_err();
+        assert!(
+            !err.contains("SECRET_PATH_TOKEN"),
+            "{url}: leaked in: {err}"
+        );
+        assert!(!err.contains("url="), "{url}: echoes the url param: {err}");
+    }
+}
+
 // -- Wire-level webtunnel upgrade tests (local listeners only) ------------
 
 const WEBTUNNEL_KEY: &str = "2852538D49D7D73C1A6694FC492104983A9C4FA2";
