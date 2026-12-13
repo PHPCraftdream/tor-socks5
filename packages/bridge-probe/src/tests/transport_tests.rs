@@ -250,6 +250,91 @@ fn obfs4_ipv6_bridge_addr_resolved() {
 }
 
 #[test]
+fn local_network_unreachable_is_unmeasured_but_endpoint_failures_stay_unreachable() {
+    use crate::probe::{connection_failure_outcome, is_local_network_unreachable};
+    use std::io;
+
+    for error in [
+        io::Error::from(io::ErrorKind::NetworkUnreachable),
+        io::Error::from(io::ErrorKind::HostUnreachable),
+    ] {
+        assert!(is_local_network_unreachable(&error), "{error}");
+    }
+
+    // Raw OS codes are matched only on their own target family.
+    #[cfg(windows)]
+    for code in [10050, 10051, 10064, 10065] {
+        assert!(
+            is_local_network_unreachable(&io::Error::from_raw_os_error(code)),
+            "{code}"
+        );
+    }
+    #[cfg(not(windows))]
+    for code in [10050, 10051] {
+        assert!(
+            !is_local_network_unreachable(&io::Error::from_raw_os_error(code)),
+            "{code}"
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    for code in [100, 101, 112, 113] {
+        assert!(
+            is_local_network_unreachable(&io::Error::from_raw_os_error(code)),
+            "{code}"
+        );
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    for code in [50, 51, 64, 65] {
+        assert!(
+            is_local_network_unreachable(&io::Error::from_raw_os_error(code)),
+            "{code}"
+        );
+    }
+    // Overlapping values on non-matching platforms must not match.
+    #[cfg(all(not(target_os = "linux"), not(target_os = "android")))]
+    for code in [101, 113] {
+        assert!(
+            !is_local_network_unreachable(&io::Error::from_raw_os_error(code)),
+            "{code}"
+        );
+    }
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "freebsd"),
+        not(target_os = "netbsd"),
+        not(target_os = "openbsd"),
+        not(target_os = "dragonfly")
+    ))]
+    for code in [50, 51, 64, 65] {
+        assert!(
+            !is_local_network_unreachable(&io::Error::from_raw_os_error(code)),
+            "{code}"
+        );
+    }
+
+    let (outcome, _) =
+        connection_failure_outcome("network unreachable".into(), Vec::new(), true, false);
+    assert!(matches!(outcome, Outcome::Unmeasured { .. }));
+
+    let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+    assert!(!is_local_network_unreachable(&refused));
+    let (outcome, _) =
+        connection_failure_outcome("connection refused".into(), Vec::new(), false, true);
+    assert!(matches!(outcome, Outcome::Unreachable { .. }));
+
+    let (mixed, _) = connection_failure_outcome("endpoint refused".into(), Vec::new(), true, true);
+    assert!(matches!(mixed, Outcome::Unreachable { .. }));
+}
+
+#[test]
 fn report_accessors() {
     let report = Report {
         bridge: bridge_for("127.0.0.1:1".parse().unwrap()),
@@ -725,5 +810,83 @@ async fn all_candidates_hanging_is_unreachable_within_the_budget() {
     assert!(
         elapsed <= budget + Duration::from_millis(500),
         "the probe must not run meaningfully past the overall budget; took {elapsed:?}"
+    );
+}
+
+// DNS invalidation semantics after an established TCP connect (R1 review #3):
+// a local-route IO error stays Unmeasured (cache untouched via the Unmeasured
+// gate), while a non-local IO error such as ConnectionReset after connect must
+// be Protocol — an Unreachable outcome with EMPTY failed addresses — so the
+// DNS answer is never invalidated.
+
+#[test]
+fn post_connect_io_classification_splits_local_route_from_remote_failure() {
+    use crate::probe::{post_connect_io_failure, UpgradeFailure};
+
+    let reset = post_connect_io_failure(
+        "read response",
+        &std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+    );
+    assert!(
+        matches!(reset, UpgradeFailure::Protocol(_)),
+        "a ConnectionReset-like post-connect IO error must stay Protocol, got {reset:?}"
+    );
+
+    let refused = post_connect_io_failure(
+        "write request",
+        &std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+    );
+    assert!(
+        matches!(refused, UpgradeFailure::Protocol(_)),
+        "non-local post-connect IO errors must stay Protocol, got {refused:?}"
+    );
+
+    let unroutable = post_connect_io_failure(
+        "flush",
+        &std::io::Error::from(std::io::ErrorKind::NetworkUnreachable),
+    );
+    assert!(
+        matches!(
+            unroutable,
+            UpgradeFailure::Connection {
+                network_unreachable: true,
+                ..
+            }
+        ),
+        "local network-unreachable stays Connection(nu=true), got {unroutable:?}"
+    );
+}
+
+#[tokio::test]
+async fn connection_reset_after_connect_reports_unreachable_with_no_tried_addrs() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("probe connects");
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).await;
+        // RST the connection instead of a clean FIN: a post-connect reset.
+        #[allow(deprecated)] // SO_LINGER(0) is the only portable RST trigger
+        let _ = sock.set_linger(Some(Duration::ZERO));
+        drop(sock);
+    });
+
+    let plan = webtunnel_plan(&format!("http://127.0.0.1:{}/secret", addr.port()));
+    let (outcome, tried) =
+        webtunnel_upgrade_probe_observed(&[addr], &plan, Duration::from_secs(5)).await;
+    match &outcome {
+        Outcome::Unreachable { reason } => {
+            assert!(
+                reason.contains("read response") || reason.contains("flush"),
+                "the reset must surface as a post-connect IO failure: {reason}"
+            );
+        }
+        other => panic!("expected Unreachable, got {other:?}"),
+    }
+    assert!(
+        tried.is_empty(),
+        "non-local post-connect failures must not hand back tried addresses for DNS invalidation"
     );
 }
