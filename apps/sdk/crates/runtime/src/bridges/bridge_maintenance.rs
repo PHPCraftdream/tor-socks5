@@ -20,6 +20,8 @@ use crate::tor_watchdog::TorHandle;
 
 #[path = "bridge_maintenance/channel_probe.rs"]
 mod channel_probe;
+#[path = "bridge_maintenance/prune_dead.rs"]
+mod prune_dead;
 
 /// Test access to the channel-probe fallback store read (H15/TS19).
 /// Consumers live in cfg(test) ts19_tests, so gate on cfg(test) only:
@@ -528,12 +530,14 @@ fn refresh_routes_with_pt<'a>(
         )
         .await
         {
-            Ok(mut selected) => {
+            Ok((mut selected, dead_live)) => {
                 #[cfg(test)]
                 if crate::pt::sdk14_observer().is_some() {
                     return Ok(preferred_count(cfg, &selected.bridges));
                 }
                 if keep_current {
+                    let probe = (dead_live.as_slice(), selected.bridges.as_slice());
+                    prune_dead::drop_dead(handle, tor, active, (cfg, &configured), probe);
                     info!("keeping the preferred route that still carries Tor traffic");
                     return Ok(preferred_count(cfg, &selected.bridges).max(1));
                 }
@@ -873,46 +877,8 @@ mod tests {
 }
 
 #[cfg(test)]
-mod deficit_tests {
-    use super::compute_deficit;
-
-    #[test]
-    fn compute_deficit_zero_when_enough_usable_bridges() {
-        // 31 usable, minimum 8 → no deficit.
-        assert_eq!(compute_deficit(8, 31), 0);
-    }
-
-    #[test]
-    fn compute_deficit_triggers_when_usable_drops_below_minimum() {
-        // Production incident shape: usable count fell below the minimum —
-        // discovery must be triggered with the exact shortfall.
-        assert_eq!(compute_deficit(8, 2), 6);
-        assert_eq!(compute_deficit(8, 3), 5);
-    }
-
-    #[test]
-    fn compute_deficit_boundary_exactly_at_min() {
-        // usable == min_alive → exactly enough, no deficit.
-        assert_eq!(compute_deficit(8, 8), 0);
-    }
-
-    #[test]
-    fn compute_deficit_boundary_one_below_min() {
-        // one short of min_alive → deficit of exactly 1.
-        assert_eq!(compute_deficit(8, 7), 1);
-    }
-
-    #[test]
-    fn compute_deficit_zero_usable_is_full_deficit() {
-        assert_eq!(compute_deficit(8, 0), 8);
-    }
-
-    #[test]
-    fn compute_deficit_saturates_at_zero_when_overhealthy() {
-        // More usable than required → never goes negative.
-        assert_eq!(compute_deficit(8, 40), 0);
-    }
-}
+#[path = "bridge_maintenance/deficit_tests.rs"]
+mod deficit_tests;
 
 // --- H15/TS19 seam-aware blocking helper (moved here from `workers.rs`,
 // which was over the 1000-line file gate; this module is visible to every
