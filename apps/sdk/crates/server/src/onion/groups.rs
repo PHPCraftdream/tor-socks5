@@ -35,7 +35,7 @@ use tracing::{error, info, warn, Instrument};
 mod claim;
 
 use claim::Claim;
-pub(crate) use claim::{log_claimed, log_replaced, warn_shortage, GroupBridges};
+pub(crate) use claim::{log_claimed, log_replaced, log_starting, warn_shortage, GroupBridges};
 
 /// Most bridges a group puts circuits on at once; the rest stand by.
 const MAX_PRIMARY_GUARDS: u8 = 3;
@@ -794,13 +794,7 @@ pub(crate) async fn run_group(run: GroupRun) {
         let mut restarts = 0u32;
         let mut failed_restarts = 0u32;
         loop {
-            info!(
-                bridges = bridges.len(),
-                services = plan.entries.len(),
-                restart = restarts,
-                failed_restart = failed_restarts,
-                "starting a bridge group: bootstrapping its own Tor client"
-            );
+            log_starting(&bridges, plan.entries.len(), restarts, failed_restarts);
             let offered = {
                 let pool = pool.clone();
                 move || offered_bridges(maintenance, || pool.active_bridges())

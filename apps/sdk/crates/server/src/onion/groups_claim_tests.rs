@@ -57,8 +57,8 @@ fn seeded(name: &str, bridges: Vec<BridgeLine>) -> Arc<GroupBridges> {
     GroupBridges::new(&BTreeMap::from([(name.to_owned(), assigned(bridges))]))
 }
 
-#[test]
-fn bridge_claim_log_shows_only_safe_summaries() {
+/// Run `log` under an INFO subscriber and return what it wrote.
+fn captured_info(log: impl FnOnce()) -> String {
     use std::sync::{Arc, Mutex};
 
     struct LogBuffer(Arc<Mutex<Vec<u8>>>);
@@ -82,9 +82,26 @@ fn bridge_claim_log_shows_only_safe_summaries() {
         .with_writer(move || LogBuffer(Arc::clone(&output)))
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let bridge: BridgeLine = "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 cert=SECRET_CERT"
+    log();
+    let bytes = logs.lock().unwrap().clone();
+    String::from_utf8(bytes).unwrap()
+}
+
+fn secret_bridge() -> BridgeLine {
+    "webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://secret.invalid/secret-path?token=URLSECRET ver=0.0.3 cert=SECRET_CERT"
         .parse()
-        .expect("test bridge line parses");
+        .expect("test bridge line parses")
+}
+
+fn assert_no_secrets(logged: &str) {
+    assert!(!logged.contains("secret-path"));
+    assert!(!logged.contains("URLSECRET"));
+    assert!(!logged.contains("SECRET_CERT"));
+}
+
+#[test]
+fn bridge_claim_log_shows_only_safe_summaries() {
+    let bridge = secret_bridge();
     let claim = Claim {
         bridges: vec![bridge.clone()],
         dead: vec![bridge.clone()],
@@ -93,13 +110,24 @@ fn bridge_claim_log_shows_only_safe_summaries() {
 
     // The test submodule is `#[path]`-included inside `groups_claim`, so
     // `log_replaced` is reached through `super::`.
-    super::log_replaced(&claim);
-    let logged = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let logged = captured_info(|| super::log_replaced(&claim));
     assert!(logged.contains("bridge group replaced the bridges"));
     assert!(logged.contains("webtunnel [2001:db8::1]:443 01234567"));
-    assert!(!logged.contains("secret-path"));
-    assert!(!logged.contains("URLSECRET"));
-    assert!(!logged.contains("SECRET_CERT"));
+    assert_no_secrets(&logged);
+}
+
+#[test]
+fn the_start_log_lists_the_bridges_of_the_group_without_their_secrets() {
+    let bridges = vec![secret_bridge(), pool(2)[1].clone()];
+    let logged = captured_info(|| super::log_starting(&bridges, 3, 0, 0));
+    assert!(logged.contains("starting a bridge group"));
+    assert!(logged.contains("bridges=2"));
+    assert!(logged.contains("webtunnel [2001:db8::1]:443 01234567"));
+    assert!(
+        logged.contains(&tor_socks5_runtime::bridge_log::summary(&bridges[1])),
+        "every bridge of the group is listed, not only the first: {logged}"
+    );
+    assert_no_secrets(&logged);
 }
 
 #[test]

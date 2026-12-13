@@ -87,7 +87,9 @@ pub async fn build_tor_settings_with_pt(
     config_path: &Path,
     pt: PtBinary,
 ) -> Result<Settings> {
-    build_tor_settings_inner(cfg, config_path, &[], pt, StartupProbeMode::Cold).await
+    build_tor_settings_inner(cfg, config_path, &[], pt, StartupProbeMode::Cold)
+        .await
+        .map(|(settings, _)| settings)
 }
 
 #[cfg(test)]
@@ -96,15 +98,19 @@ pub(crate) async fn build_tor_settings_preserving_live(
     config_path: &Path,
     live: &[BridgeLine],
 ) -> Result<Settings> {
-    build_tor_settings_preserving_live_with_pt(cfg, config_path, live, PtBinary::Environment).await
+    build_tor_settings_preserving_live_with_pt(cfg, config_path, live, PtBinary::Environment)
+        .await
+        .map(|(settings, _)| settings)
 }
 
+/// Settings for the live bridges that answered, plus the live bridges this one
+/// round measured and found dead: the caller may replace those.
 pub(crate) async fn build_tor_settings_preserving_live_with_pt(
     cfg: &Config,
     config_path: &Path,
     live: &[BridgeLine],
     pt: PtBinary,
-) -> Result<Settings> {
+) -> Result<(Settings, Vec<BridgeLine>)> {
     build_tor_settings_inner(cfg, config_path, live, pt, StartupProbeMode::PreserveLive).await
 }
 
@@ -125,12 +131,12 @@ async fn build_tor_settings_inner(
     live: &[BridgeLine],
     pt: PtBinary,
     mode: StartupProbeMode,
-) -> Result<Settings> {
+) -> Result<(Settings, Vec<BridgeLine>)> {
     if let Some(pool) = cfg.pre_proxies.as_ref() {
         let endpoint = owner_settings::select_anchor(pool).await?;
         let mut settings = owner_settings::restricted_owner_settings(cfg, config_path, &pt)?;
         settings.pre_endpoint = Some(arti_wrapper::Socks5PreEndpoint::from_pool_member(endpoint));
-        return Ok(settings);
+        return Ok((settings, Vec::new()));
     }
     // Identity exclusions shared across retries: a bridge pruned by an
     // earlier round's `update_health_and_prune` (store entry removed or
@@ -166,7 +172,7 @@ async fn build_tor_settings_inner(
     // Bootstrap path: no observation sink yet — arti hasn't started
     // emitting per-guard usability events when build_tor_settings runs.
     // Failure to open another transport connection does not invalidate live traffic.
-    retain_probe_observations(&mut probed, live, &alive);
+    let dead_live = retain_probe_observations(&mut probed, live, &alive);
     // note_probe_round must see the original pre-retain probe results.
     let probed_alive = alive.clone();
     let allowed = preferred_transport_bridges(
@@ -179,13 +185,7 @@ async fn build_tor_settings_inner(
     retain_allowed_alive(&mut alive, &allowed);
     let candidates: Vec<_> = alive.iter().map(|(bridge, _)| bridge.clone()).collect();
 
-    // Update bridge health (success resets, failure bumps once per window)
-    // and prune any bridge that reached `max_fails` — from both the store
-    // and the config. Routed through the single bridge-store writer.
-    // Best-effort: never fails the bootstrap.
-    // Bootstrap path: no observation sink yet — arti hasn't started
-    // emitting per-guard usability events when build_tor_settings runs.
-    // Failure to open another transport connection does not invalidate live traffic.
+    // The same health update, routed through the single bridge-store writer.
     if let Some(ranked) =
         update_health_and_prune(config_path, &probed, &probed_alive, cfg, None, &candidates).await
     {
@@ -222,14 +222,15 @@ async fn build_tor_settings_inner(
         std::env::var_os("TOR_PT_BINARY")
     };
     let env_override = env_override.as_deref();
-    Ok(Settings {
+    let settings = Settings {
         bridges,
         pt_binary,
         extra_pt_protocols: extra_pt_protocols(env_override, &pt, cfg),
         state_dir: Some(arti_base),
         obfs4_iat_mode: cfg.bridges.iat_mode_override(),
         ..settings_for_config(cfg)
-    })
+    };
+    Ok((settings, dead_live))
 }
 
 /// The arti state base dir `build_tor_settings` hands to arti: next to the
@@ -722,20 +723,24 @@ fn filter_measured(bridges: Vec<BridgeLine>, unmeasured: &[BridgeLine]) -> Vec<B
         .collect()
 }
 
+/// Keep out of the health write a live bridge that did not answer, and return
+/// those bridges: measured this round, live, and not alive.
 fn retain_probe_observations(
     probed: &mut Vec<BridgeLine>,
     live: &[BridgeLine],
     alive: &[(BridgeLine, Duration)],
-) {
+) -> Vec<BridgeLine> {
     let live_keys: HashSet<BridgeIdentity> = live.iter().map(bridge_identity).collect();
     let alive_keys: HashSet<BridgeIdentity> = alive
         .iter()
         .map(|(bridge, _)| bridge_identity(bridge))
         .collect();
-    probed.retain(|bridge| {
+    let (kept, dead_live) = std::mem::take(probed).into_iter().partition(|bridge| {
         let key = bridge_identity(bridge);
         !live_keys.contains(&key) || alive_keys.contains(&key)
     });
+    *probed = kept;
+    dead_live
 }
 
 fn retain_allowed_alive(alive: &mut Vec<(BridgeLine, Duration)>, allowed: &[BridgeLine]) {

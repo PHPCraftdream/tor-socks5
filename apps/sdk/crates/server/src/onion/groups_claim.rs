@@ -258,6 +258,23 @@ pub(crate) fn warn_shortage(claim: &Claim) {
     }
 }
 
+/// Log the start of a group's own client with the bridges it starts on.
+pub(crate) fn log_starting(
+    bridges: &[BridgeLine],
+    services: usize,
+    restart: u32,
+    failed_restart: u32,
+) {
+    info!(
+        bridges = bridges.len(),
+        list = %bridge_list(bridges),
+        services,
+        restart,
+        failed_restart,
+        "starting a bridge group: bootstrapping its own Tor client"
+    );
+}
+
 /// Log the bridges a claim replaced. Called only once the client really runs on
 /// them, so a refused switch never reports a replacement.
 pub(crate) fn log_replaced(claim: &Claim) {

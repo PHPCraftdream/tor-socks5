@@ -939,3 +939,62 @@ async fn pruned_bridge_is_not_reprobed_from_seeds_and_retry_survives_on_distinct
         "the survivor keeps its store entry (one dead round is not a prune)"
     );
 }
+
+// G1: the maintenance loop swaps out a live bridge the probe measured dead, so
+// the round reports exactly those, not a live bridge the probe could not
+// measure (`unmeasured`); the live failure never reaches the health store.
+#[tokio::test(start_paused = true)]
+async fn preserving_live_reports_only_the_live_bridges_measured_dead() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let config_path = dir.path().join("tor.ktav");
+    let [dead_live, alive_live, unmeasured_live, free] =
+        ["71", "72", "73", "74"].map(|n| obfs4_line(&format!("203.0.113.{n}:443")));
+    let mut cfg = builder_test_config(&dead_live);
+    cfg.bridges.lines = [&dead_live, &alive_live, &unmeasured_live, &free]
+        .map(|b| b.to_string())
+        .to_vec();
+    cfg.bridges.fail_window_mins = 0;
+    cfg.bridges.max_fails = u32::MAX;
+    cfg.write(&config_path).expect("write config");
+    let mut store = BridgeStore::load(BridgeStore::resolve_path(&config_path)).expect("load store");
+    store.note_probe_round(
+        std::slice::from_ref(&dead_live),
+        &[(dead_live.clone(), Duration::from_millis(7))],
+        OffsetDateTime::now_utc(),
+        Duration::ZERO,
+        u32::MAX,
+        u32::MAX,
+    );
+    store.save().expect("seed health record");
+    let before = store.health_snapshot(&dead_live).expect("seed snapshot");
+
+    let round = bridge_probe::ProbeRound {
+        alive: vec![
+            (alive_live.clone(), Duration::from_millis(3)),
+            (free.clone(), Duration::from_millis(4)),
+        ],
+        unmeasured: vec![unmeasured_live.clone()],
+    };
+    let live = [dead_live.clone(), alive_live.clone(), unmeasured_live];
+    let (settings, reported) = with_startup_probe_script(
+        vec![round],
+        build_tor_settings_preserving_live_with_pt(
+            &cfg,
+            &config_path,
+            &live,
+            PtBinary::Environment,
+        ),
+    )
+    .await
+    .expect("two bridges answered");
+
+    assert_eq!(reported, vec![dead_live.clone()]);
+    let mut answered = settings.bridges;
+    answered.sort_by_key(ToString::to_string);
+    assert_eq!(answered, vec![alive_live, free]);
+    let after = BridgeStore::load(BridgeStore::resolve_path(&config_path))
+        .expect("reload store")
+        .health_snapshot(&dead_live)
+        .expect("live health record remains");
+    assert_eq!(after, before, "a live failure must not reach the store");
+}
