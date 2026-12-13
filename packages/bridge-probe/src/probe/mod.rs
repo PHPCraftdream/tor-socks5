@@ -253,7 +253,7 @@ impl PreparedTarget {
             && !parsed.scheme().eq_ignore_ascii_case("https")
         {
             return Err(format!(
-                "unsupported url scheme {} in url={url_str:?} (expected http or https)",
+                "unsupported url scheme {} (expected http or https)",
                 parsed.scheme()
             ));
         }
@@ -272,7 +272,7 @@ impl PreparedTarget {
                         .trim_end_matches(']')
                         .to_string()
                 })
-                .ok_or_else(|| format!("url={url_str:?} has no host"))?,
+                .ok_or_else(|| "url has no host".to_string())?,
         };
         rustls::pki_types::ServerName::try_from(sni.as_str())
             .map_err(|e| format!("invalid servername {sni:?}: {e}"))?;
@@ -305,10 +305,10 @@ impl PreparedTarget {
                             .trim_end_matches(']')
                             .to_string()
                     })
-                    .ok_or_else(|| format!("url={url_str:?} has no host"))?;
-                let port = parsed.port_or_known_default().ok_or_else(|| {
-                    format!("url={url_str:?} has no port and an unrecognised scheme")
-                })?;
+                    .ok_or_else(|| "url has no host".to_string())?;
+                let port = parsed
+                    .port_or_known_default()
+                    .ok_or_else(|| "url has no port and an unrecognised scheme".to_string())?;
                 (host, port)
             }
         };
@@ -460,9 +460,9 @@ pub(super) fn parse_webtunnel_url(url_str: &str) -> Result<url::Url, String> {
         Ok(url) => Ok(url),
         Err(url::ParseError::RelativeUrlWithoutBase) => {
             url::Url::parse(&format!("https://{url_str}"))
-                .map_err(|e| format!("invalid url={url_str:?} (even as https): {e}"))
+                .map_err(|e| format!("invalid url (even as https): {e}"))
         }
-        Err(e) => Err(format!("invalid url={url_str:?}: {e}")),
+        Err(e) => Err(format!("invalid url: {e}")),
     }
 }
 

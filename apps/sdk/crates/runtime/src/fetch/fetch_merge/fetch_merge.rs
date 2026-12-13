@@ -129,8 +129,10 @@ async fn fetch_sources(
     let (fetched, outcomes) =
         bridge_fetcher::fetch_all(tor, &sources, fetch_timeout, max_body_bytes).await;
     for o in &outcomes {
-        if let Some(ref e) = o.error {
-            warn!(label = %o.label, error = %e, "bridge source failed");
+        // The error text can embed the source URL (query tokens); the fetcher
+        // already logged the failure with its error class and status.
+        if o.error.is_some() {
+            warn!(label = %o.label, "bridge source failed");
         } else {
             info!(label = %o.label, bridges = o.bridges_extracted, "bridge source OK");
         }
