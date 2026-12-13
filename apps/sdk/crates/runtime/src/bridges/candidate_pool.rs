@@ -106,8 +106,10 @@ impl CandidatePool {
         dir.join(format!("{stem}.candidates.log"))
     }
 
-    /// Load the pool, ignoring malformed/duplicate lines. Missing file →
-    /// empty pool.
+    /// Load the pool, ignoring malformed/duplicate lines and any persisted
+    /// placeholder-endpoint candidate (`yourdomain`, `*.invalid`, …) so a
+    /// stale hand-edited pool can never feed such a line into the probe
+    /// drain. Missing file → empty pool.
     pub fn load(path: PathBuf) -> Result<Self> {
         persist_lock::cleanup_temp_files(&path);
         let mut pool = Self {
@@ -126,7 +128,9 @@ impl CandidatePool {
                 continue;
             }
             if let Ok(bridge) = line.parse::<BridgeLine>() {
-                pool.push_unique(bridge);
+                if bridge_fetcher::is_probe_safe(&bridge) {
+                    pool.push_unique(bridge);
+                }
             }
         }
         Ok(pool)
@@ -142,9 +146,10 @@ impl CandidatePool {
         }
     }
 
-    /// Merge fetched candidates, skipping any already present in the pool
-    /// or whose key is in `exclude` (the working set). Returns how many
-    /// were newly added.
+    /// Merge fetched candidates, skipping any already present in the pool,
+    /// any whose key is in `exclude` (the working set), and any with a
+    /// placeholder transport endpoint (same predicate as the source
+    /// parser), so a placeholder can never reach the probe drain.
     pub fn merge(
         &mut self,
         fetched: impl IntoIterator<Item = BridgeLine>,
@@ -153,6 +158,9 @@ impl CandidatePool {
         let mut added = 0;
         for bridge in fetched {
             if exclude.contains(&key_of(&bridge)) {
+                continue;
+            }
+            if !bridge_fetcher::is_probe_safe(&bridge) {
                 continue;
             }
             if self.push_unique(bridge) {
@@ -418,6 +426,119 @@ mod tests {
         let added = p.merge(vec![b(A), b(B), b(WT), b(A_OTHER_PARAMS)], &working);
         assert_eq!(added, 3, "only B is excluded");
         assert_eq!(p.len(), 3);
+    }
+
+    /// A persisted or fetched placeholder-endpoint candidate (template
+    /// `yourdomain` carrier / endpoint) must never be pooled, in `load`
+    /// or in `merge`; the valid control line must pass both paths.
+    #[test]
+    fn placeholder_endpoints_are_rejected_by_load_and_merge() {
+        const WT_URL_PLACEHOLDER: &str = "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=https://yourdomain/path ver=0.0.3";
+        const WT_ADDR_PLACEHOLDER: &str = "webtunnel [2001:db8::2]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF02 url=https://front.edge.net/path addr=yourdomain:9001 ver=0.0.3";
+        const WT_VALID: &str = "webtunnel [2001:db8::3]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF03 url=https://test.edge.net/path ver=0.0.3";
+
+        // merge: only the valid line is pooled.
+        let mut p = empty(PathBuf::from("mem"));
+        let added = p.merge(
+            [b(WT_URL_PLACEHOLDER), b(WT_ADDR_PLACEHOLDER), b(WT_VALID)],
+            &HashSet::new(),
+        );
+        assert_eq!(added, 1, "placeholders must not be merged into the pool");
+        assert_eq!(p.len(), 1);
+        assert!(p.bridges[0]
+            .params
+            .get("url")
+            .unwrap()
+            .contains("test.edge.net"));
+
+        // load: the same lines persisted on disk stay out of the pool.
+        let dir = tmp_dir();
+        let path = dir.join("candidates.log");
+        fs::write(
+            &path,
+            format!("{WT_URL_PLACEHOLDER}\n{WT_ADDR_PLACEHOLDER}\n{WT_VALID}\n"),
+        )
+        .unwrap();
+        let loaded = CandidatePool::load(path).expect("load");
+        assert_eq!(
+            loaded.len(),
+            1,
+            "persisted placeholder candidates must be dropped on load"
+        );
+        assert!(loaded.bridges[0]
+            .params
+            .get("url")
+            .unwrap()
+            .contains("test.edge.net"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A plain (non-webtunnel) obfs4 line with a documentation ORPort is
+    /// rejected by the probe (`usable_for_tor`), so the unified
+    /// `is_probe_safe` admission gate must keep it out of `merge` and
+    /// `load` too; the valid control line must pass both paths.
+    #[test]
+    fn documentation_obfs4_is_rejected_by_load_and_merge() {
+        const DOC_OBFS4: &str =
+            "obfs4 [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0";
+        const VALID: &str =
+            "obfs4 5.45.101.108:36781 0123456789ABCDEF0123456789ABCDEF01234567 cert=BBB iat-mode=0";
+
+        // merge: only the valid line is pooled.
+        let mut p = empty(PathBuf::from("mem"));
+        let added = p.merge([b(DOC_OBFS4), b(VALID)], &HashSet::new());
+        assert_eq!(
+            added, 1,
+            "documentation obfs4 must not be merged into the pool"
+        );
+        assert_eq!(p.len(), 1);
+        assert_eq!(p.bridges[0].addr.to_string(), "5.45.101.108:36781");
+
+        // load: the same lines persisted on disk stay out of the pool.
+        let dir = tmp_dir();
+        let path = dir.join("candidates.log");
+        fs::write(&path, format!("{DOC_OBFS4}\n{VALID}\n")).unwrap();
+        let loaded = CandidatePool::load(path).expect("load");
+        assert_eq!(
+            loaded.len(),
+            1,
+            "persisted documentation obfs4 must be dropped on load"
+        );
+        assert_eq!(loaded.bridges[0].addr.to_string(), "5.45.101.108:36781");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pool filter (`is_probe_safe`) must mirror the probe exactly: a
+    /// WebTunnel line whose url= cannot build a probe `PreparedTarget` is
+    /// rejected even when its addr= is valid, while bracketed-IPv6 and
+    /// RFC 2606 documentation carriers stay safe.
+    #[test]
+    fn is_probe_safe_matches_probe_webtunnel_identity_semantics() {
+        use bridge_fetcher::is_probe_safe;
+        // Malformed url + valid addr: probe identity is None → reject.
+        let malformed = b(
+            "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=:::: addr=pt.edge.net:9001 ver=0.0.3",
+        );
+        assert!(!is_probe_safe(&malformed));
+        let no_url = b(
+            "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 addr=pt.edge.net:9001 ver=0.0.3",
+        );
+        assert!(!is_probe_safe(&no_url));
+        // Bracketed-IPv6 URL carrier: probe identity resolves → safe.
+        let ipv6 = b(
+            "webtunnel [2001:db8::10]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=https://[2001:db8::1]/x ver=0.0.3",
+        );
+        assert!(is_probe_safe(&ipv6));
+        // Documentation domain carrier: safe.
+        let docs = b(
+            "webtunnel [2001:db8::11]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=https://example.com/x ver=0.0.3",
+        );
+        assert!(is_probe_safe(&docs));
+        // Template label on addr= (valid url host): unsafe.
+        let addr_template = b(
+            "webtunnel [2001:db8::12]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=https://front.edge.net/path addr=yourdomain:9001 ver=0.0.3",
+        );
+        assert!(!is_probe_safe(&addr_template));
     }
 
     #[test]

@@ -142,3 +142,7 @@ mod tor_watchdog_tests;
 #[cfg(test)]
 #[path = "tor_watchdog_orchestration_tests.rs"]
 mod orchestration_tests;
+
+#[cfg(test)]
+#[path = "log_contract/log_contract_tests.rs"]
+mod log_contract_tests;

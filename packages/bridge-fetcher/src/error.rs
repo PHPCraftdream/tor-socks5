@@ -53,9 +53,10 @@ pub enum FetchError {
     Http(String),
     /// The server answered with a final status that is neither 200 nor one
     /// of the redirects this client follows (301, 302, 307, 308). The
+    /// numeric status is carried for log-safe reporting; the `Display`
     /// message is the `HTTP <code>` line.
-    #[error("non-200 status: {0}")]
-    Non200(String),
+    #[error("non-200 status: HTTP {0}")]
+    Non200(u16),
     /// The response would exceed the fetch's byte budget. Checked before
     /// allocating wherever the size is knowable up front (a `Content-Length`
     /// over the cap, a chunk-size line pushing the decoded total past it)
@@ -109,4 +110,37 @@ pub enum FetchError {
         #[source]
         source: std::io::Error,
     },
+}
+
+impl FetchError {
+    /// A coarse, log-safe class for this error: one static string per
+    /// variant. `FetchError`'s `Display` embeds underlying transport strings
+    /// that can include full source URLs (query tokens included), so log
+    /// sites that must not repeat source-URL material use this instead.
+    pub fn error_class(&self) -> &'static str {
+        match self {
+            Self::InvalidUrl(_) => "invalid_url",
+            Self::TorConnect(_) => "tor_connect",
+            Self::Resolve(_) => "resolve",
+            Self::Tls(_) => "tls",
+            Self::Http(_) => "http",
+            Self::Non200(_) => "non_200",
+            Self::TooLarge { .. } => "too_large",
+            Self::IncompleteBody { .. } => "incomplete_body",
+            Self::ChunkedEncoding(_) => "chunked_encoding",
+            Self::TooManyRedirects => "too_many_redirects",
+            Self::Timeout(_) => "timeout",
+            Self::Io { .. } => "io",
+        }
+    }
+
+    /// The HTTP status code for a [`FetchError::Non200`], `None` for every
+    /// other variant. A bare number is log-safe: unlike `Display` it cannot
+    /// echo source-URL material.
+    pub fn http_status(&self) -> Option<u16> {
+        match self {
+            Self::Non200(status) => Some(*status),
+            _ => None,
+        }
+    }
 }

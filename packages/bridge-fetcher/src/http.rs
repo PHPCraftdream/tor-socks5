@@ -322,7 +322,6 @@ async fn fetch_one_inner(
         debug!(
             host = %target.dial_host,
             port = target.port,
-            path = %target.path_and_query,
             hop,
             "fetching"
         );
@@ -382,11 +381,14 @@ async fn fetch_one_inner(
                 } else if loc.starts_with('/') {
                     format!("https://{}:{}{}", target.bracketed_host(), target.port, loc)
                 } else {
-                    return Err(FetchError::Http(format!(
-                        "unsupported redirect location: {loc}"
-                    )));
+                    return Err(FetchError::Http("unsupported redirect location".to_owned()));
                 };
-                debug!(from = %current_url, to = %next, "following redirect");
+                debug!(
+                    host = %target.dial_host,
+                    port = target.port,
+                    hop,
+                    "following redirect"
+                );
                 current_url = next;
             }
         }
@@ -447,7 +449,7 @@ where
     }
 
     if resp_info.status != 200 {
-        return Err(FetchError::Non200(format!("HTTP {}", resp_info.status)));
+        return Err(FetchError::Non200(resp_info.status));
     }
 
     let body_start = resp_info.header_len;

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{bail, Context};
 use arti_wrapper::{Settings, TorTunnel};
 use bridge_line::BridgeLine;
 use proxy_config::{OnionServiceEntry, WatchdogConfig};
@@ -214,21 +214,25 @@ where
             () = token.cancelled() => return None,
             result = tokio::time::timeout(BOOTSTRAP_ATTEMPT_LIMIT, attempt()) => result,
         };
-        let error = match outcome {
+        // The error itself is intentionally not logged or kept: see the
+        // static-class comment on the warn! below. Classify the outcome
+        // before the match below moves it.
+        let timed_out = outcome.is_err();
+        match outcome {
             Ok(Ok(value)) => return Some(value),
-            Ok(Err(error)) => error.into(),
-            Err(_elapsed) => anyhow!(
-                "the attempt did not finish in {}s",
-                BOOTSTRAP_ATTEMPT_LIMIT.as_secs()
-            ),
+            Ok(Err(_error)) => {}
+            Err(_elapsed) => {}
         };
+        // A timeout is a stuck attempt, not a failed one: keep the classes
+        // distinguishable in the logs (both are still retried identically).
         failures += 1;
         let delay = retry_delay(failures);
-        // `{error:#}` keeps the whole chain: the outer error says little.
         warn!(
             attempt = failures,
             retry_in = ?delay,
-            error = %format!("{error:#}"),
+            // The anyhow chain can carry tor/config text that echoes bridge
+            // lines, so only a static class is logged.
+            error_class = if timed_out { "timeout" } else { "bootstrap" },
             "bridge group did not bootstrap; its services stay unhosted until a retry works"
         );
         tokio::select! {
@@ -430,8 +434,15 @@ where
             let attempt = match prepare(main, name, bridges, working().as_deref(), groups) {
                 Ok(prepared) => Ok((boot(prepared.settings.clone()), prepared)),
                 Err(error) => {
+                    // Safe to log `%error`: `prepare` can only fail through
+                    // `group_settings`, whose three errors are fixed static
+                    // messages (no bridges / pre_endpoint incompatible /
+                    // state_dir missing) — no settings or bridge material is
+                    // echoed. The error is returned for the retry loop's own
+                    // handling.
                     error!(
-                        %error,
+                        error = %error,
+                        error_class = "client_configure",
                         "bridge group cannot configure its client for the claimed bridges"
                     );
                     Err(error)
@@ -536,9 +547,11 @@ async fn watch_bridges(
                         settings = candidate;
                         true
                     }
-                    Err(error) => {
+                    Err(_error) => {
+                        // reconfigure_bridges errors can echo the candidate
+                        // settings (bridge lines included); static class only.
                         warn!(
-                            %error,
+                            error_class = "reconfigure",
                             "bridge group could not apply its replacement bridges; the reserved \
                              ones go back to the pool"
                         );
@@ -805,7 +818,18 @@ pub(crate) async fn run_group(run: GroupRun) {
             {
                 Ok(bootstrapped) => bootstrapped,
                 Err(error) => {
-                    error!(%error, "bridge group not started: its services are not hosted");
+                    // Safe to log `%error`: the only path that reaches this
+                    // arm is the upfront `group_settings` validation inside
+                    // `bootstrap_group` — a retryable boot failure returns
+                    // `Ok(None)` instead, so this error is always one of the
+                    // three fixed static `group_settings` messages (no
+                    // bridges / pre_endpoint incompatible / state_dir
+                    // missing) and carries no bridge material.
+                    error!(
+                        error = %error,
+                        error_class = "group_start",
+                        "bridge group not started: its services are not hosted"
+                    );
                     groups.release(&name);
                     return;
                 }

@@ -99,7 +99,17 @@ pub(crate) async fn verify_for_admission(
         move || {
             let result = admission_verification(bridge, live_cache, deadline, pt_binary);
             if let Err(error) = &result {
-                warn!(%error, "circuit-verify: admission worker failed");
+                // Safe to log `%error`: `admission_verification`'s only
+                // error sources are `tempfile::Builder::tempdir` and
+                // `resolve_pt_binary`, so the message is a temp-dir or PT
+                // binary path problem — never a bridge line or transport
+                // config. The per-bridge result below logs its own safe
+                // summary either way.
+                warn!(
+                    error = %error,
+                    error_class = "admission_verify",
+                    "circuit-verify: admission worker failed"
+                );
             }
             result
         },
@@ -809,9 +819,14 @@ pub(crate) fn verify_bridges_sequential(
         rt.shutdown_timeout(shutdown_grace);
         pt_reap::kill_marked_children();
 
-        if let Err(error) = &result {
-            warn!(transport = ?bridge.transport, addr = %bridge.addr, %error,
-                "circuit-verify: bridge check failed");
+        if let Err(_error) = &result {
+            // The check error's `Display` may embed transport config; log
+            // only the safe summary plus a static class.
+            warn!(
+                bridge = %crate::bridge_log::summary(&bridge),
+                error_class = "circuit_verify",
+                "circuit-verify: bridge check failed"
+            );
         }
         on_result(&bridge, result.map_err(|e| e.to_string()));
         let _ = std::fs::remove_dir_all(&check_dir);

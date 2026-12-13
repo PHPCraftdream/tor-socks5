@@ -502,3 +502,42 @@ async fn pre_activate_reconfigures_real_client_and_rejects_route_removal() {
         active.pre_endpoint.as_ref()
     );
 }
+
+#[test]
+fn bridge_refresh_error_logging_never_echoes_the_error_chain() {
+    struct Buf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer_output = std::sync::Arc::clone(&output);
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_target(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || Buf(std::sync::Arc::clone(&writer_output)))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    // The error chain `refresh_routes_with_pt` can surface: a
+    // `BridgesConfig::parsed` failure whose source line carries webtunnel
+    // `url=` and `cert=` material.
+    let error = anyhow::anyhow!(
+        "config has invalid bridges: url=https://hidden.invalid/pt?token=x cert=PEMBLOB"
+    );
+    log_bridge_refresh_error("bridge refresh failed; keeping current routes", &error);
+    let logged = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(
+        logged.contains("error_class=\"bridge_refresh\""),
+        "must retain the static error class, got: {logged}"
+    );
+    assert!(logged.contains("keeping current routes"), "got: {logged}");
+    assert!(!logged.contains("hidden.invalid"), "leaked url: {logged}");
+    assert!(!logged.contains("PEMBLOB"), "leaked cert: {logged}");
+}

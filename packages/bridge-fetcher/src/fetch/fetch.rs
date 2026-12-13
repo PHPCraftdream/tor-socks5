@@ -153,6 +153,20 @@ pub async fn fetch_all_direct(
     collect_fetch_results(handles).await
 }
 
+/// The single log site for a per-source fetch failure. `FetchError`'s
+/// `Display` can embed the source URL (query credentials included), so the
+/// log carries only the variant class and the bare numeric status; the
+/// structured outcome keeps its documented `Display` string for callers.
+fn log_source_failure(label: &str, error: &FetchError) {
+    warn!(
+        label = %label,
+        error_class = error.error_class(),
+        // Bare numeric status only: log-safe, no URL material.
+        http_status = error.http_status(),
+        "source fetch failed"
+    );
+}
+
 async fn collect_fetch_results(
     handles: Vec<JoinHandle<(String, Result<String, FetchError>)>>,
 ) -> (Vec<BridgeLine>, Vec<FetchOutcome>) {
@@ -162,8 +176,15 @@ async fn collect_fetch_results(
     for handle in handles {
         let (label, result) = match handle.await {
             Ok(pair) => pair,
-            Err(e) => {
-                warn!(error = %e, "fetch task panicked");
+            Err(error) => {
+                // `JoinError`'s payload is arbitrary (a panic message can
+                // embed bridge lines or source URLs), so its `Display` is
+                // never logged; only boolean classification fields are.
+                warn!(
+                    message = "fetch task panicked",
+                    is_panic = error.is_panic(),
+                    is_cancelled = error.is_cancelled(),
+                );
                 continue;
             }
         };
@@ -185,12 +206,12 @@ async fn collect_fetch_results(
                     bridges,
                 });
             }
-            Err(e) => {
-                warn!(label = %label, error = %e, "source fetch failed");
+            Err(error) => {
+                log_source_failure(&label, &error);
                 outcomes.push(FetchOutcome {
                     label,
                     bridges_extracted: 0,
-                    error: Some(e.to_string()),
+                    error: Some(error.to_string()),
                     bridges: Vec::new(),
                 });
             }
@@ -199,3 +220,7 @@ async fn collect_fetch_results(
 
     (all_bridges, outcomes)
 }
+
+#[cfg(test)]
+#[path = "fetch_tests.rs"]
+mod tests;
