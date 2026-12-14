@@ -458,3 +458,10 @@ services: [
   timeout**, and a refused or timed-out target closes that stream only. A
   service whose launch fails is retried with a backoff from 30 s up to
   5 minutes.
+- **A stream with no traffic in either direction for 300 s is closed**, on
+  both sides, so a stalled or hostile client cannot hold a stream slot and two
+  sockets forever. Active transfers are not limited, and a half-close still
+  reaches the other side. A site that keeps a connection open without sending
+  anything (a long poll, an event stream, a WebSocket without pings) should
+  send a keep-alive more often than every 300 s. The limit is fixed; it is not a
+  setting.
