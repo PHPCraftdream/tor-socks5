@@ -6,11 +6,13 @@
 //! claimed until that client has actually switched: a reservation claims the
 //! new bridges at once and keeps the old ones until the switch is known to have
 //! worked.
+//!
+//! A group whose client is re-created swaps part of its bridges for free ones,
+//! so a set that passes the probe but carries no Tor traffic is left over time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-#[cfg(test)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_line::BridgeLine;
 use tracing::{info, warn};
@@ -33,6 +35,7 @@ pub(crate) struct Claim {
 
 impl Claim {
     /// Dead bridges left in the set for want of a free replacement.
+    #[cfg(test)]
     pub(crate) fn unreplaced(&self) -> usize {
         self.dead.len().saturating_sub(self.taken.len())
     }
@@ -89,6 +92,108 @@ pub(crate) fn plan_claim(
     }
 }
 
+/// What one rotation did to a group's set before its client is re-created.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Rotation {
+    /// The kept bridges in their order, then the added ones.
+    pub(crate) bridges: Vec<BridgeLine>,
+    pub(crate) dropped: Vec<BridgeLine>,
+    pub(crate) added: Vec<BridgeLine>,
+}
+
+/// Decide one rotation without touching the registry: half of `current`
+/// (rounded up) is swapped for free bridges of `working`, dead ones first, then
+/// the ones held longest. Bridges never rotated out come first, in bridge-line
+/// order; `retired` (oldest first) is used only once they run out. Fewer free
+/// bridges swap fewer; the group's size never changes.
+pub(crate) fn plan_rotation(
+    current: &[BridgeLine],
+    working: &[BridgeLine],
+    taken: &BTreeSet<String>,
+    retired: &[BridgeLine],
+) -> Rotation {
+    let key = ToString::to_string;
+    let current_keys: BTreeSet<String> = current.iter().map(key).collect();
+    let working_keys: BTreeSet<String> = working.iter().map(key).collect();
+    let retired_keys: Vec<String> = retired.iter().map(key).collect();
+    let mut free: Vec<(String, BridgeLine)> = working
+        .iter()
+        .map(|bridge| (bridge.to_string(), bridge.clone()))
+        .filter(|(k, _)| !current_keys.contains(k) && !taken.contains(k))
+        .collect();
+    free.sort_by(|a, b| a.0.cmp(&b.0));
+    free.dedup_by(|a, b| a.0 == b.0);
+    let (mut used, fresh): (Vec<_>, Vec<_>) = free
+        .into_iter()
+        .partition(|(k, _)| retired_keys.contains(k));
+    used.sort_by_key(|(k, _)| retired_keys.iter().position(|r| r == k));
+    let added: Vec<BridgeLine> = fresh
+        .into_iter()
+        .chain(used)
+        .take(current.len().div_ceil(2))
+        .map(|(_, bridge)| bridge)
+        .collect();
+    let (dead, alive): (Vec<&BridgeLine>, Vec<&BridgeLine>) = current
+        .iter()
+        .partition(|bridge| !working_keys.contains(&bridge.to_string()));
+    let dropped: Vec<BridgeLine> = dead
+        .into_iter()
+        .chain(alive)
+        .take(added.len())
+        .cloned()
+        .collect();
+    let mut bridges: Vec<BridgeLine> = current
+        .iter()
+        .filter(|bridge| !dropped.contains(bridge))
+        .cloned()
+        .collect();
+    bridges.extend(added.iter().cloned());
+    Rotation {
+        bridges,
+        dropped,
+        added,
+    }
+}
+
+/// How often a shortage that stays the same is repeated in the log.
+pub(crate) const SHORTAGE_REMINDER: Duration = Duration::from_secs(600);
+
+/// What the log says about a group's shortage at one check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShortageNote {
+    Quiet,
+    /// A new shortage, or one with other bridges than the last one.
+    Warn,
+    /// The same shortage, [`SHORTAGE_REMINDER`] after it was last logged.
+    Remind,
+    /// Every dead bridge has a replacement again.
+    Resolved,
+}
+
+/// The last shortage logged for a group: its unreplaced bridges and when.
+#[derive(Debug, Clone)]
+struct Shortage {
+    key: Vec<String>,
+    logged: Instant,
+}
+
+/// Decide what to log for a group whose unreplaced dead bridges are `key`
+/// (sorted), given the last shortage logged for it.
+fn shortage_note(previous: Option<&Shortage>, key: &[String], now: Instant) -> ShortageNote {
+    match previous {
+        None if key.is_empty() => ShortageNote::Quiet,
+        Some(_) if key.is_empty() => ShortageNote::Resolved,
+        Some(last) if last.key == key => {
+            if now.saturating_duration_since(last.logged) >= SHORTAGE_REMINDER {
+                ShortageNote::Remind
+            } else {
+                ShortageNote::Quiet
+            }
+        }
+        _ => ShortageNote::Warn,
+    }
+}
+
 /// Test-only rendezvous between choosing free bridges and recording them. A
 /// claim that reaches it waits briefly for a second claim to reach it too. Two
 /// claims can meet here only if choosing and recording are not done under one
@@ -130,6 +235,9 @@ impl Midpoint {
 #[derive(Debug, Default)]
 pub(crate) struct GroupBridges {
     groups: Mutex<BTreeMap<String, Vec<BridgeLine>>>,
+    /// The last shortage logged per group, so an unchanged one is not repeated
+    /// at every check.
+    shortages: Mutex<BTreeMap<String, Shortage>>,
     #[cfg(test)]
     midpoint: Midpoint,
 }
@@ -144,6 +252,7 @@ impl GroupBridges {
             .collect();
         Arc::new(Self {
             groups: Mutex::new(groups),
+            shortages: Mutex::default(),
             #[cfg(test)]
             midpoint: Midpoint::default(),
         })
@@ -166,11 +275,7 @@ impl GroupBridges {
     /// either meanwhile.
     fn reserve(&self, group: &str, current: &[BridgeLine], working: &[BridgeLine]) -> Claim {
         let mut groups = self.lock();
-        let taken: BTreeSet<String> = groups
-            .iter()
-            .filter(|(name, _)| name.as_str() != group)
-            .flat_map(|(_, bridges)| bridges.iter().map(ToString::to_string))
-            .collect();
+        let taken = held_by_others(&groups, group);
         let claim = plan_claim(current, working, &taken);
         if claim.taken.is_empty() {
             return claim;
@@ -209,9 +314,80 @@ impl GroupBridges {
         claim
     }
 
+    /// Swap part of a group's bridges for free ones before its client is
+    /// re-created, choosing and recording under one lock hold. `bridges` becomes
+    /// the new set; `retired` collects what was rotated out, so it is tried
+    /// again only after every other free bridge.
+    pub(crate) fn rotate_for_restart(
+        &self,
+        group: &str,
+        bridges: &mut Vec<BridgeLine>,
+        working: &[BridgeLine],
+        retired: &mut Vec<BridgeLine>,
+    ) -> Rotation {
+        let rotation = {
+            let mut groups = self.lock();
+            let taken = held_by_others(&groups, group);
+            let rotation = plan_rotation(bridges, working, &taken, retired);
+            if !rotation.added.is_empty() {
+                groups.insert(group.to_owned(), rotation.bridges.clone());
+            }
+            rotation
+        };
+        log_rotation(&rotation);
+        if !rotation.added.is_empty() {
+            retired.retain(|bridge| !rotation.added.contains(bridge));
+            retired.extend(rotation.dropped.iter().cloned());
+            *bridges = rotation.bridges.clone();
+        }
+        rotation
+    }
+
+    /// Log a claim's shortage once when it starts or changes, then every
+    /// [`SHORTAGE_REMINDER`] while it lasts, and once when it is over.
+    pub(crate) fn report_shortage(&self, group: &str, claim: &Claim) -> ShortageNote {
+        self.report_shortage_at(group, claim, Instant::now())
+    }
+
+    pub(crate) fn report_shortage_at(
+        &self,
+        group: &str,
+        claim: &Claim,
+        now: Instant,
+    ) -> ShortageNote {
+        let mut key: Vec<String> = claim
+            .dead
+            .iter()
+            .skip(claim.taken.len())
+            .map(ToString::to_string)
+            .collect();
+        key.sort();
+        let mut shortages = self
+            .shortages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let note = shortage_note(shortages.get(group), &key, now);
+        match note {
+            ShortageNote::Quiet => {}
+            ShortageNote::Resolved => {
+                shortages.remove(group);
+            }
+            ShortageNote::Warn | ShortageNote::Remind => {
+                shortages.insert(group.to_owned(), Shortage { key, logged: now });
+            }
+        }
+        drop(shortages);
+        log_shortage(note, claim);
+        note
+    }
+
     /// The group is gone: its bridges are free for the groups that remain.
     pub(crate) fn release(&self, group: &str) {
         self.lock().remove(group);
+        self.shortages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(group);
     }
 
     /// The bridges a group works with now.
@@ -245,15 +421,46 @@ fn bridge_list(bridges: &[BridgeLine]) -> String {
         .join(", ")
 }
 
-/// Warn about dead bridges no free bridge could replace: the group keeps them.
-pub(crate) fn warn_shortage(claim: &Claim) {
-    if claim.unreplaced() > 0 {
-        warn!(
+/// The bridges every group but `group` holds.
+fn held_by_others(groups: &BTreeMap<String, Vec<BridgeLine>>, group: &str) -> BTreeSet<String> {
+    groups
+        .iter()
+        .filter(|(name, _)| name.as_str() != group)
+        .flat_map(|(_, bridges)| bridges.iter().map(ToString::to_string))
+        .collect()
+}
+
+/// Log a shortage as [`GroupBridges::report_shortage`] decided.
+fn log_shortage(note: ShortageNote, claim: &Claim) {
+    match note {
+        ShortageNote::Quiet => {}
+        ShortageNote::Warn | ShortageNote::Remind => warn!(
             dead = claim.dead.len(),
             replaced = claim.taken.len(),
             bridges = %bridge_list(&claim.dead),
+            reminder = note == ShortageNote::Remind,
+            remind_every_s = SHORTAGE_REMINDER.as_secs(),
             "the process's working list has no free bridge for all of this group's dead \
-             bridges: the group keeps the rest and tries again on the next check"
+             bridges: the group keeps the rest and tries again on every check"
+        ),
+        ShortageNote::Resolved => {
+            info!("every dead bridge of this group has a free replacement again");
+        }
+    }
+}
+
+/// Log a rotation before a group's client is re-created.
+fn log_rotation(rotation: &Rotation) {
+    if rotation.added.is_empty() {
+        warn!(
+            "no free working bridge to swap in: the group's next client starts on the same \
+             bridges"
+        );
+    } else {
+        info!(
+            dropped = %bridge_list(&rotation.dropped),
+            added = %bridge_list(&rotation.added),
+            "bridge group swaps part of its bridges for free ones before re-creating its client"
         );
     }
 }
