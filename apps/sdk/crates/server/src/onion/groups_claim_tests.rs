@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arti_wrapper::Settings;
 use bridge_line::BridgeLine;
@@ -15,7 +15,7 @@ use super::super::{
     apply_claim, bootstrap_group, close_generation, offered_bridges, stop_before_release, Assigned,
     GroupTask,
 };
-use super::{plan_claim, Claim, GroupBridges};
+use super::{plan_claim, plan_rotation, Claim, GroupBridges, ShortageNote, SHORTAGE_REMINDER};
 
 fn pool(count: usize) -> Vec<BridgeLine> {
     (0..count)
@@ -625,4 +625,212 @@ async fn a_group_without_maintenance_bootstraps_on_the_bridges_it_was_given() {
         "with maintenance off the group keeps the bridges it was given"
     );
     assert_eq!(prepared.settings.bridges, dead);
+}
+
+#[test]
+fn a_rotation_swaps_half_of_the_set_for_free_bridges() {
+    let pool = pool(6);
+    let rotation = plan_rotation(&pool[..2], &pool, &BTreeSet::new(), &[]);
+    assert_eq!(
+        rotation.dropped,
+        vec![pool[0].clone()],
+        "the bridge held longest goes"
+    );
+    assert_eq!(rotation.added, vec![pool[2].clone()]);
+    assert_eq!(rotation.bridges, vec![pool[1].clone(), pool[2].clone()]);
+
+    let odd = plan_rotation(&pool[..3], &pool, &BTreeSet::new(), &[]);
+    assert_eq!(odd.added.len(), 2, "half of three, rounded up");
+    assert_eq!(
+        odd.bridges.len(),
+        3,
+        "a rotation never changes the group's size"
+    );
+}
+
+#[test]
+fn a_rotation_drops_a_dead_bridge_first() {
+    let pool = pool(4);
+    let working = vec![pool[0].clone(), pool[2].clone(), pool[3].clone()];
+    let rotation = plan_rotation(&pool[..2], &working, &BTreeSet::new(), &[]);
+    assert_eq!(rotation.dropped, vec![pool[1].clone()]);
+    assert_eq!(rotation.bridges, vec![pool[0].clone(), pool[2].clone()]);
+}
+
+#[test]
+fn a_rotation_never_takes_a_bridge_another_group_holds() {
+    let pool = pool(4);
+    let taken = BTreeSet::from([pool[2].to_string()]);
+    let rotation = plan_rotation(&pool[..2], &pool, &taken, &[]);
+    assert_eq!(rotation.added, vec![pool[3].clone()]);
+}
+
+#[test]
+fn a_rotation_reuses_rotated_out_bridges_only_after_the_fresh_ones() {
+    let pool = pool(7);
+    let retired = vec![pool[6].clone(), pool[4].clone()];
+    let rotation = plan_rotation(&pool[..4], &pool, &BTreeSet::new(), &retired);
+    assert_eq!(
+        rotation.added,
+        vec![pool[5].clone(), pool[6].clone()],
+        "the fresh bridge first, then the one rotated out longest ago"
+    );
+}
+
+#[test]
+fn without_free_bridges_a_rotation_keeps_the_set() {
+    let pool = pool(2);
+    let rotation = plan_rotation(&pool, &pool, &BTreeSet::new(), &[]);
+    assert!(rotation.added.is_empty());
+    assert!(rotation.dropped.is_empty());
+    assert_eq!(rotation.bridges, pool);
+}
+
+#[test]
+fn consecutive_rotations_walk_the_whole_pool_and_are_recorded() {
+    let pool = pool(4);
+    let registry = seeded("a", pool[..2].to_vec());
+    let mut bridges = pool[..2].to_vec();
+    let mut retired = Vec::new();
+
+    registry.rotate_for_restart("a", &mut bridges, &pool, &mut retired);
+    assert_eq!(bridges, vec![pool[1].clone(), pool[2].clone()]);
+    registry.rotate_for_restart("a", &mut bridges, &pool, &mut retired);
+    assert_eq!(bridges, vec![pool[2].clone(), pool[3].clone()]);
+    assert_eq!(retired, vec![pool[0].clone(), pool[1].clone()]);
+    registry.rotate_for_restart("a", &mut bridges, &pool, &mut retired);
+    assert_eq!(
+        bridges,
+        vec![pool[3].clone(), pool[0].clone()],
+        "once the fresh bridges run out the oldest rotated-out one comes back"
+    );
+    assert_eq!(retired, vec![pool[1].clone(), pool[2].clone()]);
+    assert_eq!(registry.bridges_of("a"), Some(bridges));
+}
+
+#[test]
+fn a_rotation_leaves_the_other_groups_bridges_alone() {
+    let pool = pool(5);
+    let registry = GroupBridges::new(&BTreeMap::from([
+        ("a".to_owned(), assigned(pool[..2].to_vec())),
+        ("b".to_owned(), assigned(pool[2..4].to_vec())),
+    ]));
+    let mut bridges = pool[..2].to_vec();
+    let rotation = registry.rotate_for_restart("a", &mut bridges, &pool, &mut Vec::new());
+    assert_eq!(rotation.added, vec![pool[4].clone()]);
+    assert_eq!(registry.bridges_of("b"), Some(pool[2..4].to_vec()));
+}
+
+#[test]
+fn the_rotation_log_shows_only_safe_summaries() {
+    let bridge = secret_bridge();
+    let registry = seeded("a", vec![bridge.clone(), pool(1)[0].clone()]);
+    let working = vec![bridge.clone(), pool(1)[0].clone(), pool(3)[2].clone()];
+    let logged = captured_info(|| {
+        registry.rotate_for_restart(
+            "a",
+            &mut vec![bridge, pool(1)[0].clone()],
+            &working,
+            &mut Vec::new(),
+        );
+    });
+    assert!(logged.contains("swaps part of its bridges"), "{logged}");
+    assert!(
+        logged.contains("webtunnel [2001:db8::1]:443 01234567"),
+        "{logged}"
+    );
+    assert_no_secrets(&logged);
+}
+
+fn shortage(dead: &[BridgeLine]) -> Claim {
+    Claim {
+        bridges: dead.to_vec(),
+        dead: dead.to_vec(),
+        taken: Vec::new(),
+    }
+}
+
+#[test]
+fn an_unchanged_shortage_is_logged_once_and_then_every_reminder() {
+    let pool = pool(3);
+    let registry = seeded("a", pool[..2].to_vec());
+    let t0 = Instant::now();
+    let at = |secs| t0 + Duration::from_secs(secs);
+    let one = shortage(&pool[1..2]);
+    assert_eq!(
+        registry.report_shortage_at("a", &one, t0),
+        ShortageNote::Warn
+    );
+    assert_eq!(
+        registry.report_shortage_at("a", &one, at(45)),
+        ShortageNote::Quiet
+    );
+    assert_eq!(
+        registry.report_shortage_at("a", &one, at(590)),
+        ShortageNote::Quiet
+    );
+    let remind = SHORTAGE_REMINDER.as_secs();
+    assert_eq!(
+        registry.report_shortage_at("a", &one, at(remind)),
+        ShortageNote::Remind
+    );
+    assert_eq!(
+        registry.report_shortage_at("a", &one, at(remind + 45)),
+        ShortageNote::Quiet
+    );
+    let two = shortage(&pool[..2]);
+    assert_eq!(
+        registry.report_shortage_at("a", &two, at(remind + 90)),
+        ShortageNote::Warn,
+        "other dead bridges are a new shortage"
+    );
+    let none = shortage(&[]);
+    assert_eq!(
+        registry.report_shortage_at("a", &none, at(remind + 135)),
+        ShortageNote::Resolved
+    );
+    assert_eq!(
+        registry.report_shortage_at("a", &none, at(remind + 180)),
+        ShortageNote::Quiet
+    );
+}
+
+#[test]
+fn shortages_are_tracked_per_group_and_forgotten_on_release() {
+    let pool = pool(3);
+    let registry = two_groups(pool[..2].to_vec());
+    let now = Instant::now();
+    let one = shortage(&pool[1..2]);
+    assert_eq!(
+        registry.report_shortage_at("a", &one, now),
+        ShortageNote::Warn
+    );
+    assert_eq!(
+        registry.report_shortage_at("b", &one, now),
+        ShortageNote::Warn
+    );
+    registry.release("a");
+    assert_eq!(
+        registry.report_shortage_at("a", &one, now),
+        ShortageNote::Warn
+    );
+    assert_eq!(
+        registry.report_shortage_at("b", &one, now),
+        ShortageNote::Quiet
+    );
+}
+
+#[test]
+fn a_fully_replaced_claim_is_no_shortage() {
+    let pool = pool(3);
+    let registry = seeded("a", pool[..2].to_vec());
+    let replaced = Claim {
+        bridges: vec![pool[0].clone(), pool[2].clone()],
+        dead: vec![pool[1].clone()],
+        taken: vec![pool[2].clone()],
+    };
+    assert_eq!(
+        registry.report_shortage_at("a", &replaced, Instant::now()),
+        ShortageNote::Quiet
+    );
 }

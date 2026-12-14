@@ -418,8 +418,15 @@ services: [
   one, never by one another group holds, and a bridge is kept until the client
   accepted its replacement. A failed or stuck bootstrap is retried with a
   growing pause; a client with no reachable service for the watchdog's stale
-  window is re-created; a group stops only when every service failed for a
-  reason a new client cannot fix (keys, configuration). `[watchdog]
+  window (or, if it never had one, for 10 minutes, doubling per restart up to
+  30) is re-created, and half of its bridges (rounded up) are first swapped for
+  free working ones, so a set that answers the probe but carries no Tor traffic
+  is left. Bridges rotated out are tried again only after every other free
+  one. When no bridge is free the next client starts on the same set. A group
+  stops only when every service failed for a reason a new client cannot fix
+  (keys, configuration). When the working list has no free bridge for a dead
+  one, the warning is logged once, again every 10 minutes while it lasts, and
+  an info line says when it is over. `[watchdog]
   enabled: false` turns this maintenance off for groups as well. A bridge counts
   as dead when the process dropped it from its working list, not by a verdict
   of its own, and a service's status is the last one published, so a client that
@@ -429,9 +436,12 @@ services: [
   (`bridges: 2`, one service) against real bridges was measured once: its client
   was ready within seconds of the group starting, on the process client's
   directory cache without downloading the consensus again, and the service
-  answered through the proxy. Failure of a group's bridge, replacing it and
-  re-creating a client have not been measured live, and neither have several
-  groups at once. Try one group before relying on many.
+  answered through the proxy. On a test stand with stand-in bridges (they
+  answer the probe, carry no Tor traffic) the group re-created its client after
+  the start window, replaced bridges the process dropped, and kept working
+  with a partial replacement when the pool ran short. The failure of a real
+  bridge under a reachable group and several groups at once have not been
+  measured live. Try one group before relying on many.
 
 ## Limitations
 

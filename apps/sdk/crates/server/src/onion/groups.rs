@@ -8,7 +8,8 @@
 //! claimed from the process client's working list, under one lock hold so two
 //! groups never take the same free bridge: a bridge the process drops is
 //! replaced before the next bootstrap attempt and on every maintenance tick,
-//! and a client that stops hosting the group's services is re-created. Both
+//! and a client that stops hosting the group's services is re-created on a set
+//! with half of its bridges swapped for free ones. Both
 //! repairs stay inside the group: nothing here writes the process client's
 //! bridge file, bridge store or slots.
 
@@ -35,7 +36,7 @@ use tracing::{error, info, warn, Instrument};
 mod claim;
 
 use claim::Claim;
-pub(crate) use claim::{log_claimed, log_replaced, log_starting, warn_shortage, GroupBridges};
+pub(crate) use claim::{log_claimed, log_replaced, log_starting, GroupBridges};
 
 /// Most bridges a group puts circuits on at once; the rest stand by.
 const MAX_PRIMARY_GUARDS: u8 = 3;
@@ -248,8 +249,9 @@ where
 /// under this.
 const GROUP_START_WINDOW: Duration = Duration::from_secs(600);
 
-/// Ceiling of that window for a group that keeps failing to get reachable: a
-/// hopeless group is cycled at this cadence instead of faster.
+/// Ceiling of that window for a group that keeps failing to get reachable: such
+/// a group is cycled at this cadence instead of faster, each new client on a set
+/// with half of its bridges swapped, until free bridges run out.
 const GROUP_START_WINDOW_MAX: Duration = Duration::from_secs(1800);
 
 /// How many further clients a group whose host failed every service is given
@@ -393,7 +395,7 @@ fn prepare(
 ) -> anyhow::Result<Prepared> {
     if let Some(working) = working {
         let claim = groups.claim(group, bridges, working);
-        warn_shortage(&claim);
+        groups.report_shortage(group, &claim);
         // No client exists yet, so this is a claim, not a replacement.
         log_claimed(&claim);
         *bridges = claim.bridges;
@@ -487,7 +489,7 @@ fn apply_claim(
     switch: impl FnOnce(&[BridgeLine]) -> bool,
 ) -> Option<Claim> {
     let claim = groups.reserve_for(name, current, working);
-    warn_shortage(&claim);
+    groups.report_shortage(name, &claim);
     if claim.taken.is_empty() {
         return None;
     }
@@ -793,6 +795,8 @@ pub(crate) async fn run_group(run: GroupRun) {
         let mut bridges = assigned.bridges;
         let mut restarts = 0u32;
         let mut failed_restarts = 0u32;
+        // Bridges rotated out, oldest first: tried again only after the rest.
+        let mut retired = Vec::new();
         loop {
             log_starting(&bridges, plan.entries.len(), restarts, failed_restarts);
             let offered = {
@@ -922,6 +926,9 @@ pub(crate) async fn run_group(run: GroupRun) {
                     );
                 }
             }
+            // A set that passes the probe but carries no Tor traffic is never
+            // dropped by a claim, so the next client gets other bridges.
+            groups.rotate_for_restart(&name, &mut bridges, &pool.active_bridges(), &mut retired);
         }
     }
     .instrument(task_span)
