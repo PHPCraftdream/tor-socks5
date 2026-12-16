@@ -404,4 +404,113 @@ allowed_clients: 192.168.1*
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// A registry as a person keeps it: comments on top and between records.
+    const HAND_EDITED: &str = "## Accounts of the proxy.
+users: [
+    { name: alice, hash: h1, is_enabled: true, allowed_onion: false }
+    ## bob is the test account
+    { name: bob, hash: h2, is_enabled: true, allowed_onion: false }
+]
+";
+
+    fn hand_edited(dir: &Path) -> PathBuf {
+        let path = dir.join("users-comments.ktav");
+        fs::write(&path, HAND_EDITED).unwrap();
+        path
+    }
+
+    #[test]
+    fn saving_an_unchanged_registry_leaves_the_file_as_it_is() {
+        let dir = tmp_dir();
+        let path = hand_edited(&dir);
+        UsersConfig::load(&path).unwrap().save(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), HAND_EDITED);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_account_keeps_the_comments_of_the_file() {
+        let dir = tmp_dir();
+        let path = hand_edited(&dir);
+        let mut cfg = UsersConfig::load(&path).unwrap();
+        cfg.find_mut("alice").unwrap().is_enabled = false;
+        cfg.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("## Accounts of the proxy."), "{text}");
+        assert!(text.contains("## bob is the test account"), "{text}");
+        let reloaded = UsersConfig::load(&path).unwrap();
+        assert!(!reloaded.find("alice").unwrap().is_enabled);
+        assert!(reloaded.find("bob").unwrap().is_enabled);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_hash_and_flag_keep_the_comments_of_the_file() {
+        let dir = tmp_dir();
+        let path = hand_edited(&dir);
+        let mut cfg = UsersConfig::load(&path).unwrap();
+        let bob = cfg.find_mut("bob").unwrap();
+        bob.hash = "h3".into();
+        bob.allowed_onion = true;
+        cfg.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("## bob is the test account"), "{text}");
+        let reloaded = UsersConfig::load(&path).unwrap();
+        assert_eq!(reloaded.find("bob").unwrap().hash, "h3");
+        assert!(reloaded.find("bob").unwrap().allowed_onion);
+        assert_eq!(reloaded.find("alice").unwrap().hash, "h1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removed_account_keeps_the_top_comment() {
+        let dir = tmp_dir();
+        let path = hand_edited(&dir);
+        let mut cfg = UsersConfig::load(&path).unwrap();
+        cfg.users.retain(|user| user.name != "alice");
+        cfg.save(&path).unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("## Accounts of the proxy."), "{text}");
+        let reloaded = UsersConfig::load(&path).unwrap();
+        assert!(reloaded.find("alice").is_none());
+        assert_eq!(reloaded.users.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_added_account_is_saved_next_to_the_comments() {
+        let dir = tmp_dir();
+        let path = hand_edited(&dir);
+        let mut cfg = UsersConfig::load(&path).unwrap();
+        cfg.users.push(user("carol", true));
+        cfg.save(&path).unwrap();
+
+        let reloaded = UsersConfig::load(&path).unwrap();
+        let names: Vec<&str> = reloaded.users.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["alice", "bob", "carol"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_registry_is_replaced_by_the_saved_one() {
+        let dir = tmp_dir();
+        let path = dir.join("users-broken.ktav");
+        fs::write(
+            &path,
+            "users: [
+",
+        )
+        .unwrap();
+        UsersConfig {
+            users: vec![user("alice", true)],
+        }
+        .save(&path)
+        .unwrap();
+        assert_eq!(UsersConfig::load(&path).unwrap().users.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

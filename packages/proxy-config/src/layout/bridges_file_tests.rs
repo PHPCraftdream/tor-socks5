@@ -125,3 +125,106 @@ fn a_bridges_wrapper_inside_the_bridges_file_is_rejected() {
     assert!(Config::load_with_override(Some(&path)).is_err());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_rewrite_of_the_pool_file_keeps_the_comments() {
+    let dir = tmp_dir("keep-comments");
+    let path = dir.join("tor-socks5.ktav");
+    let mut config = Config::default();
+    config.write(&path).unwrap();
+    let pool_path = Config::bridges_path(&path);
+    let written = fs::read_to_string(&pool_path).unwrap();
+    fs::write(
+        &pool_path,
+        format!("## my own notes on the pool\n{written}"),
+    )
+    .unwrap();
+
+    config.bridges.min_alive = 23;
+    config.write_bridges(&path).unwrap();
+
+    let text = fs::read_to_string(&pool_path).unwrap();
+    assert!(text.contains("## my own notes on the pool"), "{text}");
+    assert_eq!(load(&path).bridges.min_alive, 23);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_new_bridge_line_is_saved_next_to_the_comments() {
+    let dir = tmp_dir("new-line");
+    let path = dir.join("tor-socks5.ktav");
+    let mut config = Config::default();
+    config.write(&path).unwrap();
+    let pool_path = Config::bridges_path(&path);
+    let written = fs::read_to_string(&pool_path).unwrap();
+    fs::write(
+        &pool_path,
+        format!("## my own notes on the pool\n{written}"),
+    )
+    .unwrap();
+
+    config.bridges.lines.push(LINE.to_owned());
+    config.write_bridges(&path).unwrap();
+
+    let text = fs::read_to_string(&pool_path).unwrap();
+    assert!(text.contains("## my own notes on the pool"), "{text}");
+    assert_eq!(load(&path).bridges.lines, vec![LINE.to_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saving_the_same_pool_twice_changes_nothing() {
+    let dir = tmp_dir("same-twice");
+    let path = dir.join("tor-socks5.ktav");
+    let mut config = Config::default();
+    config.bridges.lines = vec![LINE.to_owned()];
+    config.write(&path).unwrap();
+    let pool_path = Config::bridges_path(&path);
+    let written = fs::read_to_string(&pool_path).unwrap();
+    fs::write(
+        &pool_path,
+        format!("## my own notes on the pool\n{written}"),
+    )
+    .unwrap();
+    let before = fs::read_to_string(&pool_path).unwrap();
+
+    config.write_bridges(&path).unwrap();
+
+    assert_eq!(fs::read_to_string(&pool_path).unwrap(), before);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_broken_pool_file_is_replaced_by_the_saved_pool() {
+    let dir = tmp_dir("broken-pool");
+    let path = dir.join("tor-socks5.ktav");
+    let mut config = Config::default();
+    config.bridges.lines = vec![LINE.to_owned()];
+    config.write(&path).unwrap();
+    fs::write(Config::bridges_path(&path), "lines: [\n").unwrap();
+
+    config.write_bridges(&path).unwrap();
+
+    let text = fs::read_to_string(Config::bridges_path(&path)).unwrap();
+    assert!(text.starts_with("## "), "{text}");
+    assert_eq!(load(&path).bridges.lines, vec![LINE.to_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rewrite_of_the_main_config_keeps_the_comments() {
+    let dir = tmp_dir("main-comments");
+    let path = dir.join("tor-socks5.ktav");
+    let mut config = Config::default();
+    config.write(&path).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    fs::write(&path, format!("## my own notes on the proxy\n{written}")).unwrap();
+
+    config.listen = vec!["127.0.0.1:2080".to_owned()];
+    config.write(&path).unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("## my own notes on the proxy"), "{text}");
+    assert_eq!(load(&path).listen, vec!["127.0.0.1:2080".to_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
