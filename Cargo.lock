@@ -3928,6 +3928,8 @@ name = "persist-lock"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "ktav",
+ "serde",
 ]
 
 [[package]]

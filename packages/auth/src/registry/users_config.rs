@@ -83,9 +83,12 @@ impl UsersConfig {
     /// concurrent reader's stale-temp cleanup only deletes a temp whose
     /// owner provably died (TS17-01/04 class). The final rename is
     /// atomic: readers see the old or the new full file, never a torn
-    /// one. Creates the parent directory if missing.
+    /// one. Creates the parent directory if missing. An existing file is
+    /// edited in place (only the changed values), so its comments stay.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let body = ktav::to_string(self).context("serialise users config")?;
+        let old = fs::read_to_string(path).ok();
+        let body = persist_lock::render_update(old.as_deref(), self, "")
+            .context("serialise users config")?;
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut guard = persist_lock::TempFileGuard::create(path, seq)?;
         guard

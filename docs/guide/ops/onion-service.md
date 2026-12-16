@@ -89,7 +89,8 @@ tor-socks5 onion remove <NICK> --yes           # delete the service and its key
   file states an address that the key does not give, the service does not
   start (the log names both addresses, never the key).
 - **A service without a key** gets one at its first start, and the program
-  rewrites the file with the key and the address (comments are not kept).
+  edits the file to add the key and the address; the rest of the file, comments
+  included, stays as it is.
 - **`new` and `import` refuse to overwrite** an existing identity unless
   `--force` is given — overwriting changes the address. With `--port` they
   set the ports (and enable the service); without it a new service is

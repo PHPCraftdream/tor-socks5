@@ -1,7 +1,8 @@
 //! The bridge pool configuration (`lines`, `sources`, thresholds) lives in
 //! its own file next to the main config: `<stem>.bridges.ktav`, the same
 //! sibling convention as `<stem>.users.ktav`. The program rewrites this file
-//! as the pool changes, so the hand-edited main config is left alone.
+//! as the pool changes, so the hand-edited main config is left alone; only
+//! the values that changed are edited, so comments in the file stay.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,10 +33,15 @@ impl Config {
     /// this, so the main config is never rewritten behind the operator's
     /// back. Atomic like [`Config::write`].
     pub fn write_bridges(&self, config_path: &Path) -> Result<()> {
-        write_atomic(&Self::bridges_path(config_path), &self.bridges_text()?)
+        let path = Self::bridges_path(config_path);
+        let old = fs::read_to_string(&path).ok();
+        let body = persist_lock::render_update(old.as_deref(), &self.bridges, HEADER)
+            .context("serialise bridges config to Ktav")?;
+        write_atomic(&path, &body)
     }
 
-    /// The exact text [`Config::write_bridges`] puts in the bridges file.
+    /// The text [`Config::write_bridges`] puts in a bridges file that does not
+    /// exist yet.
     pub(crate) fn bridges_text(&self) -> Result<String> {
         let body = ktav::to_string(&self.bridges).context("serialise bridges config to Ktav")?;
         Ok(format!("{HEADER}{body}"))
