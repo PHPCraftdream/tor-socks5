@@ -233,3 +233,114 @@ fn concurrent_updates_do_not_lose_each_others_services() {
     assert_eq!(names, expected, "a writer's service was lost");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The file as a person keeps it: a note above the file written by the
+/// program.
+fn with_note(path: &std::path::Path, note: &str) {
+    let onion_path = Config::onion_path(path);
+    let written = fs::read_to_string(&onion_path).unwrap();
+    fs::write(&onion_path, format!("## {note}\n{written}")).unwrap();
+}
+
+#[test]
+fn a_key_given_at_the_first_start_keeps_the_comments() {
+    let dir = tmp_dir("keep-comments");
+    let path = dir.join("tor-socks5.ktav");
+    Config::write_onion_services(&path, &[entry("web", None, None), entry("api", None, None)])
+        .unwrap();
+    with_note(&path, "web is the public site");
+
+    Config::update_onion_services(&path, |services| {
+        services[0].key = Some(IdentityKey::new("c2VjcmV0").unwrap());
+        services[0].address = Some(address('a'));
+        Ok(())
+    })
+    .unwrap();
+
+    let text = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    assert!(text.contains("## web is the public site"), "{text}");
+    assert!(text.contains("key: c2VjcmV0"), "{text}");
+    let stored = Config::read_onion_services(&path).unwrap();
+    assert_eq!(stored[0].address, Some(address('a')));
+    assert!(stored[1].key.is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_removed_service_keeps_the_top_comment() {
+    let dir = tmp_dir("remove-keeps");
+    let path = dir.join("tor-socks5.ktav");
+    Config::write_onion_services(&path, &[entry("web", None, None), entry("api", None, None)])
+        .unwrap();
+    with_note(&path, "two services for the test stand");
+
+    Config::update_onion_services(&path, |services| {
+        services.retain(|service| service.nickname != "web");
+        Ok(())
+    })
+    .unwrap();
+
+    let text = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    assert!(
+        text.contains("## two services for the test stand"),
+        "{text}"
+    );
+    let stored = Config::read_onion_services(&path).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].nickname, "api");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_added_service_is_saved_next_to_the_comments() {
+    let dir = tmp_dir("add-keeps");
+    let path = dir.join("tor-socks5.ktav");
+    Config::write_onion_services(&path, &[entry("web", None, None)]).unwrap();
+    with_note(&path, "the first service");
+
+    Config::update_onion_services(&path, |services| {
+        services.push(entry("api", None, None));
+        Ok(())
+    })
+    .unwrap();
+
+    let names: Vec<String> = Config::read_onion_services(&path)
+        .unwrap()
+        .into_iter()
+        .map(|service| service.nickname)
+        .collect();
+    assert_eq!(names, ["web", "api"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn saving_the_same_services_leaves_the_file_as_it_is() {
+    let dir = tmp_dir("same-services");
+    let path = dir.join("tor-socks5.ktav");
+    let services = [entry("web", Some(address('a')), Some("c2VjcmV0"))];
+    Config::write_onion_services(&path, &services).unwrap();
+    with_note(&path, "do not touch");
+    let before = fs::read_to_string(Config::onion_path(&path)).unwrap();
+
+    Config::write_onion_services(&path, &services).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(Config::onion_path(&path)).unwrap(),
+        before
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_broken_services_file_is_replaced_by_the_saved_services() {
+    let dir = tmp_dir("broken-services");
+    let path = dir.join("tor-socks5.ktav");
+    fs::write(Config::onion_path(&path), "services: [\n").unwrap();
+
+    Config::write_onion_services(&path, &[entry("web", None, None)]).unwrap();
+
+    let stored = Config::read_onion_services(&path).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].nickname, "web");
+    let _ = fs::remove_dir_all(&dir);
+}
