@@ -2,8 +2,8 @@
 //! `<stem>.onion.ktav`, the same sibling convention as `<stem>.bridges.ktav`
 //! and `<stem>.users.ktav`. It is the only source of the services: nickname,
 //! key, address, ports. The file holds secret keys, so it is written with
-//! owner-only permissions where the OS has them, and the program rewrites it
-//! when a service gets its key (comments are not kept).
+//! owner-only permissions where the OS has them, and the program edits it
+//! when a service gets its key (only the changed values; comments stay).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ impl Config {
     /// `services`, after the same validation a load applies.
     pub fn write_onion_services(config_path: &Path, services: &[OnionServiceEntry]) -> Result<()> {
         let path = Config::onion_path(config_path);
-        write_private_atomic(&path, &onion_text(services)?)
+        write_private_atomic(&path, &updated_text(&path, services)?)
     }
 
     /// Read the services, let `change` edit them, validate the result and
@@ -57,7 +57,7 @@ impl Config {
             PathLock::acquire_bounded(&path, CLI_LOCK_WAIT).context("onion services file lock")?;
         let mut services = load(config_path)?;
         let outcome = change(&mut services)?;
-        write_private_atomic(&path, &onion_text(&services)?)?;
+        write_private_atomic(&path, &updated_text(&path, &services)?)?;
         Ok(outcome)
     }
 }
@@ -83,14 +83,24 @@ pub(crate) fn parse(src: &str) -> Result<Vec<OnionServiceEntry>> {
     Ok(ktav::from_str::<OnionFile>(src)?.services)
 }
 
-/// The file text for `services`, checked by parsing it back: what is written
-/// is exactly what a load accepts.
+/// The text of a file that does not exist yet for `services`, checked by
+/// parsing it back: what is written is exactly what a load accepts.
 pub(crate) fn onion_text(services: &[OnionServiceEntry]) -> Result<String> {
+    render(None, services)
+}
+
+/// The text for `services` in the file at `path`: the file as it is, with
+/// only the changed values edited, so the comments in it stay.
+fn updated_text(path: &Path, services: &[OnionServiceEntry]) -> Result<String> {
+    render(fs::read_to_string(path).ok().as_deref(), services)
+}
+
+fn render(old: Option<&str>, services: &[OnionServiceEntry]) -> Result<String> {
     let document = OnionFile {
         services: services.to_vec(),
     };
-    let body = ktav::to_string(&document).context("serialise the onion services to Ktav")?;
-    let text = format!("{HEADER}{body}");
+    let text = persist_lock::render_update(old, &document, HEADER)
+        .context("serialise the onion services to Ktav")?;
     parse(&text).context("the onion services are not valid")?;
     Ok(text)
 }

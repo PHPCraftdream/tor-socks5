@@ -980,8 +980,12 @@ impl Config {
     }
 
     /// Write only the main config file (the bridge pool is not part of it).
+    /// An existing file is edited in place (only the changed values), so the
+    /// comments the operator wrote in it stay.
     pub(crate) fn write_main(&self, path: &Path) -> Result<()> {
-        let body = ktav::to_string(self).context("serialise config to Ktav")?;
+        let old = fs::read_to_string(path).ok();
+        let body = persist_lock::render_update(old.as_deref(), self, "")
+            .context("serialise config to Ktav")?;
         bridges_file::write_atomic(path, &body)
     }
 }

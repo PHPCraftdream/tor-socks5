@@ -1,6 +1,7 @@
 //! Cross-process file-lock plumbing shared by all persistence writers:
 //! whole-file transaction locks, owned temp-file save guards, reader-side
-//! stale-temp cleanup, parent-directory fsync.
+//! stale-temp cleanup, parent-directory fsync, and [`render_update`], which
+//! rewrites a Ktav file by editing only the values that changed.
 //!
 //! # Why this crate exists (TS17-01)
 //!
@@ -37,10 +38,12 @@
 #![warn(missing_docs)]
 
 mod dir;
+mod ktav_patch;
 pub mod path_lock;
 mod temp;
 
 pub use dir::{parent_dir, sync_parent_dir};
+pub use ktav_patch::render_update;
 pub use path_lock::{PathLock, CLI_LOCK_WAIT, POOL_LOCK_WAIT};
 pub use temp::{
     cleanup_temp_files, cleanup_temp_files_with, parse_temp_name, remove_temp_if_unlocked,

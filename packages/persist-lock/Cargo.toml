@@ -6,7 +6,7 @@ publish = false
 version = "0.2.0"
 edition.workspace = true
 license.workspace = true
-description = "Cross-process file-lock plumbing shared by all persistence writers: whole-file transaction locks, owned temp-file save guards, reader-side stale-temp cleanup, parent-directory fsync."
+description = "Cross-process file-lock plumbing shared by all persistence writers: whole-file transaction locks, owned temp-file save guards, reader-side stale-temp cleanup, parent-directory fsync, and comment-preserving Ktav file updates."
 repository.workspace = true
 homepage.workspace = true
 readme = "README.md"
@@ -21,3 +21,5 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 anyhow.workspace = true
+ktav.workspace = true
+serde.workspace = true

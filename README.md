@@ -645,8 +645,8 @@ client. See [bridge groups](docs/guide/ops/onion-service.md#bridge-groups).
 
 `tor-socks5.bridges.ktav` holds the bridge pool. It is the **canonical complete reference** of
 that file (every key at its built-in default); the keys are top level — there is no `bridges.`
-prefix and no wrapping section. The program rewrites the file whenever the pool changes (comments
-are not kept), so hand edits are best made while the service is stopped. A missing file means
+prefix and no wrapping section. The program edits the file whenever the pool changes, changing only the
+values that differ (your comments stay), so hand edits are best made while the service is stopped. A missing file means
 "built-in defaults"; it is created on the first run.
 
 ```ktav

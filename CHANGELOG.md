@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The program no longer rewrites a whole Ktav file when it saves one: for the bridges file, the onion services file, the users file and the main config (at `config migrate`) it edits only the values that changed (`ktav` 0.9's point editing) — a changed value is replaced in place, a new key is appended, a removed key or user is cut out — so the comments and layout you wrote stay. Where a lossless edit does not exist (for example a record added next to comment lines inside the same list), that part is replaced as a whole, and if even that fails the file is written from scratch as before; the saved file always reads back as exactly the state that was saved.
+- `ktav` is 0.9.0.
 - **Code-structure rule in CI now covers every code file**: at most 1000 lines per
   code file (Rust, Python, shell, PowerShell, C and the other code languages; blank
   lines and comments count) and at most 7 code files directly in a folder (tests are
