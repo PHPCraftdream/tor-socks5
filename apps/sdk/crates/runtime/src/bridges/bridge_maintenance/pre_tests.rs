@@ -148,7 +148,7 @@ async fn pre_refresh_and_heal_relaunch_through_same_proxy() {
         ];
         let tor = arti_wrapper::TorTunnel::create_unbootstrapped_with(active.clone()).unwrap();
         // Инициализируем менеджер как в обычном bootstrap; ожидание сохраняется до конца проверки.
-        let mut bootstrap = Box::pin(tor.wait_bootstrapped());
+        let mut bootstrap = std::pin::pin!(tor.wait_bootstrapped());
         assert!(futures::poll!(bootstrap.as_mut()).is_pending());
         let handle = TorHandle::new(tor.clone());
         let original = active.bridges.clone();
@@ -302,7 +302,7 @@ async fn refresh_activates_selected_route_and_preserves_credentials() {
         active.pre_endpoint.as_ref(),
         tor.configured_pre_endpoint().unwrap()
     );
-    let mut bootstrap = Box::pin(tor.wait_bootstrapped());
+    let mut bootstrap = std::pin::pin!(tor.wait_bootstrapped());
     assert!(futures::poll!(bootstrap.as_mut()).is_pending());
     let warm = tor.warm_bridge(&candidate);
     tokio::pin!(warm);
