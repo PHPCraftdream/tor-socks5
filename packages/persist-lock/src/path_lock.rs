@@ -14,8 +14,7 @@
 //! files are never deleted: unlinking a held lock file would let a late
 //! opener lock a fresh inode alongside the existing holder.
 //!
-//! `std::fs::File::{lock, try_lock}` (stable since Rust 1.89, the workspace
-//! MSRV) — no new dependency. Locks are advisory and owned by the open file
+//! Taken through [`crate::file_lock`]. Locks are advisory and owned by the open file
 //! handle: they contend across processes and across handles within one
 //! process, and the kernel releases them when the holder dies.
 
@@ -25,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+
+use crate::file_lock;
 
 /// How often [`PathLock::acquire_bounded`] re-polls `try_lock`.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -76,8 +77,7 @@ impl PathLock {
     pub fn acquire(target: &Path) -> Result<Self> {
         let lock_path = Self::lock_path(target);
         let file = Self::open(target).with_context(|| format!("open {}", lock_path.display()))?;
-        file.lock()
-            .with_context(|| format!("lock {}", lock_path.display()))?;
+        file_lock::lock(&file).with_context(|| format!("lock {}", lock_path.display()))?;
         Ok(Self { file })
     }
 
@@ -89,7 +89,7 @@ impl PathLock {
         let file = Self::open(target).with_context(|| format!("open {}", lock_path.display()))?;
         let deadline = Instant::now() + wait;
         loop {
-            match file.try_lock() {
+            match file_lock::try_lock(&file) {
                 Ok(()) => return Ok(Self { file }),
                 Err(TryLockError::WouldBlock) => {}
                 Err(TryLockError::Error(e)) => {
@@ -111,7 +111,7 @@ impl PathLock {
     fn try_acquire(target: &Path) -> Result<Option<Self>> {
         let lock_path = Self::lock_path(target);
         let file = Self::open(target).with_context(|| format!("open {}", lock_path.display()))?;
-        match file.try_lock() {
+        match file_lock::try_lock(&file) {
             Ok(()) => Ok(Some(Self { file })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => {
@@ -125,7 +125,7 @@ impl Drop for PathLock {
     fn drop(&mut self) {
         // Best effort: the kernel also releases the lock when the handle
         // closes (or the process exits), so a failed unlock must not panic.
-        let _ = self.file.unlock();
+        let _ = file_lock::unlock(&self.file);
     }
 }
 

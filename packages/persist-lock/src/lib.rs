@@ -14,8 +14,8 @@
 //!
 //! # The ownership protocol
 //!
-//! Every writer instead holds an advisory exclusive [`std::fs::File::lock`]
-//! (stable since Rust 1.89) on its own temp file for the whole
+//! Every writer instead holds an advisory exclusive lock ([`file_lock`]) on
+//! its own temp file for the whole
 //! create→rename span — see [`TempFileGuard`]. The kernel releases advisory
 //! locks when the holder dies, so a reader's cleanup can delete a temp iff
 //! it can acquire that lock ([`remove_temp_if_unlocked`]):
@@ -38,6 +38,7 @@
 #![warn(missing_docs)]
 
 mod dir;
+pub mod file_lock;
 mod ktav_patch;
 pub mod path_lock;
 mod temp;

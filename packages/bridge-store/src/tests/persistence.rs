@@ -82,7 +82,7 @@ fn load_under_busy_templock_returns_data_and_spares_live_temp() {
             .truncate(false)
             .open(&templock)
             .expect("open templock");
-        holder.lock().expect("lock templock");
+        persist_lock::file_lock::lock(&holder).expect("lock templock");
         held_tx.send(()).expect("send held");
         let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
         drop(holder);

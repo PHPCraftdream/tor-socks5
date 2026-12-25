@@ -11,7 +11,7 @@
 //!
 //! # The ownership protocol
 //!
-//! Every writer holds an advisory exclusive [`std::fs::File::lock`] for the
+//! Every writer holds an advisory exclusive lock ([`crate::file_lock`]) for the
 //! whole create→rename span. Advisory locks are released by the kernel when
 //! the holder dies, so a cleanup can delete a temp **iff it can acquire that
 //! lock**: lock-acquirable means provably ownerless. PIDs never infer
@@ -69,6 +69,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+use crate::file_lock;
 
 /// Test-only interleaving seams for the TS18-01 forcing tests. `park` is a
 /// no-op outside the crate's own unit-test build, so production code carries
@@ -304,8 +306,7 @@ impl TempLock {
         let file = Self::open_templock(target)?;
         // Blocking: the holder keeps it only for a few syscalls, and the
         // kernel releases it if the holder dies.
-        file.lock()
-            .map_err(|e| with_context(e, "lock", &templock_path_for(target)))?;
+        file_lock::lock(&file).map_err(|e| with_context(e, "lock", &templock_path_for(target)))?;
         Ok(Self { file })
     }
 
@@ -320,7 +321,7 @@ impl TempLock {
     /// see [`Self::acquire`].
     fn try_acquire(target: &Path) -> io::Result<Self> {
         let file = Self::open_templock(target)?;
-        file.try_lock()
+        file_lock::try_lock(&file)
             .map_err(|e| with_context(e.into(), "try_lock", &templock_path_for(target)))?;
         Ok(Self { file })
     }
@@ -328,7 +329,7 @@ impl TempLock {
 
 impl Drop for TempLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        let _ = file_lock::unlock(&self.file);
     }
 }
 
@@ -456,7 +457,7 @@ impl TempFileGuard {
         // companion means a name collision that must be reported rather than
         // waited on. The templock guard drops on return, releasing the
         // section.
-        if lock.try_lock().is_err() {
+        if file_lock::try_lock(&lock).is_err() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("temp {} is owned by a live writer", temp.display()),
@@ -586,7 +587,7 @@ pub fn remove_temp_if_unlocked(target: &Path, temp: &Path) -> bool {
     let lock_path = lock_path_for(temp);
     match OpenOptions::new().write(true).open(&lock_path) {
         Ok(lock) => {
-            if lock.try_lock().is_err() {
+            if file_lock::try_lock(&lock).is_err() {
                 return false;
             }
             drop(lock);
@@ -664,7 +665,7 @@ pub fn cleanup_temp_files_with(target: &Path, legacy_match: impl Fn(&str) -> boo
         let Ok(handle) = OpenOptions::new().write(true).open(&lock) else {
             continue;
         };
-        if handle.try_lock().is_ok() {
+        if file_lock::try_lock(&handle).is_ok() {
             drop(handle);
             let _ = fs::remove_file(&lock);
         }

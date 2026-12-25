@@ -70,6 +70,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android: one global pre proxy (SOCKS5 or HTTP CONNECT) through `pre_proxies` with a single member, for plain bridges. The engine makes no connection of its own to bridges in this mode: it skips the reachability probes, the rescue fetch, the warm-up and the background re-probe and circuit verifier, and the app's bridge probe and bridge check refuse to run. A pool of several endpoints, per-account pre routes (another endpoint or `none` next to a global one), pre with pluggable-transport bridges, no explicit bridge, or `bridges.auto_fetch: true` stop the start instead of going direct.
 - CI now checks the vendored Arti crates against their pristine crates.io archives (`.github/license/check_vendor_notices.py`, new `vendor-notices` job): archive checksums, that no copyright, license, holder or author line was removed or changed, that every modified or added file carries a change notice, and the blob ids of the delivered `LICENSE-MIT`/`LICENSE-APACHE`. Changes under `vendor/` and to `vendor/PROVENANCE.md` select that job.
 
+### Fixed
+
+- Android: the engine saves its files again. Every save of the bridge health history and the DNS fallback cache failed with `lock() not supported`, because `std::fs::File::lock` is not implemented for Android; the bridges were ranked by whatever history the last working build had left, and the background circuit check kept picking the same bridges. File locks now go through `persist_lock::file_lock`, which calls `flock(2)` on Android, and a lint rejects the `std` methods elsewhere.
+
 ## [0.2.0] - 2026-10-12
 
 **Upgrading from 0.1.0:** the configuration layout changed. Stop the service and run

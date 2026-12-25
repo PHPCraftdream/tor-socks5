@@ -51,7 +51,7 @@ async fn heal_calls_real_channel_manager_termination() {
         ..Default::default()
     };
     let tor = TorTunnel::create_unbootstrapped_with(settings).unwrap();
-    let mut bootstrap = Box::pin(tor.wait_bootstrapped());
+    let mut bootstrap = std::pin::pin!(tor.wait_bootstrapped());
     assert!(futures::poll!(bootstrap.as_mut()).is_pending());
     let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let subscriber = tracing_subscriber::registry().with(ResetObserver(count.clone()));

@@ -276,7 +276,7 @@ async fn gated_cycle_does_not_block_maintenance_or_accumulate_generations_or_bac
     let mut store = maintenance(&state, 1);
     let gate = CancellationToken::new();
     let token = CancellationToken::new();
-    let mut run = Box::pin(schedule(
+    let mut run = std::pin::pin!(schedule(
         &mut store,
         exchange(state.clone(), gate.clone()),
         token.clone(),
@@ -317,7 +317,7 @@ async fn missed_deadlines_are_skipped_not_replayed() {
     let state = Shared::default();
     let mut store = maintenance(&state, 0);
     let token = CancellationToken::new();
-    let mut run = Box::pin(schedule(
+    let mut run = std::pin::pin!(schedule(
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),
@@ -339,7 +339,7 @@ async fn all_targets_across_multiple_keyset_pages_are_sequential() {
     let state = Shared::default();
     let mut store = maintenance(&state, 301);
     let token = CancellationToken::new();
-    let mut run = Box::pin(schedule(
+    let mut run = std::pin::pin!(schedule(
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),
@@ -369,7 +369,7 @@ async fn store_and_page_errors_recover_on_next_cycle() {
     store.fail_refresh.insert(1);
     store.fail_page.insert(2);
     let token = CancellationToken::new();
-    let mut run = Box::pin(schedule(
+    let mut run = std::pin::pin!(schedule(
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),

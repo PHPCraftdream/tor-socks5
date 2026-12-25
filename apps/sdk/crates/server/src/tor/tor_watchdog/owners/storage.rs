@@ -84,7 +84,7 @@ pub(super) fn acquire_with_quarantine(
             .truncate(false)
             .open(lock_path)
             .map_err(|_| anyhow!("failed to open the owner lock"))?;
-        match lock.try_lock() {
+        match persist_lock::file_lock::try_lock(&lock) {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => continue,
             Err(std::fs::TryLockError::Error(_)) => {
