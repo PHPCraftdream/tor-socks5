@@ -23,3 +23,11 @@ rustdoc-args = ["--cfg", "docsrs"]
 anyhow.workspace = true
 ktav.workspace = true
 serde.workspace = true
+
+# `std::fs::File::lock` is not implemented for Android; `flock(2)` is.
+[target.'cfg(target_os = "android")'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+# The Android lock implementation is unit-tested on Linux.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["fs"] }

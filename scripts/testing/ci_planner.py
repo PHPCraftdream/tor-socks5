@@ -570,6 +570,8 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
                 raise MappingError("missing mapping: nextest") from exc
         elif path.startswith(".config/") or path in ("rust-toolchain", "rust-toolchain.toml"):
             raise MappingError("missing mapping: " + path)
+        elif path == "clippy.toml":
+            seed(graph.members, path)  # lint settings apply to every member
         elif path.startswith(".cargo/"):
             raise MappingError("missing mapping: " + path)
         elif path.startswith(".github/actions/setup-local-sdk/"):

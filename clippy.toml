@@ -1,0 +1,8 @@
+# These compile for Android but always fail there with `Unsupported`.
+disallowed-methods = [
+    { path = "std::fs::File::lock", reason = "not implemented on Android; use persist_lock::file_lock::lock" },
+    { path = "std::fs::File::lock_shared", reason = "not implemented on Android; extend persist_lock::file_lock" },
+    { path = "std::fs::File::try_lock", reason = "not implemented on Android; use persist_lock::file_lock::try_lock" },
+    { path = "std::fs::File::try_lock_shared", reason = "not implemented on Android; extend persist_lock::file_lock" },
+    { path = "std::fs::File::unlock", reason = "not implemented on Android; use persist_lock::file_lock::unlock" },
+]

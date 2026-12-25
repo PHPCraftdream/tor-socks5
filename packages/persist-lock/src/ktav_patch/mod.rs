@@ -121,5 +121,4 @@ fn child(path: &[String], key: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-#[path = "ktav_patch_tests.rs"]
 mod tests;

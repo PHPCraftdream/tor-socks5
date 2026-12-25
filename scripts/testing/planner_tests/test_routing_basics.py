@@ -35,6 +35,8 @@ class RoutingBasics(RoutingCase):
         self.assertEqual(self.route("vendor/PROVENANCE.md")["segments"], ["fast", "vendor-notices"])
         with self.assertRaises(p.MappingError):
             self.route("vendor/unknown-control.txt")
+        self.assertEqual(self.route("clippy.toml")["command_packages"]["rust"],
+                         sorted(self.g.packages[i]["name"] for i in self.g.members))
         with self.assertRaisesRegex(p.MappingError, "missing mapping: путь: deny.toml"):
             self.route("deny.toml")
         caps = {"license_policy": True, "real_tor_channel": False}

@@ -439,7 +439,7 @@ fn cleanup_skips_everything_while_templock_is_busy_elsewhere() {
             .truncate(false)
             .open(&path)
             .expect("holder opens the templock");
-        file.lock().expect("holder locks the templock");
+        file_lock::lock(&file).expect("holder locks the templock");
         held_tx.send(()).expect("holder reports held");
         // Bounded wait so the test always unwinds even if it fails.
         let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
@@ -526,7 +526,7 @@ fn writer_create_blocks_while_templock_is_busy_then_proceeds() {
             .truncate(false)
             .open(&path)
             .expect("holder opens the templock");
-        file.lock().expect("holder locks the templock");
+        file_lock::lock(&file).expect("holder locks the templock");
         held_tx.send(()).expect("holder reports held");
         let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
     });
