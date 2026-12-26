@@ -6,7 +6,7 @@ async fn answers_on_pairs(bound: BoundListeners, expected: &[SocketAddr]) {
     let context = ctx(vec![], bound.endpoints.clone());
     let shutdown = CancellationToken::new();
     let serving = serve_owned_lifecycle(
-        (bound.udp, bound.tcp, vec![]),
+        (bound.udp, bound.tcp, vec![], None),
         context,
         None,
         shutdown.clone(),

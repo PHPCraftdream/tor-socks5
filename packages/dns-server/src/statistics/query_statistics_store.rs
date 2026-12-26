@@ -461,7 +461,9 @@ impl Store {
         transaction.execute("DELETE FROM domain_summary", [])?;
         transaction.execute(
             "INSERT INTO domain_summary(domain,count,refreshed_at,last_seen)
-            SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds GROUP BY domain",
+            SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds
+            WHERE domain <> 'onion.' AND domain NOT GLOB '*.onion.'
+            GROUP BY domain",
             [self.highwater],
         )?;
         if !final_refresh {

@@ -1,5 +1,5 @@
 use super::*;
-use hickory_proto::rr::{DNSClass, RecordType};
+use hickory_proto::rr::{DNSClass, Name, RecordType};
 use std::cell::Cell;
 
 fn question() -> Query {
@@ -10,6 +10,18 @@ fn response(query: &DnsQuery, code: ResponseCode) -> Message {
     message.add_query(query.question.clone());
     message.metadata.response_code = code;
     message
+}
+
+#[test]
+fn onion_final_label_is_blocked_case_insensitively_before_query_encoding() {
+    for name in ["service.onion.", "service.ONION.", "onion."] {
+        let q = Query::query(name.parse().unwrap(), RecordType::A);
+        assert!(is_onion(&q));
+        assert!(matches!(build_query(&q), Err(reason) if reason.contains(".onion")));
+    }
+    let ordinary = Query::query("onion.example.".parse().unwrap(), RecordType::A);
+    assert!(!is_onion(&ordinary));
+    assert!(build_query(&ordinary).is_ok());
 }
 
 #[test]
@@ -195,4 +207,24 @@ async fn pool_total_deadline_cancels_second_attempt_and_releases_resources() {
     assert_eq!(calls.get(), 2);
     assert_eq!(live.get(), 0);
     assert_eq!(tokio::time::Instant::now() - start, Duration::from_secs(30));
+}
+
+// Onion names are a routing policy, not validation: any final `onion` label
+// (any case, FQDN or not) must be excluded before every prefetch exchange.
+#[test]
+fn onion_predicate_matches_final_label_case_insensitively() {
+    let onion = |name: &str| {
+        is_onion(&Query::query(
+            Name::from_ascii(name).unwrap(),
+            RecordType::A,
+        ))
+    };
+    assert!(onion("x.onion."));
+    assert!(onion("WWW.ONION."));
+    assert!(onion("deep.sub.OnIoN"));
+    assert!(onion("onion."));
+    assert!(!onion("example.test."));
+    assert!(!onion("onion.example.test."));
+    assert!(!onion("not-onion.test."));
+    assert!(!onion("onionx."));
 }
