@@ -42,6 +42,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   derived from actual UDP/TCP socket options) unless explicitly overridden.
   `onion` and its descendants return local NXDOMAIN before overrides, cache or
   statistics. No new onion questions are recorded; existing history is not purged.
+  `dns_server.history_enabled` and `dns_server.prefetch_enabled` default to `true`;
+  disabling history bypasses history-file access and collection and also disables
+  prefetch, without purging existing history. Disabling prefetch alone keeps
+  collection and statistics maintenance/publication but stops background refresh
+  exchanges. Neither setting disables foreground DNS resolution or the answer
+  cache, which may still store names and packets.
   Bounded HTTP/1.1 reuse requires the same live Tor client identity and DoH
   provider; the provider can link queries on a shared connection.
   The indexed cache keeps the same limits. Up to 16 additional foreground UDP/TCP
@@ -49,19 +55,20 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   receive SERVFAIL. Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. DNS serves while the
+  absolute 30-second miss deadline produce SERVFAIL. When history is enabled, DNS serves while the
   separate, payload-free statistics store opens, without accounting or prefetch;
   early queries are not replayed. After forced cancellation, a same-path reopen
   in the same process waits for the previous writer. Query statistics publish
   popular names and retain observed types/classes. Batches flush at 256 events
   or 4 seconds after the first event, whichever comes first; an explicit Refresh
   or shutdown flushes pending events immediately without waiting for the batch
-  deadline. Prefetch runs at startup and after two-hour popularity scans, uses
+  deadline. When enabled, prefetch runs at startup and after two-hour popularity scans, uses
   existing routes with foreground headroom, and never counts itself. Refresh
   skips entries with more than 60 seconds of TTL left. Between scans, serial
   TTL-based revisits track up to 4,096 targets, at least 60 seconds apart per
-  target. No stale answers are served. No new settings are required.
-  Statistics are sensitive local browsing metadata; protect the cache directory.
+  target. No stale answers are served. The history and prefetch settings are
+  documented in the DNS guide and shipped example. Statistics are sensitive
+  local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Android embedding** — a JNI FFI crate (`packages/android-ffi`) exposes
   `nativeStart` / `nativeStop` / `nativeGetStatus` for Java/Kotlin apps; see
@@ -592,7 +599,11 @@ dns.system_fallback: false
 ## DNS queries; each is answered via public DoH providers with every
 ## exchange tunnelled through Tor. Requires the Tor egress (a startup
 ## error when upstream.* is enabled). The TTL cache lands in a
-## .dns-cache file next to this config. Details: tor-socks5 help
+## .dns-cache file next to this config. History and prefetch
+## default on; see docs/guide/dns-server.md for the trade-offs.
+dns_server.history_enabled: true
+dns_server.prefetch_enabled: true
+## Details: tor-socks5 help
 ## dns-server.
 dns_server.enabled: false
 ## Bind addresses; one atomic UDP+TCP pair per successful address.
@@ -877,8 +888,30 @@ tor-socks5 users list
 tor-socks5 users disable alice
 ```
 
-When at least one user exists, the CLI listener requires RFC 1929 username/password
-or HTTP Proxy-Authorization Basic, with no anonymous downgrade. The authenticated
+The CLI honors `auth.enabled` and `auth.users_file`. A relative users-file path is
+resolved from the main config directory; an empty `auth.users_file` uses the
+`<config-stem>.users.ktav` sibling of that config. The `users` commands above use the
+same resolved file.
+
+Password authentication is required only when authentication is enabled and the
+startup registry has at least one account; such listeners require RFC 1929
+username/password or HTTP Proxy-Authorization Basic, with no anonymous downgrade.
+With the default (missing or empty) registry, an anonymous loopback start is
+allowed; an explicit `auth.enabled: false` stays anonymous. Anonymous access on a
+non-loopback IP or hostname bind is refused unless
+`auth.allow_anonymous_non_loopback: true`; loopback remains backward-compatible.
+Enabling authentication after starting anonymously requires a restart to activate it.
+
+Only one password verification per source IP can be in flight. After a failure,
+that source's attempts are refused for one second. The cooldown is shared by SOCKS
+and HTTP, and IPv4-mapped IPv6 shares the IPv4 bucket; clients behind the same NAT
+therefore share a cooldown. There is no setting for this behavior.
+
+An account's `allowed_clients` IP policy is checked before password verification or
+first-login provisioning. Security warnings use fixed reasons and peer IP and are
+globally throttled per reason. A first-login (TOFU) claim records the peer IP.
+The live authenticated-user registry applies account disablement and password
+rotation to future logins, but does not revoke existing tunnels. The authenticated
 username drives CLI account policy; JNI uses the global destination policy. See
 [docs/guide/auth.md](docs/guide/auth.md).
 

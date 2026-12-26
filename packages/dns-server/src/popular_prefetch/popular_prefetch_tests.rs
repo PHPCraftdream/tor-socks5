@@ -241,7 +241,7 @@ async fn revisits_use_remaining_ttl_release_snapshot_and_skip_onion() {
         std::future::ready(answer_with_ttl(ttls.next().unwrap()))
     };
     let token = CancellationToken::new();
-    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone()));
+    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone(), true));
     let lookup = || Event::Lookup("target-0000.example.".into());
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
@@ -275,7 +275,7 @@ async fn late_revisit_defers_only_its_next_scan_until_sixty_seconds() {
         std::future::ready(answer_with_ttl(ttls.next().unwrap()))
     };
     let token = CancellationToken::new();
-    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone()));
+    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone(), true));
     let lookup = |i: usize| Event::Lookup(format!("target-{i:04}.example."));
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
@@ -344,7 +344,7 @@ async fn stalled_revisit_skips_publication_and_discards_other_due_work() {
         }
     };
     let token = CancellationToken::new();
-    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone()));
+    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone(), true));
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
     for i in 0..2 {
@@ -390,6 +390,7 @@ async fn startup_evaluation_precedes_prefetch_and_restart_resets_cadence() {
             &mut store,
             exchange(state.clone(), ready_gate()),
             token.clone(),
+            true,
         ));
         assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
         assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
@@ -437,6 +438,7 @@ async fn gated_cycle_does_not_block_maintenance_or_accumulate_generations_or_bac
         &mut store,
         exchange(state.clone(), gate.clone()),
         token.clone(),
+        true,
     ));
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
@@ -478,6 +480,7 @@ async fn missed_deadlines_are_skipped_not_replayed() {
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),
+        true,
     ));
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
@@ -500,6 +503,7 @@ async fn all_targets_across_multiple_keyset_pages_are_sequential() {
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),
+        true,
     ));
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     for i in 0..301 {
@@ -530,6 +534,7 @@ async fn store_and_page_errors_recover_on_next_cycle() {
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),
+        true,
     ));
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     settle(run.as_mut(), &state);
@@ -570,6 +575,7 @@ async fn shutdown_drops_page_or_network_wait_and_prevents_late_work() {
             &mut store,
             exchange(state.clone(), network),
             token.clone(),
+            true,
         ));
         assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
         assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
@@ -604,6 +610,7 @@ async fn pending_startup_maintenance_is_cancelled_on_shutdown() {
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),
+        true,
     ));
     assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
     settle(run.as_mut(), &state);
@@ -614,6 +621,35 @@ async fn pending_startup_maintenance_is_cancelled_on_shutdown() {
     assert!(state.lock().unwrap().live.is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn maintenance_only_publishes_without_page_or_refresh_io() {
+    let state = Shared::default();
+    let mut store = maintenance(&state, 2);
+    let token = CancellationToken::new();
+    let mut run = std::pin::pin!(schedule(
+        &mut store,
+        exchange(state.clone(), ready_gate()),
+        token.clone(),
+        false,
+    ));
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
+    settle(run.as_mut(), &state);
+    assert!(state.lock().unwrap().live.is_empty());
+    assert!(
+        state.lock().unwrap().events.is_empty(),
+        "disabled prefetch must not page or invoke exchange"
+    );
+    tokio::time::advance(Duration::from_secs(7200)).await;
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(2));
+    settle(run.as_mut(), &state);
+    assert!(state.lock().unwrap().live.is_empty());
+    assert!(
+        state.lock().unwrap().events.is_empty(),
+        "periodic maintenance must not page or invoke exchange"
+    );
+    stop(run.as_mut(), &token);
+}
+
 // Catches constructing/polling startup maintenance after already-cancelled
 // shutdown, including synchronous closure invocation before a select guard.
 #[tokio::test(start_paused = true)]
@@ -622,7 +658,13 @@ async fn already_cancelled_shutdown_performs_no_startup_io() {
     let mut store = maintenance(&state, 1);
     let token = CancellationToken::new();
     token.cancel();
-    let result = schedule(&mut store, exchange(state.clone(), ready_gate()), token).await;
+    let result = schedule(
+        &mut store,
+        exchange(state.clone(), ready_gate()),
+        token,
+        true,
+    )
+    .await;
     result.unwrap();
     assert!(state.lock().unwrap().events.is_empty());
 }

@@ -77,6 +77,10 @@ mod tests;
 #[path = "server_wire.rs"]
 mod wire;
 
+#[path = "startup/wrappers.rs"]
+mod startup;
+pub use startup::{run_with_client_access_and_options, run_with_listener_updates, DnsOptions};
+
 const MAX_DNS_CONCURRENT_QUERIES: usize = 64;
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(300);
@@ -136,7 +140,7 @@ where
 {
     // Политика по умолчанию — `*` (разрешить всех); фильтрация клиентов через
     // конфиг включается через `run_with_client_access`.
-    run_with_client_access(
+    run_with_client_access_and_options(
         listen,
         tunnel,
         cache,
@@ -145,6 +149,8 @@ where
         cache_path,
         shutdown,
         AllowedClients::default(),
+        DnsOptions::default(),
+        None,
     )
     .await
 }
@@ -152,43 +158,13 @@ where
 /// То же, что [`run`], но с независимой DNS client ACL: политика передаётся
 /// последним параметром `client_access` и применяется к UDP и TCP слушателям
 /// по реальному source-адресу пира. Публичная сигнатура `run` не меняется.
-// 8 аргументов — сознательно: совместимость старой сигнатуры `run` не ломаем,
-// opts-структуру не вводим; clippy::too_many_arguments заглушен точечно.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_with_client_access<T, F>(
-    listen: &[String],
-    tunnel: T,
-    cache: Arc<DnsCache>,
-    providers: Vec<DohProvider>,
-    overrides: Vec<DnsOverride>,
-    cache_path: PathBuf,
-    shutdown: CancellationToken,
-    client_access: AllowedClients,
-) -> Result<()>
-where
-    T: Fn() -> F + Send + Clone + 'static,
-    F: Future<Output = Option<TorTunnel>> + Send + 'static,
-{
-    run_with_listener_updates(
-        listen,
-        tunnel,
-        cache,
-        providers,
-        overrides,
-        cache_path,
-        shutdown,
-        client_access,
-        None,
-        None,
-    )
-    .await
-}
+pub use startup::{run_with_client_access, run_with_client_access_and_ready};
 
-/// Like [`run_with_client_access`], but reports readiness after the initial
-/// UDP/TCP listener pairs bind. Success contains actual socket addresses; on
-/// bind failure this future returns the same error sent through `ready`.
+/// Like [`run_with_client_access_and_options`], additionally reporting latest
+/// bound socket addresses (including recovery rebinds) through the updates
+/// watch channel when provided. The updates sender closes when networking stops.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_with_client_access_and_ready<T, F>(
+pub async fn run_with_listener_updates_and_options<T, F>(
     listen: &[String],
     tunnel: T,
     cache: Arc<DnsCache>,
@@ -197,39 +173,7 @@ pub async fn run_with_client_access_and_ready<T, F>(
     cache_path: PathBuf,
     shutdown: CancellationToken,
     client_access: AllowedClients,
-    ready: tokio::sync::oneshot::Sender<Result<Vec<SocketAddr>>>,
-) -> Result<()>
-where
-    T: Fn() -> F + Send + Clone + 'static,
-    F: Future<Output = Option<TorTunnel>> + Send + 'static,
-{
-    run_with_listener_updates(
-        listen,
-        tunnel,
-        cache,
-        providers,
-        overrides,
-        cache_path,
-        shutdown,
-        client_access,
-        Some(ready),
-        None,
-    )
-    .await
-}
-
-/// Like [`run_with_client_access`], with independent optional readiness and
-/// latest bound socket reports. The updates sender closes when networking stops.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_with_listener_updates<T, F>(
-    listen: &[String],
-    tunnel: T,
-    cache: Arc<DnsCache>,
-    providers: Vec<DohProvider>,
-    overrides: Vec<DnsOverride>,
-    cache_path: PathBuf,
-    shutdown: CancellationToken,
-    client_access: AllowedClients,
+    options: DnsOptions,
     mut ready: Option<tokio::sync::oneshot::Sender<Result<Vec<SocketAddr>>>>,
     updates: Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
 ) -> Result<()>
@@ -281,7 +225,15 @@ where
             let _ = ready.send(Ok(addresses));
         }
     }
-    let opening = StatisticsWorker::open(StatisticsPaths::from_cache_path(&cache_path));
+    let opening = async {
+        if options.history_enabled {
+            StatisticsWorker::open(StatisticsPaths::from_cache_path(&cache_path))
+                .await
+                .map(Some)
+        } else {
+            Ok(None)
+        }
+    };
     let ctx = QueryCtx {
         tunnel,
         cache: cache.clone(),
@@ -298,6 +250,7 @@ where
         (udp_sockets, tcp_listeners, retry, updates),
         ctx,
         opening,
+        options.history_enabled && options.prefetch_enabled,
         shutdown,
         |worker| async move {
             if let Some(worker) = worker {

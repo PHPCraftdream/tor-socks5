@@ -78,6 +78,31 @@ fn run_uses_effective_config_path() {
     }
 }
 
+#[test]
+fn add_writes_users_file_from_effective_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("proxy.ktav");
+    std::fs::write(&config, "auth.users_file: custom.users.ktav\n").unwrap();
+    run(
+        UsersAction::Add {
+            name: "alice".into(),
+            init: true,
+            allow_onion: false,
+            pre_proxies: Vec::new(),
+            post_proxies: vec!["none".into()],
+        },
+        Some(&config),
+        &mut fixed_prompt(""),
+    )
+    .unwrap();
+    let custom = UsersConfig::load(&dir.path().join("custom.users.ktav")).unwrap();
+    assert_eq!(custom.find("alice").unwrap().hash, INIT_SENTINEL);
+    assert!(
+        !dir.path().join("proxy.users.ktav").exists(),
+        "default registry must not be created when config overrides users_file"
+    );
+}
+
 struct FixedPrompt {
     password: String,
     confirm: String,

@@ -245,7 +245,8 @@ pub(crate) async fn run_server_process(
             .no_upstream(no_upstream)
             // Keep the CLI's legacy non-fatal DNS listener behavior. Embedded SDK
             // callers default to requiring DNS bind readiness.
-            .dns_startup_policy(DnsStartupPolicy::Background);
+            .dns_startup_policy(DnsStartupPolicy::Background)
+            .require_auth_for_non_loopback(true);
 
         #[cfg(not(target_os = "android"))]
         if config.mcp.enabled {

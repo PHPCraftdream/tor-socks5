@@ -89,6 +89,7 @@ async fn run_server_reports_final_flush_worker_panic() {
                     no_upstream: false,
                     pt_binary: tor_socks5_runtime::pt::PtBinary::Environment,
                     dns_startup_policy: crate::api::DnsStartupPolicy::Required,
+                    require_auth_for_non_loopback: false,
                     test_hooks: Some(hooks),
                 };
                 let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -191,6 +192,7 @@ async fn parked_server_startup(global: bool) {
         no_upstream: false,
         pt_binary: tor_socks5_runtime::pt::PtBinary::Environment,
         dns_startup_policy: crate::api::DnsStartupPolicy::Required,
+        require_auth_for_non_loopback: false,
         test_hooks: Some(hooks),
     };
     let mut server = AbortOnDrop(tokio::spawn(async move {
