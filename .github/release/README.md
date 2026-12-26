@@ -18,7 +18,10 @@ contains:
 The package command uses the supplied vendor directory and does not fetch Cargo
 registry source. For only Rust 1.100.0 at the reviewed commit and the two reviewed
 musl targets, packaging additionally fetches the fixed, SHA-256-pinned musl
-evidence set described below. No extraction or execution of those downloads
+evidence set described below. Fetching tolerates transient network errors and
+HTTP 408/429/5xx responses with up to three total attempts per pinned musl URL
+(sleeping 1 then 2 seconds between retries); the downloaded bytes are unchanged,
+and any persistent error fails closed. No extraction or execution of those downloads
 occurs; non-musl targets do not gain source downloads or version pins. Plain
 publisher `verify` does not refetch reviewed musl evidence; it validates those
 packaged files against independent hardcoded SHA-256 pins. Separately, `verify`
@@ -38,6 +41,39 @@ requested Git commit, but relies on other tracked manifests being clean as in
 CI. It supports only the exact crates.io source in the current lockfile and
 rejects Git, alternate-registry, and other external sources. Local path crates
 are retained in `project.tar`.
+
+## Release provenance and CI contract
+
+Every release artifact — 28 in total: per target the binary archive, its
+`.sha256`, the `-source.tar.gz` companion and the companion `.sha256` — is
+attested with **keyless GitHub provenance** produced by the release workflow's
+OIDC identity. Verify a downloaded file against the repository, the signing
+workflow and the tag ref:
+
+```bash
+gh attestation verify tor-socks5-v1.2.3-x86_64-unknown-linux-musl.tar.gz \
+  --repo PHPCraftdream/tor-socks5 \
+  --signer-workflow PHPCraftdream/tor-socks5/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.2.3
+```
+
+The release installers verify the **SHA256 checksum only**; they do not check
+attestations. The installers' latest-stable selection also does not consider
+`main` builds or prereleases.
+
+Release flow: the workflow first runs a **read-only preflight** that verifies
+the exact set of assets it is about to publish (the 28 artifacts listed above)
+**before** generating any attestations; the publishing job then rechecks those
+same assets before upload. For an already published tag a re-run is a noop and
+skips attestation entirely — existing attestations are left untouched.
+
+The tag must exactly equal `v` + `[package].version` of
+`apps/socks5-proxy/Cargo.toml`, including any prerelease suffix. A tag build is
+run only after a full sprint run (`mode=sprint-full`) of the reusable CI
+workflow for the tagged commit; an affected-mode run does not substitute for
+it. Both musl targets are built with the pinned Rust **1.100.0** toolchain
+(identity verified before the build, including the Alpine smoke check of the
+static binary); non-musl targets use the stable toolchain.
 
 ## CI real-Cargo smoke hook
 
