@@ -186,23 +186,9 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     // ("client DNS leaves the machine only inside Tor") cannot be honoured,
     // and refusing to start beats silently leaking plaintext queries.
     // Checked here so it fires before any listener is bound.
-    if upstream.is_some() && cfg.dns_server.enabled {
-        bail!(
-            "dns_server.enabled requires Tor egress, not an upstream SOCKS5 proxy — \
-             disable dns_server or remove the upstream"
-        );
-    }
+    crate::route::validate_route_configuration(&cfg, &users, upstream.is_some())?;
     let egress = match upstream {
         Some(up) => {
-            validate_pre_compatibility(pre_socks.is_some(), false, false, true)?;
-            validate_post_compatibility(post_socks.is_some(), false, true)?;
-            validate_account_routes(
-                &users,
-                cfg.pre_proxies.as_ref(),
-                cfg.post_proxies.as_ref(),
-                false,
-                true,
-            )?;
             (ctx.set_stage)(crate::api::ServerStage::Startup);
             if !cfg.security.block_onion {
                 warn!(
@@ -215,6 +201,17 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
                 auth = up.has_auth(),
                 "egress via upstream SOCKS5 proxy — Tor is disabled"
             );
+            // Live policy validator for later reloads/TOFU. Upstream
+            // egress has no Tor scope maps, so only the config-only route
+            // configuration applies to candidate snapshots.
+            if let Some(state) = auth_state.as_ref() {
+                let cfg = cfg.clone();
+                state
+                    .set_route_validator(move |users| {
+                        crate::route::validate_route_configuration(&cfg, users, true)
+                    })
+                    .context("installing route validator")?;
+            }
             Some(super::Egress::Upstream(Arc::new(up)))
         }
         None => None,
@@ -343,6 +340,30 @@ pub(super) async fn phase_bootstrap(
     owners.retain_for_shutdown()?;
     ctx.registry_guard = Some(super::RegistryRunGuard(owners.clone()));
     init.complete_handoff()?;
+
+    // Allocate the post pools once and validate future auth snapshots
+    // against the LIVE capacity: retained scope keys of the pre registry and
+    // the post pools count toward the 64-scope limit, so a candidate registry
+    // that fits a fresh map can still be refused here.
+    let pools = Arc::new(PostPools::new());
+    if let Some(state) = ctx.auth_state.as_ref() {
+        let owners = owners.clone();
+        let pools = pools.clone();
+        let cfg = cfg.clone();
+        state
+            .set_route_validator(move |users| {
+                crate::route::validate_route_configuration(&cfg, users, false)?;
+                crate::route::validate_retained_route_pools(
+                    users,
+                    cfg.pre_proxies.as_ref(),
+                    cfg.post_proxies.as_ref(),
+                    owners.pre_scopes(),
+                    pools.scope_map(),
+                )
+            })
+            .context("installing route validator")?;
+    }
+
     if super::global_init::launch_background(ctx.hooks.as_deref()) {
         let mut launch = super::producers::LaunchGuard::new(producer_owner.clone());
         #[cfg(feature = "onion-service")]
@@ -395,7 +416,7 @@ pub(super) async fn phase_bootstrap(
         global_post: ctx.post_socks.take(),
         dns_enabled: cfg.dns_server.enabled,
         registry: Some(owners),
-        pools: Arc::new(PostPools::new()),
+        pools,
     }));
     Ok(())
 }

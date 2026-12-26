@@ -96,12 +96,14 @@ mod tests {
         assert!(compatible(&first, &second));
         assert_eq!(first.account(), "alice");
 
-        // `join` through the trait object, symmetry included.
+        // `join` through the trait object: the boxed result only supports
+        // presence checks; the concrete joined value is verified explicitly.
+        {
+            use arti_client::isolation::Isolation as _;
+            assert!(first.join(&second).is_some());
+        }
         assert_eq!(
-            {
-                use arti_client::isolation::Isolation as _;
-                first.join(&second)
-            },
+            IsolationHelper::join_same_type(&first, &second),
             Some(first.clone())
         );
     }
@@ -120,8 +122,18 @@ mod tests {
         use arti_client::isolation::Isolation as _;
         let alice = AccountIsolation::for_account("alice");
         let again = AccountIsolation::for_account("alice");
-        assert_eq!(alice.join(&again), Some(alice.clone()));
-        assert_eq!(again.join(&alice), Some(alice.clone()), "join is symmetric");
+        assert_eq!(
+            IsolationHelper::join_same_type(&alice, &again),
+            Some(alice.clone())
+        );
+        assert_eq!(
+            IsolationHelper::join_same_type(&again, &alice),
+            Some(alice.clone()),
+            "join is symmetric"
+        );
+        // The dyn `join` results must also be present for compatible streams.
+        assert!(alice.join(&again).is_some());
+        assert!(again.join(&alice).is_some(), "join is symmetric");
     }
 
     #[test]
@@ -129,7 +141,12 @@ mod tests {
         use arti_client::isolation::Isolation as _;
         let alice = AccountIsolation::for_account("alice");
         let bob = AccountIsolation::for_account("bob");
-        assert_eq!(alice.join(&bob), None);
+        assert!(
+            IsolationHelper::join_same_type(&alice, &bob).is_none(),
+            "different accounts never join"
+        );
+        // The dyn `join` result must also be `None` for incompatible streams.
+        assert!(alice.join(&bob).is_none());
     }
 
     #[test]

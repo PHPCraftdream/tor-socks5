@@ -232,6 +232,15 @@ impl OwnerRegistry {
         // returned handle is a completion monitor (a JoinHandle cannot be
         // stored and handed out at once). Callers only track completion.
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        // Both locks are acquired before any spawn and the handle is pushed
+        // into `joins` with no intervening await, so a close that observes
+        // `closed` under the state lock always finds this handle in `joins`.
+        let state = self.state.lock().await;
+        if state.closed {
+            drop(state);
+            return None;
+        }
+        let mut joins = self.joins.lock().await;
         let task = tokio::spawn(async move {
             use futures::StreamExt;
             futures::stream::iter(fresh)
@@ -254,19 +263,9 @@ impl OwnerRegistry {
         let handle = tokio::spawn(async move {
             let _ = done_rx.await;
         });
-        {
-            let mut state = self.state.lock().await;
-            if state.closed {
-                drop(state);
-                task.abort();
-                handle.abort();
-                self.schedule_start_retries(failed).await;
-                return None;
-            }
-            // Stored under the state lock so a close that observes `closed`
-            // afterwards always finds this handle in `joins`.
-            self.joins.lock().await.push(task);
-        }
+        joins.push(task);
+        drop(joins);
+        drop(state);
         self.schedule_start_retries(failed).await;
         Some(handle)
     }
@@ -296,6 +295,7 @@ impl OwnerRegistry {
             if state.closed || self.cancel.is_cancelled() || state.start_retries.contains(&pre) {
                 continue;
             }
+            let mut joins = self.joins.lock().await;
             state.start_retries.push(pre.clone());
             let registry = Arc::clone(self);
             #[cfg(test)]
@@ -322,7 +322,8 @@ impl OwnerRegistry {
                     state.start_retries.retain(|kept| kept != &pre);
                 }
             });
-            self.joins.lock().await.push(task);
+            joins.push(task);
+            drop(joins);
         }
     }
 
@@ -384,6 +385,7 @@ impl OwnerRegistry {
         // would miss the handle. The reap keeps repeated revivals of the same
         // owner from growing `joins` without bound.
         self.reap_finished_joins().await;
+        let mut joins = self.joins.lock().await;
         state.revivals.push(pre.clone());
         let registry = Arc::clone(self);
         let task = tokio::spawn(async move {
@@ -391,7 +393,8 @@ impl OwnerRegistry {
             let mut state = registry.state.lock().await;
             state.revivals.retain(|kept| kept != &pre);
         });
-        self.joins.lock().await.push(task);
+        joins.push(task);
+        drop(joins);
     }
 
     /// cancel-safe: YES — the entry keeps its tunnel; a cancelled retry leaves it failed.

@@ -356,3 +356,54 @@ fn tofu_save_failure_preserves_existing_proof() {
     );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn reload_with_validation_rejects_and_keeps_policy_active() {
+    let path = path();
+    let cfg = UsersConfig {
+        users: vec![user("alice", &compute_hash("pw").unwrap())],
+    };
+    cfg.save(&path).unwrap();
+    let state = AuthState::build_persistent(&cfg, path.clone()).unwrap();
+    // Install the policy validator once; a second install is rejected.
+    state
+        .set_route_validator(|c: &UsersConfig| {
+            if c.find("alice").is_some() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("policy violation"))
+            }
+        })
+        .unwrap();
+    assert!(state.set_route_validator(|_| Ok(())).is_err());
+    let proof = state.verify_proof("alice", "pw").unwrap();
+    assert!(runtime().block_on(state.admit(&proof)).is_some());
+
+    // Write a config the stored validator rejects; reload must refuse
+    // and the previous snapshot (and its policy) must stay active.
+    let bad = UsersConfig {
+        users: vec![user("mallory", &compute_hash("pw2").unwrap())],
+    };
+    bad.save(&path).unwrap();
+    assert!(state.reload().is_err());
+    assert!(runtime().block_on(state.admit(&proof)).is_some());
+    assert!(!state.verify("mallory", "pw2"));
+
+    // Caller validator rejects too, independently of the stored one.
+    let good = UsersConfig {
+        users: vec![
+            user("alice", &compute_hash("pw").unwrap()),
+            user("bob", &compute_hash("pw3").unwrap()),
+        ],
+    };
+    good.save(&path).unwrap();
+    assert!(state
+        .reload_with_validation(|_| Err(anyhow::anyhow!("caller veto")))
+        .is_err());
+    assert!(runtime().block_on(state.admit(&proof)).is_some());
+
+    // Accepting validators (stored + caller) publish the new snapshot.
+    assert!(state.reload_with_validation(|_| Ok(())).is_ok());
+    assert!(state.verify("bob", "pw3"));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

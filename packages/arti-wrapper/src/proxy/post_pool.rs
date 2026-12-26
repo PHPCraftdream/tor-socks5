@@ -33,6 +33,14 @@ impl PostPools {
         Self::default()
     }
 
+    /// Live rotation-state map: retained scope keys feed the capacity
+    /// checks of retained-route validators. Hidden from docs; internal
+    /// seam, not public API.
+    #[doc(hidden)]
+    pub fn scope_map(&self) -> &ScopeMap {
+        &self.scopes
+    }
+
     /// Opens a stream to `host:port` through a member of `pool`.
     ///
     /// The members are tried in turn within `deadline`; an exhausted pool is

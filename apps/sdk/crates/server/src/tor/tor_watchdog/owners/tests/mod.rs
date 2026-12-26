@@ -258,9 +258,11 @@ async fn close_joins_backgrounds_without_holding_the_state_lock() {
     })
     .await
     .expect("close never marked the registry closed");
-    // The parked handle is still unfinished, so close is (or will be) parked
-    // in the join. The state lock must be acquirable: joining must not hold
-    // it across the await.
+    // The parked handle is still unfinished while close is parked in the
+    // join; assert it directly before releasing it.
+    assert!(!closer.is_finished());
+    // Close is parked in the join, so it must not hold the state lock
+    // across the await.
     let state = tokio::time::timeout(Duration::from_millis(100), registry.state.lock())
         .await
         .expect("close holds the state lock while joining backgrounds");
@@ -691,6 +693,8 @@ fn assert_running_at(handle: &crate::ServerHandle, port: Option<u16>) {
                 );
             }
         }
-        status => panic!("expected Running with actual bound address, got {status:?}"),
+        status => {
+            panic!("expected Running with actual bound address, got {status:?}")
+        }
     }
 }

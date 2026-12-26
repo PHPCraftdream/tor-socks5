@@ -522,15 +522,6 @@ pub fn spawn_tor_watchdog(
                 }
 
                 checks_started += 1;
-                {
-                    let mut snapshot = status_tx.borrow().clone();
-                    snapshot.checks_started = checks_started;
-                    // Publish the counter on every tick too, so an
-                    // evidence-based reset (above) is visible without
-                    // waiting for the next heal.
-                    snapshot.consecutive_failures = consecutive_failures;
-                    status_tx.send_replace(snapshot);
-                }
 
                 let health = handle.health();
                 let now_secs = unix_secs();
@@ -554,6 +545,15 @@ pub fn spawn_tor_watchdog(
                          backoff on actual evidence"
                     );
                     consecutive_failures = 0;
+                }
+                {
+                    let mut snapshot = status_tx.borrow().clone();
+                    snapshot.checks_started = checks_started;
+                    // Publish the counter on every tick too, so an
+                    // evidence-based reset (above) is visible without
+                    // waiting for the next heal.
+                    snapshot.consecutive_failures = consecutive_failures;
+                    status_tx.send_replace(snapshot);
                 }
                 let attempts = health.attempt_count();
                 let new_attempts = attempts.saturating_sub(prev_attempts);

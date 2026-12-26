@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arti_wrapper::{AccountIsolation, PostPools, RoutedStream, Socks5PreEndpoint, TorTunnel};
 use auth::UsersConfig;
-use proxy_config::{PoolOverride, ProxyPool, Socks5Endpoint};
+use proxy_config::{Config, PoolOverride, ProxyPool, Socks5Endpoint};
 
 /// Tor clients that can run next to the main one, one per extra pre endpoint.
 /// Shared limit: `server::owners::MAX_OWNERS` and the owners' storage slots
@@ -55,6 +55,36 @@ pub(crate) fn validate_pre_capacity(
     Ok(())
 }
 
+/// Полная проверка маршрутов и совместимости слушателей/эгресса.
+///
+/// Единая точка для CLI-офлайн-хука и фазы валидации: pre- и post-
+/// совместимость с DNS/onion/upstream, отказ DNS вместе с upstream и
+/// проверка маршрутов всех включённых аккаунтов. `upstream` — факт
+/// выбранного upstream-эгресса (после `pick_upstream`, если он есть).
+pub(crate) fn validate_route_configuration(
+    config: &Config,
+    users: &UsersConfig,
+    upstream: bool,
+) -> anyhow::Result<()> {
+    let dns = config.dns_server.enabled;
+    let onion = config.onion_services.iter().any(|service| service.enabled);
+    crate::startup::validate_pre_compatibility(config.pre_proxies.is_some(), dns, onion, upstream)?;
+    validate_post_compatibility(config.post_proxies.is_some(), dns, upstream)?;
+    if dns && upstream {
+        anyhow::bail!(
+            "dns_server.enabled requires Tor egress, not an upstream SOCKS5 proxy — \
+             disable dns_server or remove the upstream"
+        );
+    }
+    validate_account_routes(
+        users,
+        config.pre_proxies.as_ref(),
+        config.post_proxies.as_ref(),
+        dns,
+        upstream,
+    )
+}
+
 /// Проверить все включённые маршруты до запуска сети.
 pub(crate) fn validate_account_routes(
     users: &UsersConfig,
@@ -73,15 +103,35 @@ pub(crate) fn validate_account_routes(
             upstream,
         )?;
     }
-    validate_distinct_pools(users, global_pre, global_post)?;
+    validate_distinct_pools(
+        users,
+        global_pre,
+        global_post,
+        &route_pool::ScopeMap::new(),
+        &route_pool::ScopeMap::new(),
+    )?;
     validate_pre_capacity(users, global_pre)
+}
+
+/// Та же проверка предела областей против ЖИВЫХ карт рантайма.
+///
+/// Держит карту на «уже занятые» области и допускает кандидатов только
+/// если суммарное число не превысит `MAX_SCOPES`.
+pub(crate) fn validate_retained_route_pools(
+    users: &UsersConfig,
+    global_pre: Option<&ProxyPool>,
+    global_post: Option<&ProxyPool>,
+    pre_scopes: &route_pool::ScopeMap,
+    post_scopes: &route_pool::ScopeMap,
+) -> anyhow::Result<()> {
+    validate_distinct_pools(users, global_pre, global_post, pre_scopes, post_scopes)
 }
 
 /// Проверить предел различных пулов до обработки запросов.
 ///
 /// Ротация держит состояние области на каждый отдельный состав пула
 /// (`route_pool::ScopeMap`, максимум 64 области); при превышении запрос
-/// упал бы уже в рантайме. Здесь тот же метод допуска (`scope_for`)
+/// упал бы уже в рантайме. Здесь тот же метод допуска (`validate_capacity`)
 /// применяется заранее к глобальным и эффективным пулам включённых
 /// аккаунтов, pre и post считаются независимо в отдельных картах.
 /// Порядок членов не важен: области с одинаковыми членами делятся.
@@ -89,36 +139,32 @@ fn validate_distinct_pools(
     users: &UsersConfig,
     global_pre: Option<&ProxyPool>,
     global_post: Option<&ProxyPool>,
+    pre_scopes: &route_pool::ScopeMap,
+    post_scopes: &route_pool::ScopeMap,
 ) -> anyhow::Result<()> {
-    let pre_scopes = route_pool::ScopeMap::new();
-    let post_scopes = route_pool::ScopeMap::new();
+    let mut pre_candidates: Vec<ProxyPool> = Vec::new();
+    let mut post_candidates: Vec<ProxyPool> = Vec::new();
     if let Some(pool) = global_pre {
-        admit_scope(&pre_scopes, pool, "pre_proxies")?;
+        pre_candidates.push(pool.clone());
     }
     if let Some(pool) = global_post {
-        admit_scope(&post_scopes, pool, "post_proxies")?;
+        post_candidates.push(pool.clone());
     }
     for user in users.users.iter().filter(|user| user.is_enabled) {
         if let Some(pool) = proxy_config::resolve_pool(global_pre, user.pre_proxies.as_ref()) {
-            admit_scope(&pre_scopes, &pool, "pre_proxies")?;
+            pre_candidates.push(pool);
         }
         if let Some(pool) = proxy_config::resolve_pool(global_post, user.post_proxies.as_ref()) {
-            admit_scope(&post_scopes, &pool, "post_proxies")?;
+            post_candidates.push(pool);
         }
     }
+    pre_scopes
+        .validate_capacity(&pre_candidates)
+        .map_err(|error| anyhow::anyhow!("pre_proxies: {error}"))?;
+    post_scopes
+        .validate_capacity(&post_candidates)
+        .map_err(|error| anyhow::anyhow!("post_proxies: {error}"))?;
     Ok(())
-}
-
-/// Открыть область пула заранее; отказ — ошибка запуска, не запроса.
-fn admit_scope(
-    scopes: &route_pool::ScopeMap,
-    pool: &ProxyPool,
-    setting: &str,
-) -> anyhow::Result<()> {
-    scopes
-        .scope_for(pool)
-        .map(|_| ())
-        .map_err(|error| anyhow::anyhow!("{setting}: {error}"))
 }
 
 /// Собственный снимок разрешённых маршрутов.

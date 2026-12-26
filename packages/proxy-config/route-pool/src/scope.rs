@@ -208,21 +208,7 @@ impl ScopeMap {
     /// Pools with the same members in any order share one scope. The lock is
     /// never held across an await point.
     pub fn scope_for(&self, pool: &ProxyPool) -> Result<Arc<PoolScope>, ScopeError> {
-        let mut identity: Vec<_> = pool
-            .members()
-            .iter()
-            .map(|member| {
-                (
-                    member.address().ip().to_string(),
-                    member.address().port(),
-                    protocol_tag(member.protocol()),
-                    member
-                        .credentials()
-                        .map(|(user, password)| format!("{user}:{password}")),
-                )
-            })
-            .collect();
-        identity.sort();
+        let identity = pool_identity(pool);
         let mut scopes = self.scopes.lock().expect("scope map lock");
         if let Some(scope) = scopes.get(&identity) {
             return Ok(Arc::clone(scope));
@@ -235,6 +221,29 @@ impl ScopeMap {
         Ok(scope)
     }
 
+    /// Checks that admitting every pool in `pools` would not exceed the
+    /// scope capacity, counting scopes already retained plus the distinct
+    /// identities of the candidates.
+    ///
+    /// Reads the retained keys and the candidate identities under the same
+    /// lock, mutates nothing, and stops as soon as the total passes
+    /// `MAX_SCOPES`.
+    pub fn validate_capacity<'a>(
+        &self,
+        pools: impl IntoIterator<Item = &'a ProxyPool>,
+    ) -> Result<(), ScopeError> {
+        let scopes = self.scopes.lock().expect("scope map lock");
+        let mut distinct: std::collections::HashSet<Vec<MemberIdentity>> =
+            scopes.keys().cloned().collect();
+        for pool in pools {
+            distinct.insert(pool_identity(pool));
+            if distinct.len() > MAX_SCOPES {
+                return Err(ScopeError::TooManyScopes);
+            }
+        }
+        Ok(())
+    }
+
     /// Every scope created so far; used to start background probing.
     pub fn scopes(&self) -> Vec<Arc<PoolScope>> {
         self.scopes
@@ -244,6 +253,27 @@ impl ScopeMap {
             .cloned()
             .collect()
     }
+}
+
+/// Sorted member identities of `pool`, shared by scope lookup and capacity
+/// checks so both use the exact same key equality.
+fn pool_identity(pool: &ProxyPool) -> Vec<MemberIdentity> {
+    let mut identity: Vec<_> = pool
+        .members()
+        .iter()
+        .map(|member| {
+            (
+                member.address().ip().to_string(),
+                member.address().port(),
+                protocol_tag(member.protocol()),
+                member
+                    .credentials()
+                    .map(|(user, password)| format!("{user}:{password}")),
+            )
+        })
+        .collect();
+    identity.sort();
+    identity
 }
 
 fn protocol_tag(protocol: ProxyProtocol) -> u8 {
@@ -467,6 +497,42 @@ mod tests {
         let with_login = find_member(&members, &config("192.0.2.1:1080|alice:secret")).unwrap();
         assert!(with_login.credentials().is_some());
         assert!(find_member(&members, &config("192.0.2.9:1080")).is_none());
+    }
+
+    #[test]
+    fn capacity_check_rejects_new_scopes_past_64_and_mutates_nothing() {
+        let map = ScopeMap::new();
+        // Fill the map with 64 retained scopes.
+        let retained: Vec<ProxyPool> = (0..MAX_SCOPES)
+            .map(|index| pool(&[&format!("192.0.2.{index}:1080")]))
+            .collect();
+        for pool in &retained {
+            map.scope_for(pool).unwrap();
+        }
+        assert_eq!(map.scopes().len(), MAX_SCOPES);
+        // A pool matching a retained scope is still allowed.
+        map.validate_capacity(retained.iter()).unwrap();
+        // One distinct new pool would take the total to 65: rejected.
+        let fresh = pool(&["192.0.3.1:1080"]);
+        assert!(matches!(
+            map.validate_capacity([&fresh]),
+            Err(ScopeError::TooManyScopes)
+        ));
+        // A mix of retained and new pools also short circuits past the cap.
+        assert!(matches!(
+            map.validate_capacity(retained.iter().chain([&fresh])),
+            Err(ScopeError::TooManyScopes)
+        ));
+        // The rejected candidates were not inserted.
+        assert_eq!(map.scopes().len(), MAX_SCOPES);
+        assert!(matches!(
+            map.scope_for(&fresh),
+            Err(ScopeError::TooManyScopes)
+        ));
+        assert_eq!(map.scopes().len(), MAX_SCOPES);
+        // Duplicate candidates count once: 64 retained + one duplicate stays fine.
+        map.validate_capacity(retained.iter().chain(retained.iter()))
+            .unwrap();
     }
 
     #[test]

@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock as AsyncRwLock};
 
 use anyhow::Result;
@@ -159,6 +159,12 @@ impl AdmissionLease {
     }
 }
 
+/// Optional policy validator applied to every authoritative snapshot
+/// before it is published. Installed at most once per process instance;
+/// a second installation is rejected, so the operator (and tests) can
+/// rely on the policy never being swapped or silently dropped.
+pub type RouteValidator = Box<dyn Fn(&UsersConfig) -> anyhow::Result<()> + Send + Sync>;
+
 struct Snapshot {
     config: UsersConfig,
     generation: Arc<()>,
@@ -213,6 +219,13 @@ pub struct AuthState {
     cache: DashMap<String, CacheEntry>,
     /// Per-process random key for the cache HMAC.
     server_secret: [u8; 32],
+    /// Optional installed policy validator, consulted before any
+    /// authoritative snapshot (initial build cannot run it — it is
+    /// installed post-build; `reload_with_validation`, `reload` and the
+    /// TOFU `resolve_init` write-back all run it before publishing or
+    /// saving). A rejected candidate leaves the previous snapshot
+    /// untouched.
+    route_validator: OnceLock<RouteValidator>,
     /// Where to persist the registry when an `init` account is
     /// resolved. `None` disables write-back (used in tests).
     users_path: Option<PathBuf>,
@@ -260,6 +273,7 @@ impl AuthState {
             gate: Arc::new(AsyncRwLock::new(())),
             cache: DashMap::new(),
             server_secret,
+            route_validator: OnceLock::new(),
             users_path,
             #[cfg(test)]
             save_hook: std::sync::OnceLock::new(),
@@ -291,6 +305,17 @@ impl AuthState {
     #[cfg(test)]
     pub(crate) fn set_lock_hook(&self, f: Box<dyn Fn() + Send + Sync>) {
         let _ = self.lock_hook.set(f);
+    }
+
+    /// Install the process-lifetime policy validator. Returns `Err` if
+    /// one is already installed (no replacement, ever).
+    pub fn set_route_validator(
+        &self,
+        f: impl Fn(&UsersConfig) -> anyhow::Result<()> + Send + Sync + 'static,
+    ) -> Result<()> {
+        self.route_validator.set(Box::new(f)).map_err(|_| {
+            anyhow::anyhow!("route validator is already installed and cannot be replaced")
+        })
     }
 
     /// Number of users known to this authenticator.
@@ -424,10 +449,15 @@ impl AuthState {
         }
     }
 
-    /// Перечитывает диск только в блокирующем потоке: PathLock → gate → users.
-    /// Чтение выполняется под обоими замками; ошибка не меняет снимок.
-    /// Отсутствующий путь — ошибка; отсутствующий файл означает пустой реестр.
-    pub fn reload(&self) -> Result<()> {
+    /// Same as [`reload`](Self::reload), but `validate` — and any
+    /// installed route validator — must accept the freshly read config
+    /// before it is published. Runs under the existing PathLock + gate
+    /// (PathLock → gate → users order is unchanged); on any rejection
+    /// the previous snapshot stays active and the gates are released.
+    pub fn reload_with_validation(
+        &self,
+        validate: impl FnOnce(&UsersConfig) -> Result<()>,
+    ) -> Result<()> {
         let path = self
             .users_path
             .as_ref()
@@ -435,8 +465,31 @@ impl AuthState {
         let _file_lock = PathLock::acquire(path)?;
         let _gate = self.gate.blocking_write();
         let config = UsersConfig::load(path)?;
+        if let Some(v) = self.route_validator.get() {
+            v(&config)?;
+        }
+        validate(&config)?;
+        // Unchanged snapshot: keep the existing generation (no
+        // republish) so in-flight proofs stay bound.
+        if self
+            .users
+            .read()
+            .expect("auth users lock poisoned")
+            .config
+            .users
+            == config.users
+        {
+            return Ok(());
+        }
         self.publish(config);
         Ok(())
+    }
+
+    /// Перечитывает диск только в блокирующем потоке: PathLock → gate → users.
+    /// Чтение выполняется под обоими замками; ошибка не меняет снимок.
+    /// Отсутствующий путь — ошибка; отсутствующий файл означает пустой реестр.
+    pub fn reload(&self) -> Result<()> {
+        self.reload_with_validation(|_| Ok(()))
     }
 
     #[cfg(test)]
@@ -601,6 +654,19 @@ impl AuthState {
                 .config
                 .clone(),
         };
+
+        // Validate the authoritative on-disk snapshot BEFORE any save or
+        // publish; rejection is logged without the validator's error text
+        // (it may reference route/policy details) and the login is
+        // refused, leaving memory and disk untouched.
+        if self
+            .route_validator
+            .get()
+            .is_some_and(|v| v(&current).is_err())
+        {
+            tracing::warn!(name = %name, "auth: registry rejected by route policy; refusing init login");
+            return None;
+        }
 
         // Checks on `current`, not on our possibly stale memory.
         match current.find(name) {

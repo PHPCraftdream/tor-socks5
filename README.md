@@ -154,6 +154,9 @@ starting. The configuration may name at most 16 distinct pre endpoints in total
 startup. Every distinct effective pool composition (global and per-account,
 for pre and post counted independently) occupies one rotation scope; at most
 64 such sets are supported per direction and more is rejected at startup.
+On reload, the same capacity is checked against the LIVE scope maps that
+already include the pools retained by the running server, and the new
+policy is rejected before it replaces the old one.
 Every extra client downloads its own directory data on each start and
 adds bridge load, so keep pre pools small.
 
