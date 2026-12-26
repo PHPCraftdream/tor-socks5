@@ -61,6 +61,7 @@ fn concurrent_store_writers_do_not_lose_each_others_updates() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let store_path = BridgeStore::resolve_path(cfg_path.as_path());
 
@@ -156,6 +157,7 @@ fn concurrent_store_writers_do_not_lose_each_others_updates() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let source_bridge = source_bridge.clone();
     let b_handle = std::thread::spawn(move || {
@@ -248,6 +250,7 @@ fn failed_circuit_verify_batch_advances_the_due_queue() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let store_path = BridgeStore::resolve_path(cfg_path.as_path());
 
@@ -348,6 +351,7 @@ async fn async_bridge_store_persistence_runs_on_blocking_pool() {
         config_path: Some(cfg_path),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let bridge = "webtunnel 192.0.2.44:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example.test/x"
         .parse::<BridgeLine>()
@@ -615,6 +619,7 @@ fn persist_and_rank_probe_ranks_alive_by_stability() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
 
     let ch2 =
@@ -704,5 +709,41 @@ fn persist_and_rank_probe_ranks_alive_by_stability() {
         ],
     );
     let _ = (&ch2, &ch1, &tie_b, &store_path);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The path half of `bridge_store_write_lock` must actually exclude other
+/// writers: while it is held, a `Duration::ZERO` bounded `PathLock::acquire`
+/// on the same store path fails immediately; once the guard is dropped the
+/// same bounded acquire succeeds. Deterministic — no threads, no sleeps; the
+/// bounded wait of zero means the second acquire either holds the lock or
+/// fails at once.
+#[test]
+fn bridge_store_write_lock_path_guard_excludes_bounded_acquirers() {
+    use super::bridge_store_write_lock;
+    use std::time::Duration;
+
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "engine-store-path-lock-test-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+    let path = dir.join("store.ktav");
+
+    // Held: a zero-wait bounded acquire must be refused.
+    let guards = bridge_store_write_lock(&path).expect("acquire store write lock");
+    assert!(
+        persist_lock::PathLock::acquire_bounded(&path, Duration::ZERO).is_err(),
+        "bounded acquire must fail while bridge_store_write_lock holds the path lock"
+    );
+
+    // Released: the identical bounded acquire must now succeed.
+    drop(guards);
+    let reacquired = persist_lock::PathLock::acquire_bounded(&path, Duration::ZERO)
+        .expect("bounded acquire must succeed once the write lock is released");
+    drop(reacquired);
+
     let _ = std::fs::remove_dir_all(dir);
 }

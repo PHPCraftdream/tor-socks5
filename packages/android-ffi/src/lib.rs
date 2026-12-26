@@ -3,11 +3,7 @@
 //! This crate provides a native library (`libtorsocks5.so`) that can be loaded from
 //! Android Java/Kotlin code via JNI to start, stop, and monitor a Tor SOCKS5 proxy.
 //!
-//! # Java/Kotlin Contract (WORKING ASSUMPTION)
-//!
-//! **IMPORTANT:** The Java package/class name is a WORKING ASSUMPTION that has not yet
-//! been agreed with the Kotlin side. If it changes, the `Java_org_torproject_...` symbol
-//! names below must be renamed to match (`javah`-style mangling: `_` for `.`, `_1` for `_`).
+//! # Java/Kotlin Contract
 //!
 //! Java class: `org.torproject.android.service.TorSocks5Bridge`
 //!
@@ -19,14 +15,17 @@
 //! public static native void nativeStart(String configPath, BootstrapCallback callback);
 //! ```
 //!
-//! - **Threading:** May be called from any thread (typically Android main thread).
-//! - **Behavior:** Asynchronous — starts the Tor bootstrap and SOCKS5 listener on a background
-//!   native thread and returns immediately. The callback receives progress updates.
+//! - **Threading:** May be called from any thread, but config/auth file reads and startup setup
+//!   are synchronous before the engine thread is spawned; call from a service worker, not the UI.
+//! - **Behavior:** Starts Tor bootstrap and the SOCKS5 listener on a background native thread.
 //! - **Error Signaling:** Throws:
-//!   - `java.lang.IllegalArgumentException` — if `configPath` is null or unreadable as a string.
+//!   - `java.lang.IllegalArgumentException` — if `configPath` is null or unreadable as a string, or
+//!     if the callback is null.
 //!   - `java.lang.IllegalStateException` — if the engine is already running (call `nativeStop` first),
 //!     the engine is still shutting down after a previous `nativeStop` (call `nativeStop` again or
-//!     wait), or if bridges require a pluggable transport but `TOR_PT_BINARY` env var is not set.
+//!     wait), if another thread calls `nativeStart` during detached `onReady`/`onFailed` delivery,
+//!     or if bridges require a pluggable transport but `TOR_PT_BINARY` env var is not set. A
+//!     reentrant start from that callback's own delivery thread is allowed.
 //!   - `java.lang.RuntimeException` — if the config file is missing/malformed/unparseable, or the
 //!     engine thread could not be spawned, or a panic occurs.
 //!
@@ -40,11 +39,33 @@
 //! - **Behavior:** Stops the engine gracefully. Idempotent — safe to call when already stopped.
 //!   On the 10s timeout the engine handle stays parked in the slot: status becomes `Error:<message>`,
 //!   a repeated `nativeStop` re-waits on the same handle, and `nativeStart` is refused until the
-//!   stop resolves.
+//!   stop resolves. After the engine thread finishes, the next `nativeStart` joins it and reclaims
+//!   the slot before accepting a new start; a process restart is only needed if the engine thread
+//!   is genuinely wedged (still not finished after repeated stops). A stale detached callback
+//!   thread's `nativeStop` is ignored; reentrant stop from the current generation is allowed.
 //! - **Error Signaling:** Throws `java.lang.RuntimeException` if the engine thread did not
 //!   exit within the 10s shutdown timeout (the engine stays wedged, holding the Tor state
-//!   directory; the process usually needs to be restarted at that point). Never throws
+//!   directory; if the engine thread remains wedged, process recovery may be required. Never throws
 //!   otherwise; status becomes `Error:<message>` on the timeout path.
+//!
+//! ### `nativeTakePrunedBridges` and `nativeTakeAutoFetchedBridges`
+//!
+//! The legacy no-argument drains use the last started config path. Their queues are independent,
+//! persistent per config, deduplicated, bounded to 512 entries, and drop the oldest on overflow.
+//! Drain after a successful start. `nativeTakePrunedBridgesForPath(String)` and
+//! `nativeTakeAutoFetchedBridgesForPath(String)` explicitly select a config and recover queued
+//! entries across process restarts.
+//!
+//! ### `nativeCancelVerify`
+//!
+//! Cancels the single active `nativeVerifyBridges` operation. Verification work runs on a
+//! dedicated thread; its callback methods are `onBridgeChecked(String bridgeLine, boolean
+//! reachable, long latencyMs, String error)` with signature
+//! `(Ljava/lang/String;ZJLjava/lang/String;)V`, then `onCheckComplete()` with signature `()V`.
+//! `error` is null on success; `latencyMs` is zero on failure. Completion may run synchronously
+//! on the JNI caller thread before return for invalid arguments after callback capture, an
+//! overlapping batch, or worker-thread spawn failure. Admitted checks and completion run on the
+//! worker thread. Callbacks must be thread-safe.
 //!
 //! ### `nativeGetStatus`
 //!
@@ -63,10 +84,10 @@
 //! ### `onProgress`
 //!
 //! ```java
-//! void onProgress(float fraction);  // signature: (F)V
+//! void onProgress(float fraction, String statusText);  // signature: (FLjava/lang/String;)V
 //! ```
 //!
-//! Called with bootstrap progress from `0.0` to `1.0`.
+//! Called with bootstrap progress from `0.0` to `1.0` plus a human-readable status line.
 //!
 //! ### `onReady`
 //!
@@ -108,17 +129,27 @@
 //! ## Why `nativeStart` is Asynchronous
 //!
 //! Tor bootstrap can take tens of seconds, especially over censored networks using pluggable
-//! transports. Blocking the Android main thread (which calls JNI) would freeze the UI and risk
-//! an ANR (Application Not Responding). Therefore, `nativeStart` spawns a dedicated native
-//! thread that runs the entire async runtime and returns immediately.
+//! transports. Config/auth file reads and startup setup are synchronous in `nativeStart` before
+//! it spawns the dedicated native engine thread; keep that JNI call on the service worker.
 //!
 //! ## Thread Safety
 //!
 //! - JNI entry points are wrapped in `catch_unwind` to prevent panics from crossing the
 //!   FFI boundary (Rust 1.81+ aborts the process otherwise).
-//! - Global state is protected by `std::sync::Mutex` and is never held across `.await` points.
-//! - The callback runs on Tokio worker threads; each invocation attaches to the JVM, dispatches
-//!   the Java method, and detaches immediately (low event rate makes this acceptable).
+//! - **Single engine slot.** One engine per process: a start while running or stopping is refused.
+//!   JNI entry points are synchronous and guarded by `std::sync::Mutex` that is never held across
+//!   `.await` points. During detached `onReady`/`onFailed` delivery, starts from other threads throw
+//!   `IllegalStateException`; same-thread reentrant start/stop is allowed, while stale callback
+//!   thread stops are ignored.
+//! - The callback runs on Tokio worker threads; `onProgress` and `onBlocked` are non-terminal
+//!   and must not block or stop the engine. `onReady` and terminal `onFailed` are dispatched on
+//!   separate detached callback threads; the failed-event callback waits for the engine thread
+//!   to join before dispatch.
+//!
+//! For the embedding walkthrough (config layout, Gradle wiring, multi-process caveats) see
+//! [`docs/android/embedding.md`](../../docs/android/embedding.md); for a known descriptor-
+//! timeout regression on Android, see
+//! [`docs/android/known-issues/android-bridge-bootstrap-regression.md`](../../docs/android/known-issues/android-bridge-bootstrap-regression.md).
 //!
 //! ## Resource Cleanup
 //!
@@ -225,7 +256,7 @@ fn get_status() -> &'static Mutex<EngineStatus> {
 }
 
 /// Get or initialize the global engine slot, defaulting to `EngineSlot::Idle`.
-fn get_engine() -> &'static Mutex<EngineSlot> {
+pub(crate) fn get_engine() -> &'static Mutex<EngineSlot> {
     ENGINE.get_or_init(|| Mutex::new(EngineSlot::Idle))
 }
 
@@ -257,10 +288,16 @@ fn active_bridges_path(config_path: Option<&std::path::Path>) -> std::path::Path
     }
 }
 
+/// Monotonic per-process sequence for temp-file names (unique per live writer).
+static ACTIVE_BRIDGES_SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Publish the bridges known to be carrying, or `&[]` to clear on teardown.
 ///
 /// Best-effort: a write failure here must not fail engine startup/shutdown over what is purely
 /// a UI signal -- nothing inside the engine reads this back.
+///
+/// Written through `persist_lock`: lock-owned temp + atomic rename, so a reader (or a crash
+/// mid-write) never sees a truncated file. Stale temps from crashed writers are cleaned first.
 pub(crate) fn set_active_bridges(
     config_path: Option<&std::path::Path>,
     bridges: &[bridge_line::BridgeLine],
@@ -271,7 +308,15 @@ pub(crate) fn set_active_bridges(
         .collect::<Vec<_>>()
         .join("\n");
     let path = active_bridges_path(config_path);
-    if let Err(e) = std::fs::write(&path, joined) {
+    // Drop temps left behind by crashed writers before creating our own.
+    persist_lock::cleanup_temp_files(&path);
+    let seq = ACTIVE_BRIDGES_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let write = || -> std::io::Result<()> {
+        let mut guard = persist_lock::TempFileGuard::create(&path, seq)?;
+        guard.write_all(joined.as_bytes())?;
+        guard.rename_into_target() // atomic publish; Drop removes the temp on error
+    };
+    if let Err(e) = write() {
         warn!(path = %path.display(), error = %e, "could not persist active bridges");
     }
 }

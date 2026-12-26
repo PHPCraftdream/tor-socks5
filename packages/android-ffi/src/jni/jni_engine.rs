@@ -4,8 +4,16 @@ use super::*;
 mod pre_route;
 use pre_route::{global_pre_endpoint, reject_unserved_account_pre_routes};
 
+#[path = "jni_engine_handoff.rs"]
+mod durable_handoff;
+
 /// How long `nativeStop` waits for the engine thread (unchanged 10s contract).
 const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[path = "diagnostics.rs"]
+mod diagnostics;
+pub(crate) use diagnostics::load_bridge_store_logged;
+use diagnostics::native_start_listen_addr_with_throw;
 
 /// Build the settings used by the Android MAIN engine. Keeping this in one
 /// helper makes startup and any future in-process reconfiguration share the
@@ -65,17 +73,24 @@ pub(crate) fn acquire_engine_slot_for_start(slot: &mut EngineSlot) -> Result<(),
         EngineSlot::Idle => Ok(()),
         EngineSlot::Running(handle) => {
             if handle.thread.is_finished() {
-                // Clean up the finished thread before reusing the slot.
-                let handle = std::mem::replace(slot, EngineSlot::Idle);
-                if let EngineSlot::Running(handle) = handle {
-                    let _ = handle.thread.join();
-                }
+                let EngineSlot::Running(handle) = std::mem::replace(slot, EngineSlot::Idle) else {
+                    unreachable!("slot was Running")
+                };
+                let _ = handle.thread.join();
                 Ok(())
             } else {
                 Err("torsocks5 engine already running; call nativeStop first")
             }
         }
-        EngineSlot::Stopping(_) => {
+        EngineSlot::Stopping(Some(handle)) if handle.thread.is_finished() => {
+            let EngineSlot::Stopping(Some(handle)) = std::mem::replace(slot, EngineSlot::Idle)
+            else {
+                unreachable!("slot was Stopping(Some)")
+            };
+            let _ = handle.thread.join();
+            Ok(())
+        }
+        EngineSlot::Stopping(Some(_)) | EngineSlot::Stopping(None) => {
             Err("torsocks5 engine is still stopping; call nativeStop again or wait")
         }
     }
@@ -135,6 +150,13 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
     // SAFETY: The entire body is wrapped in catch_unwind. If a panic occurs,
     // we convert it to a Java exception and return. No panic unwinds across the FFI boundary.
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        if env.exception_check().unwrap_or(true) {
+            return Ok(());
+        }
+        if callback.is_null() {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", "callback is null");
+            return Ok(());
+        }
         // 1. Read and validate config path
         let config_path_str: String = env
             .get_string(&config_path)
@@ -150,13 +172,19 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         // 2. Lock ENGINE and check the slot: refuse while a previous engine
         // is still live or a stop is still in flight.
         let mut engine_guard = get_engine().lock().unwrap_or_else(|p| p.into_inner());
+        if !crate::callback::start_permitted() {
+            let msg = "callback worker does not permit engine start";
+            let _ = env.throw_new("java/lang/IllegalStateException", msg);
+            return Err(anyhow::anyhow!(msg));
+        }
         if let Err(msg) = acquire_engine_slot_for_start(&mut engine_guard) {
             let _ = env.throw_new("java/lang/IllegalStateException", msg);
             return Err(anyhow::anyhow!("{msg}"));
         }
 
         // 3. Load config synchronously
-        let loaded = Config::load_with_override(Some(std::path::Path::new(&config_path_str)))
+        let config_path = std::path::Path::new(&config_path_str);
+        let loaded = Config::load_with_override(Some(config_path))
             .with_context(|| format!("loading config from {}", config_path_str))
             .map_err(|e| {
                 let msg = format!("{:#}", e);
@@ -237,17 +265,9 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         // string is "On:ADDR", one VPN tun interface points at it), so
         // only the first configured address is used even when the config
         // lists several.
-        let listen_addr: std::net::SocketAddr = cfg
-            .listen
-            .first()
-            .with_context(|| "listen: no addresses configured (set `listen` in the config)")?
-            .parse()
-            .context("parsing listen address")
-            .map_err(|e| {
-                let msg = format!("{:#}", e);
-                let _ = env.throw_new("java/lang/RuntimeException", &msg);
-                e
-            })?;
+        let listen_addr = native_start_listen_addr_with_throw(&cfg.listen, |class, msg| {
+            let _ = env.throw_new(class, msg);
+        })?;
 
         // 6. Pre-validate PT binary requirement
         let needs_pt = parsed_bridges.bridges.iter().any(|b| b.transport.is_some());
@@ -390,10 +410,14 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
 
         // 11. Create channels for engine thread communication
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let health_stop_rx = stop_rx.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
         // 12. Set status to Starting
         set_status(EngineStatus::Starting(0));
+
+        // Clear stale UI state before a new engine can observe startup.
+        crate::set_active_bridges(Some(std::path::Path::new(&config_path_str)), &[]);
 
         // 13. Spawn engine thread. The generation is bumped strictly BEFORE
         // the spawn: bumping after would leave a window where the fresh
@@ -421,6 +445,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
                         config_path: Some(engine_config_path),
                         bridges_cfg,
                         resolver_policy,
+                        stop: Some(health_stop_rx),
                     },
                     generation,
                 )
@@ -444,6 +469,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             done_rx,
             thread,
         });
+        engine::remember_config_path(std::path::Path::new(&config_path_str));
 
         Ok(())
     }));
@@ -459,6 +485,12 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             "unknown panic"
         };
         error!("nativeStart panic: {}", panic_msg);
+        if !env.exception_check().unwrap_or(true) {
+            let _ = env.throw_new(
+                "java/lang/RuntimeException",
+                format!("nativeStart panicked: {}", panic_msg),
+            );
+        }
         set_status(EngineStatus::Error(format!(
             "nativeStart panicked: {}",
             panic_msg
@@ -479,15 +511,18 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         // Phase 1 (under the lock): pure slot transition.
         let handoff = {
             let mut guard = get_engine().lock().unwrap_or_else(|p| p.into_inner());
-            begin_engine_stop(&mut guard)
+            if !crate::callback::stop_permitted() {
+                return;
+            }
+            let handoff = begin_engine_stop(&mut guard);
+            if matches!(handoff, StopHandoff::Idle) {
+                set_status(EngineStatus::Off);
+            }
+            handoff
         };
 
         let parker = match handoff {
-            StopHandoff::Idle => {
-                // Idempotent: already stopped or never started
-                set_status(EngineStatus::Off);
-                return;
-            }
+            StopHandoff::Idle => return,
             StopHandoff::InProgress => {
                 // Another nativeStop already owns the handle and the status.
                 return;
@@ -524,11 +559,8 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
                 // Thread is wedged. Dropping the parker returns the handle to
                 // the slot as `Stopping(Some(_))` — it is NOT lost; a repeated
                 // `nativeStop` re-waits on it and `nativeStart` stays refused.
-                drop(parker);
+                publish_timeout(parker, set_status);
                 error!("nativeStop timed out waiting for engine thread to exit");
-                set_status(EngineStatus::Error(
-                    "nativeStop timed out waiting for the engine thread".into(),
-                ));
                 let _ = env.throw_new(
                     "java/lang/RuntimeException",
                     "nativeStop timed out waiting for the engine thread",
@@ -546,6 +578,13 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             }
         }
     }));
+}
+
+pub(crate) fn publish_timeout<T>(parker: T, publish: impl FnOnce(EngineStatus)) {
+    publish(EngineStatus::Error(
+        "nativeStop timed out waiting for the engine thread".into(),
+    ));
+    drop(parker);
 }
 
 /// JNI entry point: `nativeGetStatus()`
@@ -585,7 +624,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
 /// prune below a floor" check) and log the removal to the connect-screen journal. See
 /// docs/plans/android-bridge-freshness-plan.md's Phase 1.
 ///
-/// - **Threading:** May be called from any thread. Cheap (a mutex lock and a `mem::take`), safe
+/// - **Threading:** May be called from any thread. Drains the config-path handoff queue; safe
 ///   to call on every `start()`.
 /// - **Error Signaling:** Does not throw. Returns `null` only on a Java string allocation
 ///   failure; an empty string (not `null`) means "nothing pruned since the last call".
@@ -620,7 +659,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
 /// `nativeRefreshBridges`'s manual equivalent, just triggered automatically. See
 /// docs/plans/android-bridge-freshness-plan.md's Phase 2.
 ///
-/// - **Threading:** May be called from any thread. Cheap (a mutex lock and a `mem::take`), safe
+/// - **Threading:** May be called from any thread. Drains the config-path handoff queue; safe
 ///   to call on every `start()` alongside `nativeTakePrunedBridges`.
 /// - **Error Signaling:** Does not throw. Returns `null` only on a Java string allocation
 ///   failure; an empty string (not `null`) means "nothing auto-fetched since the last call".
@@ -672,7 +711,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         let config_path_str: Option<String> = env.get_string(&config_path).ok().map(|s| s.into());
         let store_path =
             engine::bridge_store_path(config_path_str.as_deref().map(std::path::Path::new));
-        let joined = match BridgeStore::load(store_path) {
+        let joined = match load_bridge_store_logged(store_path) {
             Ok(store) => store
                 .healthiest_bridges(limit.max(0) as usize)
                 .iter()
@@ -758,7 +797,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         let config_path_str: Option<String> = env.get_string(&config_path).ok().map(|s| s.into());
         let store_path =
             engine::bridge_store_path(config_path_str.as_deref().map(std::path::Path::new));
-        let joined = match BridgeStore::load(store_path) {
+        let joined = match load_bridge_store_logged(store_path) {
             Ok(store) => store
                 .transport_summary()
                 .iter()
@@ -824,11 +863,19 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         if bridges.is_empty() {
             return;
         }
-        let _store_write = crate::engine::bridge_store_write_lock();
         let store_path =
             engine::bridge_store_path(config_path_str.as_deref().map(std::path::Path::new));
-        let Ok(mut store) = BridgeStore::load(store_path) else {
-            return;
+        let (_process_lock, _path_lock) = match engine::bridge_store_write_lock(&store_path) {
+            Ok(guards) => guards,
+            Err(error) => {
+                error!(path = %store_path.display(), error = %error, "could not lock bridge store for source attribution");
+                return;
+            }
+        };
+
+        let mut store = match load_bridge_store_logged(store_path) {
+            Ok(store) => store,
+            Err(_) => return,
         };
         let now = time::OffsetDateTime::now_utc();
         for bridge in &bridges {
@@ -864,7 +911,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         let config_path_str: Option<String> = env.get_string(&config_path).ok().map(|s| s.into());
         let store_path =
             engine::bridge_store_path(config_path_str.as_deref().map(std::path::Path::new));
-        let joined = match BridgeStore::load(store_path) {
+        let joined = match load_bridge_store_logged(store_path) {
             Ok(store) => store
                 .channel_proven_bridges(limit.max(0) as usize)
                 .iter()
@@ -905,7 +952,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         let config_path_str: Option<String> = env.get_string(&config_path).ok().map(|s| s.into());
         let store_path =
             engine::bridge_store_path(config_path_str.as_deref().map(std::path::Path::new));
-        let joined = match BridgeStore::load(store_path) {
+        let joined = match load_bridge_store_logged(store_path) {
             Ok(store) => store
                 .source_summary()
                 .iter()
@@ -930,41 +977,5 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
 }
 
 #[cfg(test)]
-mod settings_tests {
-    use super::main_engine_settings;
-
-    #[test]
-    fn main_engine_settings_forwards_circuit_hops_two_and_three() {
-        for hops in [2, 3] {
-            let settings = main_engine_settings(Vec::new(), None, "state".into(), None, hops, None);
-            assert_eq!(settings.circuit_hops, hops);
-        }
-    }
-
-    #[test]
-    fn main_engine_settings_carries_the_pre_endpoint() {
-        let endpoint =
-            arti_wrapper::Socks5PreEndpoint::new("127.0.0.1:9050".parse().unwrap(), None);
-        let settings = main_engine_settings(
-            Vec::new(),
-            None,
-            "state".into(),
-            None,
-            3,
-            Some(endpoint.clone()),
-        );
-        assert_eq!(settings.pre_endpoint, Some(endpoint));
-        let direct = main_engine_settings(Vec::new(), None, "state".into(), None, 3, None);
-        assert_eq!(direct.pre_endpoint, None);
-    }
-
-    #[test]
-    fn main_engine_settings_opts_into_fast_first_exit_attempt() {
-        let settings = main_engine_settings(Vec::new(), None, "state".into(), None, 3, None);
-        assert_eq!(
-            settings.initial_connect_timeout,
-            Some(std::time::Duration::from_secs(4))
-        );
-        assert!(!settings.is_default());
-    }
-}
+#[path = "tests/settings.rs"]
+mod settings_tests;

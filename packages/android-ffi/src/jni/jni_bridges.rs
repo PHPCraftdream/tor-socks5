@@ -83,18 +83,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             Loaded::Defaults(config) => config,
         };
 
-        let sources: Vec<bridge_fetcher::Source> = cfg
-            .bridges
-            .sources
-            .iter()
-            .map(|s| bridge_fetcher::Source {
-                label: s.label.clone(),
-                url: s.url.clone(),
-                headers: s.headers.clone(),
-                cookies: s.cookies.clone(),
-                allow_credentials_cross_origin: s.allow_credentials_cross_origin,
-            })
-            .collect();
+        let sources = crate::engine::filter_fetch_sources(&cfg.bridges.sources);
 
         if sources.is_empty() {
             return env.new_string("").map(|s| s.into_raw()).map_err(|e| {
@@ -250,6 +239,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             config_path: Some(std::path::PathBuf::from(&config_path_str)),
             bridges_cfg: cfg.bridges.clone(),
             resolver_policy: cfg.dns.resolver_policy(),
+            stop: None,
         };
 
         let rt = tokio::runtime::Builder::new_current_thread()

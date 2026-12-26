@@ -301,15 +301,6 @@ pub(super) fn is_permanent_bridge_failure(rendered_error: &str) -> bool {
     rendered_error.contains("does not match target")
 }
 
-/// Owns the tick's scratch dir; removed on drop — including a queued-but-
-/// never-run closure, whose captures drop with it.
-struct ScratchGuard(std::path::PathBuf);
-impl Drop for ScratchGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 fn reset_warm_session_state(warm_session_failed: &mut HashSet<String>) {
     bridge_probe::flush_dns_cache();
     warm_session_failed.clear();
@@ -600,6 +591,7 @@ pub(super) async fn stall_watchdog(
                 let tick_config = bridge_health.config_path.clone();
                 let verify_pt_binary = pt_binary.clone();
                 let verify_health = bridge_health.clone();
+                let verify_stop_rx = stop_rx.clone();
                 tokio::spawn(async move {
                     let results = match crate::batch_scratch_dir(
                         tick_config.as_deref(),
@@ -615,7 +607,7 @@ pub(super) async fn stall_watchdog(
                         Ok(scratch_base) => {
                             // Guard built BEFORE spawn_blocking and moved into the
                             // closure: a queued-but-never-run closure still cleans up.
-                            let scratch_guard = ScratchGuard(scratch_base);
+                            let scratch_guard = scratch_base;
                             // `verify_bridges_sequential` blocks its calling thread (it builds and
                             // drives its own throwaway tokio runtimes internally, one per bridge) --
                             // `spawn_blocking` moves it off this runtime's async worker threads, the
@@ -624,7 +616,7 @@ pub(super) async fn stall_watchdog(
                             tokio::task::spawn_blocking(move || {
                                 // Guard-based cleanup: covers the success path
                                 // AND an unwind inside the blocking closure.
-                                let scratch_base = &scratch_guard.0;
+                                let scratch_base = scratch_guard.path();
                                 let mut results = Vec::new();
                                 crate::verify_bridges_sequential(
                                     &live_cache_dir,
@@ -633,6 +625,7 @@ pub(super) async fn stall_watchdog(
                                     verify_pt_binary,
                                     CIRCUIT_VERIFY_BOOTSTRAP_TIMEOUT,
                                     CIRCUIT_VERIFY_PROBE_TIMEOUT,
+                                    &verify_stop_rx,
                                     |bridge, result| results.push((bridge.clone(), result.is_ok())),
                                 );
                                 results
@@ -685,7 +678,15 @@ pub(super) async fn stall_watchdog(
                     _ = reprobe_stop_rx.changed() => return,
                     round = bridge_probe::probe_round_with_policy(reprobe_bridges.clone(), BRIDGE_REPROBE_TIMEOUT, reprobe_health.resolver_policy) => round,
                 };
-                persist_and_rank_probe_async(&reprobe_bridges, &mut round, &reprobe_health).await;
+                if crate::jni_verify::cancel::cancellable(
+                    reprobe_stop_rx.clone(),
+                    persist_and_rank_probe_async(&reprobe_bridges, &mut round, &reprobe_health),
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
                 let alive = std::mem::take(&mut round.alive);
                 debug!(
                     alive = alive.len(),
@@ -698,19 +699,10 @@ pub(super) async fn stall_watchdog(
                     && !reprobe_health.bridges_cfg.sources.is_empty()
                 {
                     let barren = barren_sources_async(&reprobe_health, this_round).await;
-                    let sources: Vec<bridge_fetcher::Source> = reprobe_health
-                        .bridges_cfg
-                        .sources
-                        .iter()
-                        .filter(|s| !barren.contains(&s.label))
-                        .map(|s| bridge_fetcher::Source {
-                            label: s.label.clone(),
-                            url: s.url.clone(),
-                            headers: s.headers.clone(),
-                            cookies: s.cookies.clone(),
-                            allow_credentials_cross_origin: s.allow_credentials_cross_origin,
-                        })
-                        .collect();
+                    let mut sources = super::source_filter::filter_fetch_sources(
+                        &reprobe_health.bridges_cfg.sources,
+                    );
+                    sources.retain(|s| !barren.contains(&s.label));
                     let max_body_bytes = reprobe_health
                         .bridges_cfg
                         .max_body_mib
@@ -736,13 +728,29 @@ pub(super) async fn stall_watchdog(
                             );
                         }
                     }
-                    persist_bridge_sources_async(outcomes, &reprobe_health).await;
+                    if crate::jni_verify::cancel::cancellable(
+                        reprobe_stop_rx.clone(),
+                        persist_bridge_sources_async(outcomes, &reprobe_health),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
                     let (unique, duplicates) = bridge_fetcher::dedup_bridges(fetched);
                     info!(
                         unique = unique.len(),
                         duplicates, "watchdog: bridge auto-fetch complete"
                     );
-                    record_auto_fetched_bridges(unique);
+                    if !record_auto_fetched_bridges(
+                        reprobe_health.config_path.as_deref(),
+                        unique,
+                        reprobe_stop_rx.clone(),
+                    )
+                    .await
+                    {
+                        return;
+                    }
                 }
             });
         }
@@ -844,7 +852,8 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("mkdir temp dir");
         std::fs::write(dir.join("sentinel"), b"x").expect("write sentinel");
-        let guard = ScratchGuard(dir.clone());
+        let guard = crate::jni_verify::scratch::BatchScratchGuard::adopt(dir.clone())
+            .expect("adopt scratch dir");
         // Never run: dropping the closure must still drop the guard's dir.
         let never: Box<dyn FnOnce()> = Box::new(move || {
             let _ = &guard;

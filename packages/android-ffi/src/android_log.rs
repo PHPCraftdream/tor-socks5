@@ -38,6 +38,14 @@
 
 use proxy_config::Config;
 
+/// Emit a warning directly to the platform logging sink.
+pub(crate) fn warn(message: &str) {
+    #[cfg(target_os = "android")]
+    android::write_warning(message);
+    #[cfg(not(target_os = "android"))]
+    tracing::warn!("{}", message);
+}
+
 /// Initialize the process-wide `tracing` subscriber for this crate.
 ///
 /// Must only be called once per process — callers are responsible for
@@ -71,6 +79,31 @@ pub(crate) fn init(cfg: &Config) {
             .with_writer(std::io::stderr)
             .try_init()
             .ok();
+    }
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn android_log_priority(level: tracing::Level) -> i32 {
+    match level {
+        tracing::Level::TRACE => 2,
+        tracing::Level::DEBUG => 3,
+        tracing::Level::INFO => 4,
+        tracing::Level::WARN => 5,
+        tracing::Level::ERROR => 6,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::android_log_priority;
+
+    #[test]
+    fn maps_tracing_levels_to_android_priorities() {
+        assert_eq!(android_log_priority(tracing::Level::TRACE), 2);
+        assert_eq!(android_log_priority(tracing::Level::DEBUG), 3);
+        assert_eq!(android_log_priority(tracing::Level::INFO), 4);
+        assert_eq!(android_log_priority(tracing::Level::WARN), 5);
+        assert_eq!(android_log_priority(tracing::Level::ERROR), 6);
     }
 }
 
@@ -116,12 +149,14 @@ mod android {
     /// instead of being split across multiple log lines.
     pub(super) struct AndroidLogWriter {
         buf: Vec<u8>,
+        priority: libc::c_int,
     }
 
     impl AndroidLogWriter {
-        fn new() -> Self {
+        fn new(priority: libc::c_int) -> Self {
             Self {
                 buf: Vec::with_capacity(256),
+                priority,
             }
         }
 
@@ -132,7 +167,7 @@ mod android {
         /// values, error messages), not attacker-controlled binary data,
         /// so a lossy strip is an acceptable degradation rather than a
         /// correctness bug worth failing the whole log call over.
-        fn emit_line(line: &[u8]) {
+        fn emit_line(&self, line: &[u8]) {
             if line.is_empty() {
                 return;
             }
@@ -148,7 +183,7 @@ mod android {
             // `__android_log_write` does not retain either pointer past
             // its return (it copies into the log buffer internally).
             unsafe {
-                __android_log_write(ANDROID_LOG_INFO, tag.as_ptr(), text.as_ptr());
+                __android_log_write(self.priority, tag.as_ptr(), text.as_ptr());
             }
         }
     }
@@ -158,7 +193,7 @@ mod android {
             self.buf.extend_from_slice(buf);
             while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.buf.drain(..=pos).collect();
-                Self::emit_line(&line[..line.len() - 1]); // drop trailing '\n'
+                self.emit_line(&line[..line.len() - 1]); // drop trailing '\n'
             }
             Ok(buf.len())
         }
@@ -166,7 +201,7 @@ mod android {
         fn flush(&mut self) -> io::Result<()> {
             if !self.buf.is_empty() {
                 let line = std::mem::take(&mut self.buf);
-                Self::emit_line(&line);
+                self.emit_line(&line);
             }
             Ok(())
         }
@@ -180,6 +215,11 @@ mod android {
         }
     }
 
+    pub(super) fn write_warning(message: &str) {
+        AndroidLogWriter::new(super::android_log_priority(tracing::Level::WARN))
+            .emit_line(message.as_bytes());
+    }
+
     /// [`MakeWriter`] that hands `tracing_subscriber::fmt` a fresh
     /// [`AndroidLogWriter`] per record. `fmt::Layer` calls `make_writer()`
     /// once per event and writes+flushes it, so a short-lived writer per
@@ -191,7 +231,11 @@ mod android {
         type Writer = AndroidLogWriter;
 
         fn make_writer(&'a self) -> Self::Writer {
-            AndroidLogWriter::new()
+            AndroidLogWriter::new(ANDROID_LOG_INFO)
+        }
+
+        fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+            AndroidLogWriter::new(super::android_log_priority(*meta.level()))
         }
     }
 }
