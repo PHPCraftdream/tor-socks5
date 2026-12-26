@@ -70,6 +70,10 @@ fn candidates(configured: &[BridgeLine], selected: &[BridgeLine]) -> Vec<BridgeL
         .collect()
 }
 
+fn retain_eligible(pool: &mut Vec<BridgeLine>, store: &BridgeStore, limit: u32) {
+    pool.retain(|bridge| crate::tor_setup::eligible(store, bridge, limit));
+}
+
 /// Cancelled probes release their caller-owned channel requests.
 async fn ready_pool<F, Fut>(
     mut bridges: Vec<BridgeLine>,
@@ -134,13 +138,11 @@ pub(super) async fn authenticate_fallback(
     {
         return Ok(true);
     }
-    let mut configured = cfg.bridges.parsed()?.bridges;
+    let configured = cfg.bridges.parsed()?.bridges;
+    let mut pool = candidates(&configured, &selected.bridges);
     if let Some(store) = load_probe_store_off_worker(path).await {
-        configured.retain(|bridge| {
-            !store.is_retired(bridge) && store.circuit_fails(bridge) < cfg.bridges.max_circuit_fails
-        });
+        retain_eligible(&mut pool, &store, cfg.bridges.max_circuit_fails);
     }
-    let pool = candidates(&configured, &selected.bridges);
     let current: Vec<_> = active
         .bridges
         .iter()
@@ -211,6 +213,21 @@ mod tests {
                     .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn zero_limit_keeps_failed_candidates_but_never_retired_selections() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = BridgeStore::load(dir.path().join("store")).unwrap();
+        let all = pool(3);
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        store.note_permanent_failure_at(&all[0], now);
+        assert!(store.note_circuit_failure_at(&all[1], now, Duration::ZERO));
+        let mut merged = candidates(&all, &all[..1]);
+        retain_eligible(&mut merged, &store, 0);
+        assert_eq!(merged, all[1..]);
+        retain_eligible(&mut merged, &store, 1);
+        assert_eq!(merged, all[2..]);
     }
 
     #[test]

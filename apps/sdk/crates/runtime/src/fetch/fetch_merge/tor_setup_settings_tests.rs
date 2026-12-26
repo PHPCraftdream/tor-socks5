@@ -41,14 +41,14 @@ async fn build_settings_with_stubbed_probes(
 /// that matters for the store and ranking is the full address+fingerprint
 /// pair; the fingerprint is a fixed syntactically valid placeholder).
 fn plain_line(last_octet: u32) -> BridgeLine {
-    format!("10.0.0.{last_octet}:443 1111111111111111111111111111111111111111")
+    format!("192.0.2.{last_octet}:443 1111111111111111111111111111111111111111")
         .parse()
         .expect("valid plain bridge line")
 }
 
 fn obfs4_line(last_octet: u32) -> BridgeLine {
     format!(
-        "obfs4 10.0.1.{last_octet}:443 2222222222222222222222222222222222222222 cert=AAA iat-mode=0"
+        "obfs4 198.51.100.{last_octet}:443 2222222222222222222222222222222222222222 cert=AAA iat-mode=0"
     )
     .parse()
     .expect("valid obfs4 bridge line")
