@@ -86,7 +86,8 @@ pub enum TorError {
     /// The assembled `TorClientConfig` failed final validation
     /// (`TorClientConfigBuilder::build`); the payload is the builder's
     /// error message. Raised from the single config-building helper that
-    /// every bootstrap and reconfigure path goes through.
+    /// every bootstrap and reconfigure path goes through. A missing entered
+    /// Tokio runtime during construction also returns this variant.
     #[error("failed to build Tor client config: {0}")]
     BuildConfig(String),
 
