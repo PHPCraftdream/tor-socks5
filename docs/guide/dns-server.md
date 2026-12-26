@@ -318,6 +318,13 @@ and a connection has a finite five-minute lifetime. Malformed/partial frames and
 expired framing/write deadlines close the connection, never restart a partial
 frame.
 
+**File protection.** On Unix, newly created or replaced DNS history/cache files, like the
+other guarded data files, get mode 0600 owned by the writing user. The existing SQLite
+statistics database, its `-wal`/`-shm` sidecars and its locks are tightened to 0600 on open;
+other files left by older versions with looser modes are not changed in place — check them
+manually, and run the CLI as the service user. A failure reported for syncing the parent
+directory after the rename does not mean the save failed.
+
 One **absolute 30-second deadline** covers the entire miss, including current
 Tor tunnel acquisition, override resolution and all provider traversal. Attempts
 do not refresh it. Missing Tor, exhausted providers and expired deadlines return

@@ -47,10 +47,7 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// `MAX_CONCURRENT_CONNECTIONS` permit.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Pause before retrying after a failed `accept()`. Any accept error is
-/// treated as transient: the loop logs it and retries instead of tearing
-/// down the whole server. The sleep also prevents a busy-spin (and a log
-/// flood) if the error is persistent.
+/// Connection-level reset, aborted, and interrupted errors are retried immediately.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Предельное время ожидания фоновых производителей после отмены.
@@ -259,6 +256,43 @@ async fn handle_client(
     .await
 }
 
+/// cancel-safe: NO — abandoning a pending dial is terminal; never retry it.
+async fn connect_while_open<T>(
+    client: &TcpStream,
+    pipeline: &[u8],
+    connect: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        () = client_abandoned(client, !pipeline.is_empty()) => None,
+        result = connect => Some(result),
+    }
+}
+
+/// cancel-safe: yes — no payload consumed; a pending socket error always wins
+/// the biased race in the same poll that clears it.
+async fn client_abandoned(client: &TcpStream, has_pipeline: bool) {
+    if !has_pipeline && !matches!(client.peek(&mut [0]).await, Ok(1..)) {
+        return;
+    }
+    // After early data FIN is valid, and queued bytes stay readable forever.
+    // Probe the nonblocking socket directly: Windows need not signal ERROR,
+    // and waiting for readability could suppress the next SO_ERROR check.
+    let mut byte = [std::mem::MaybeUninit::uninit(); 1];
+    loop {
+        if !matches!(client.take_error(), Ok(None)) {
+            return;
+        }
+        if let Err(error) = socket2::SockRef::from(client).peek(&mut byte) {
+            use std::io::ErrorKind::{Interrupted, WouldBlock};
+            if !matches!(error.kind(), WouldBlock | Interrupted) {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 /// cancel-safe: NO — частичный ответ или relay терминальны; отмена закрывает поток.
 async fn handle_client_with_connector<C: TorConnector + Send>(
     mut client: TcpStream,
@@ -363,14 +397,14 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
                 post: route.post.as_ref(),
                 admitted: lease.is_some(),
             };
-            let connected = tor_branch::connect(&leg, &mut connector, host, port).await;
+            // Boxed: the dial future is too large to hold on the stack twice.
+            let attempt = Box::pin(tor_branch::connect(&leg, &mut connector, host, port));
+            let Some(connected) = connect_while_open(&client, &pipeline, attempt).await else {
+                return Ok(());
+            };
             drop(lease);
             let tor_stream = match connected {
-                Ok(stream) => {
-                    conn_health.record_connect_ok();
-                    info!(host = ?host, port = port, "tor connection established");
-                    stream
-                }
+                Ok(stream) => stream,
                 Err(tor_branch::Failure::Forbidden) => {
                     warn!("account route rejected");
                     req.reply(&mut client, Reply::Forbidden).await.ok();
@@ -382,12 +416,13 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
                     return Err(failure.into_error().context(STAGE_CONNECT_TOR));
                 }
             };
-            req.reply(&mut client, Reply::Established)
-                .await
-                // connect_ok was already recorded: the failure must carry NO
-                // Connect-stage context, or the Connect failure counter would
-                // be incremented a second time via record_failure.
-                .map_err(|error| established_reply_failure(error, started_at))?;
+            info!(host = ?host, port = port, "tor connection established");
+            reply_established(
+                &conn_health,
+                started_at,
+                req.reply(&mut client, Reply::Established),
+            )
+            .await?;
             // `DataStream` implements `futures::AsyncRead/Write`; wrap it for tokio.
             let mut tor_compat = tor_stream.compat();
             // `relay` consumes the already-buffered pipeline and returns one
@@ -402,24 +437,26 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
         }
         Egress::Upstream(up) => {
             info!(host = ?host, port = port, "forwarding through upstream SOCKS5");
-            let upstream_result = up.connect(host, port).await;
+            let attempt = Box::pin(up.connect(host, port));
+            let Some(upstream_result) = connect_while_open(&client, &pipeline, attempt).await
+            else {
+                return Ok(());
+            };
             drop(lease);
             let mut upstream_stream = match upstream_result {
-                Ok(s) => {
-                    // Успешный upstream-connect: счётчик до Established — как в Tor-ветке.
-                    conn_health.record_connect_ok();
-                    s
-                }
+                Ok(stream) => stream,
                 Err(e) => {
                     req.reply(&mut client, Reply::GeneralFailure).await.ok();
                     conn_health.record_connect_failed();
                     return Err(e.context(STAGE_CONNECT_UPSTREAM));
                 }
             };
-            req.reply(&mut client, Reply::Established)
-                .await
-                // See the Tor branch: no stage context after connect_ok.
-                .map_err(|error| established_reply_failure(error, started_at))?;
+            reply_established(
+                &conn_health,
+                started_at,
+                req.reply(&mut client, Reply::Established),
+            )
+            .await?;
             // See the Tor branch for the field/counter semantics.
             let outcome = relay(
                 &mut client,
@@ -472,6 +509,19 @@ impl std::fmt::Display for RelayFinalMeta {
             self.io_error_side
         )
     }
+}
+
+/// cancel-safe: NO — a partial reply is terminal. Count the dial before
+/// polling the write and never attach a Connect stage to its failure.
+async fn reply_established<T, E: std::error::Error + Send + Sync + 'static>(
+    counters: &ConnHealthCounters,
+    started_at: std::time::Instant,
+    reply: impl Future<Output = Result<T, E>>,
+) -> Result<T> {
+    counters.record_connect_ok();
+    reply
+        .await
+        .map_err(|error| established_reply_failure(error, started_at))
 }
 
 /// A failed `Reply::Established` after Tor/upstream is set up but before any
@@ -541,6 +591,10 @@ fn log_relay_outcome(
         None
     }
 }
+
+#[cfg(test)]
+#[path = "pending_connect_tests.rs"]
+mod pending_connect_tests;
 
 #[cfg(test)]
 mod relay_final_log_tests {
@@ -705,154 +759,79 @@ mod relay_final_log_tests {
         assert!(!rendered.contains("bridge"));
     }
 
-    /// End-to-end guard against double-counting: the handler must fail a REAL
-    /// `Reply::Established` write to a REAL client socket and the accept-loop
-    /// counter sequence must then leave `connect_failed` untouched.
-    ///
-    /// Setup is loopback-only: a fake no-auth SOCKS5 upstream serves the real
-    /// `upstream::Upstream::connect` handshake; a local client socket drives
-    /// the actual `handle_client` with `Egress::Upstream` and live
-    /// `ConnHealthCounters`. After the fake upstream has read the CONNECT
-    /// request (the handler has parsed CONNECT, dialed upstream and recorded
-    /// `connect_ok` is pending on the success reply), the client socket is
-    /// abortively closed with a zero linger so its close sends an immediate
-    /// RST. Only then is the upstream success reply released, so the RST is
-    /// already pending on the handler's client socket when it writes
-    /// `Reply::Established` — the write fails for real. With the prior code
-    /// the error carried a Connect stage tag, so the same
-    /// `classify_conn_failure` + `record_failure` sequence the accept loop
-    /// applies incremented `connect_failed` and this test failed.
     #[tokio::test]
     async fn established_reply_failure_does_not_double_count_connect_failures() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        tokio::time::timeout(Duration::from_secs(15), async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let egress = Egress::Upstream(Arc::new(upstream::Upstream::new(
-                upstream_listener.local_addr().unwrap().to_string(),
-                None,
-            )));
-            let counters = ConnHealthCounters::default();
-
-            // Fake no-auth SOCKS5 upstream. The success reply is gated behind
-            // `reply_rx` so the client RST can be made pending first.
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<()>();
-            let upstream = tokio::spawn(async move {
-                let (mut socket, _) = upstream_listener.accept().await.unwrap();
-                let mut head = [0; 2];
-                socket.read_exact(&mut head).await.unwrap();
-                assert_eq!(head[0], 5);
-                let mut methods = vec![0; usize::from(head[1])];
-                socket.read_exact(&mut methods).await.unwrap();
-                assert!(methods.contains(&0));
-                socket.write_all(&[5, 0]).await.unwrap();
-                let mut request = [0; 10];
-                socket.read_exact(&mut request).await.unwrap();
-                assert_eq!(&request[..4], &[5, 1, 0, 1]);
-                // CONNECT is parsed; the handler is now blocked on our reply.
-                ready_tx.send(()).unwrap();
-                reply_rx.await.unwrap();
-                socket
-                    .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
-                    .await
-                    .unwrap();
-                // The handler drops both legs after the failed reply write; an
-                // RST may surface here as an error, which is fine.
-                let mut sink = Vec::new();
-                let _ = socket.read_to_end(&mut sink).await;
-            });
-
-            let mut client = TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap();
-            let (server, _) = listener.accept().await.unwrap();
-            let handler = tokio::spawn(handle_client(
-                server,
-                egress,
-                None,
-                counters.clone(),
-                false,
-                1,
-            ));
-            client.write_all(&[5, 1, 0]).await.unwrap();
-            let mut method = [0; 2];
-            client.read_exact(&mut method).await.unwrap();
-            assert_eq!(method, [5, 0]);
-            // CONNECT 127.0.0.1:1 via the fake upstream.
-            client
-                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 1])
-                .await
-                .unwrap();
-
-            // Handler has dialed upstream and is awaiting the success reply.
-            ready_rx.await.unwrap();
-            // Abortive close: zero linger makes close() send an RST now, long
-            // before the handler attempts the Established reply write.
-            client.set_zero_linger().unwrap();
-            drop(client);
-            // Let the RST settle on the loopback connection while the handler
-            // is still blocked reading the upstream reply.
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            reply_tx.send(()).unwrap();
-
-            let error = handler
-                .await
-                .unwrap()
-                .expect_err("the aborted client must make the Established reply fail");
-
-            // Exactly the accept-loop sequence: classify, then record.
-            let (stage, kind) = classify_conn_failure(&error);
-            assert_ne!(
-                stage,
-                ConnStage::Connect,
-                "an established reply failure must never carry a Connect tag"
-            );
-            assert_eq!(
-                kind,
-                ConnErrorKind::Client,
-                "the reply is written to the client"
-            );
-
-            // The failure carries the established-but-not-relaying metadata.
-            let meta = error
-                .downcast_ref::<RelayFinalMeta>()
-                .expect("established failure carries downcastable final metadata");
-            assert_eq!(meta.bytes_client_to_remote, 0);
-            assert_eq!(meta.bytes_remote_to_client, 0);
-            assert_eq!(meta.first_closing_party, "unknown");
-            assert_eq!(meta.io_error_side, "client");
-
-            // The outermost chain entry is the real dropish client I/O error.
-            let io_error = error
-                .chain()
-                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-                .expect("a real io::Error from the failed reply write");
-            assert!(
-                matches!(
-                    io_error.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::ConnectionAborted
-                        | std::io::ErrorKind::BrokenPipe
-                ),
-                "unexpected reply-write error kind: {io_error}"
-            );
-
-            counters.record_failure(stage, kind);
-            let snapshot = counters.snapshot_and_reset();
-            assert_eq!(snapshot.connect_ok, 1);
-            assert_eq!(
-                snapshot.connect_failed, 0,
-                "a failed Established reply must not count as a connect failure"
-            );
-            assert_eq!(snapshot.client_errors, 1);
-            assert_eq!(snapshot.other_errors, 0);
-
-            upstream.await.unwrap();
-        })
+        // Fail the real reply write after parsing, outside the dial race.
+        // Duplex gives BrokenPipe on every platform once the peer is gone.
+        let (mut peer, mut client) = tokio::io::duplex(128);
+        peer.write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        let (mut req, _) = socks5_proto::accept_verified(
+            &mut client,
+            tokio::time::Instant::now() + HANDSHAKE_DEADLINE,
+            None::<Arc<AuthStateVerifier>>,
+        )
         .await
-        .expect("the whole scenario must finish well within the outer bound");
+        .unwrap()
+        .into_parts();
+        assert!(req.take_pipeline().is_empty());
+        drop(peer);
+        let counters = ConnHealthCounters::default();
+        let error = reply_established(
+            &counters,
+            std::time::Instant::now(),
+            req.reply(&mut client, Reply::Established),
+        )
+        .await
+        .expect_err("reply peer is gone");
+
+        // Exactly the accept-loop sequence: classify, then record.
+        let (stage, kind) = classify_conn_failure(&error);
+        assert_ne!(
+            stage,
+            ConnStage::Connect,
+            "an established reply failure must never carry a Connect tag"
+        );
+        assert_eq!(
+            kind,
+            ConnErrorKind::Client,
+            "the reply is written to the client"
+        );
+
+        // The failure carries the established-but-not-relaying metadata.
+        let meta = error
+            .downcast_ref::<RelayFinalMeta>()
+            .expect("established failure carries downcastable final metadata");
+        assert_eq!(meta.bytes_client_to_remote, 0);
+        assert_eq!(meta.bytes_remote_to_client, 0);
+        assert_eq!(meta.first_closing_party, "unknown");
+        assert_eq!(meta.io_error_side, "client");
+
+        // The outermost chain entry is the real dropish client I/O error.
+        let io_error = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("a real io::Error from the failed reply write");
+        assert!(
+            matches!(
+                io_error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ),
+            "unexpected reply-write error kind: {io_error}"
+        );
+
+        counters.record_failure(stage, kind);
+        let snapshot = counters.snapshot_and_reset();
+        assert_eq!(snapshot.connect_ok, 1);
+        assert_eq!(
+            snapshot.connect_failed, 0,
+            "a failed Established reply must not count as a connect failure"
+        );
+        assert_eq!(snapshot.client_errors, 1);
+        assert_eq!(snapshot.other_errors, 0);
     }
 }
 
