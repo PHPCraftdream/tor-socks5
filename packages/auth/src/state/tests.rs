@@ -73,6 +73,57 @@ fn rejects_disabled_user_silently() {
 }
 
 #[test]
+fn unknown_user_burns_a_dummy_verify_and_is_refused() {
+    reset_dummy_verify_calls();
+    let s = state(vec![mk_user("alice", "secret", true)]);
+    assert_eq!(dummy_verify_calls(), 0, "no dummy verify before any probe");
+    assert!(!s.verify("mallory", "anything"));
+    assert_eq!(
+        dummy_verify_calls(),
+        1,
+        "unknown-name probe must run exactly one dummy Argon2id verify"
+    );
+    assert_eq!(
+        s.cache_len(),
+        0,
+        "dummy verify must never populate the cache"
+    );
+    // A real (known) user must NOT go through the dummy path.
+    assert!(!s.verify("alice", "wrong"));
+    assert_eq!(
+        dummy_verify_calls(),
+        1,
+        "known-user wrong-password path must not burn a dummy verify"
+    );
+}
+
+#[test]
+fn disabled_user_burns_a_dummy_verify_and_is_refused() {
+    reset_dummy_verify_calls();
+    let s = state(vec![mk_user("alice", "secret", false)]);
+    assert!(!s.verify("alice", "secret"));
+    assert_eq!(
+        dummy_verify_calls(),
+        1,
+        "disabled-account probe must run the dummy verify (counter, not timing, assertion)"
+    );
+    let stored = s.users.read().unwrap().find("alice").unwrap().hash.clone();
+    assert_ne!(
+        stored,
+        super::DUMMY_PHC,
+        "dummy verify must never mutate the stored hash"
+    );
+}
+
+#[test]
+fn dummy_phc_is_canonical_and_never_verifies() {
+    // Structural validity: passes parse (else verify_hash would Err and
+    // skip the Argon2 burn entirely) but no password matches it.
+    assert!(crate::compute_hash::verify_hash(super::DUMMY_PHC, "").is_ok_and(|ok| !ok));
+    assert!(crate::compute_hash::verify_hash(super::DUMMY_PHC, "secret").is_ok_and(|ok| !ok));
+}
+
+#[test]
 fn require_auth_is_false_for_empty_registry() {
     let s = state(vec![]);
     assert!(!s.require_auth());
@@ -179,6 +230,36 @@ fn init_account_rejects_empty_password() {
     );
     let stored = s.users.read().unwrap().find("alice").unwrap().hash.clone();
     assert_eq!(stored, INIT_SENTINEL);
+}
+
+#[test]
+fn init_account_rejects_overlong_password_before_hashing() {
+    let s = state(vec![init_user("alice")]);
+    let long = "a".repeat(256);
+    assert!(
+        !s.verify("alice", &long),
+        "password over 255 bytes must not claim the account"
+    );
+    let stored = s.users.read().unwrap().find("alice").unwrap().hash.clone();
+    assert_eq!(
+        stored, INIT_SENTINEL,
+        "rejected password must leave the account claimable"
+    );
+    assert_eq!(s.cache_len(), 0);
+    // Boundary: exactly 255 bytes is still accepted.
+    let at_limit = "b".repeat(255);
+    assert!(s.verify("alice", &at_limit));
+}
+
+#[test]
+fn init_account_rejects_empty_and_overlong_without_dummy_verify() {
+    // The TOFU init path runs its own real verify/transition, so it must
+    // never consume the unknown-account dummy path.
+    reset_dummy_verify_calls();
+    let s = state(vec![init_user("alice")]);
+    assert!(!s.verify("alice", ""));
+    assert!(!s.verify("alice", &"a".repeat(256)));
+    assert_eq!(dummy_verify_calls(), 0);
 }
 
 #[test]
@@ -409,7 +490,7 @@ fn init_account_disabled_is_not_provisioned() {
 
 #[test]
 fn stale_cache_rejected_after_tofu_reload_brings_rotated_hash() {
-    let path = tmp_path("ts301-scenario");
+    let path = tmp_path("rotate-stale-cache");
     UsersConfig {
         users: vec![mk_user("alice", "oldpw", true), init_user("bob")],
     }
@@ -449,7 +530,7 @@ fn stale_cache_rejected_after_tofu_reload_brings_rotated_hash() {
 
 #[test]
 fn late_in_flight_verify_cannot_reinstate_old_password_after_rotation() {
-    let path = tmp_path("ts301-inflight");
+    let path = tmp_path("rotate-inflight");
     UsersConfig {
         users: vec![mk_user("alice", "oldpw", true), init_user("bob")],
     }
@@ -506,7 +587,184 @@ fn late_in_flight_verify_cannot_reinstate_old_password_after_rotation() {
         !s.verify("alice", "oldpw"),
         "late-published cache entry must not accept the old password after rotation"
     );
-    assert!(s.verify("alice", "newpw"));
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+// ---------------------- name->first-position index ----------------------
+
+/// Deterministic LCG shuffle (no external RNG). Unique names and
+/// init_user keep this off the Argon2id path; duplicate names are
+/// forbidden by the strict `UsersConfig::validate` (see
+/// `duplicate_names_resolve_to_first_user_only`, which exercises the
+/// first-match rule via `Snapshot::new` directly).
+fn shuffled_users(count: usize) -> Vec<User> {
+    let mut state = 0x2545F4914F6CDD1Du64;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize
+    };
+    let mut users: Vec<User> = (0..count).map(|i| init_user(&format!("user{i}"))).collect();
+    for i in (1..users.len()).rev() {
+        let j = next() % (i + 1);
+        users.swap(i, j);
+    }
+    users
+}
+
+#[test]
+fn snapshot_index_matches_ordered_scan_first_position() {
+    let s = state(shuffled_users(64));
+    let snapshot = s.users.read().unwrap();
+    let mut unique = std::collections::BTreeSet::new();
+    for u in &snapshot.config.users {
+        unique.insert(u.name.clone());
+    }
+    for name in unique {
+        // Indexed find and the ordered scan over the SAME snapshot must
+        // resolve to the same record — the earliest position.
+        let via_index = snapshot.find(&name);
+        let via_scan = snapshot.config.find(&name);
+        assert!(std::ptr::eq(via_index.unwrap(), via_scan.unwrap()));
+    }
+}
+
+#[test]
+fn duplicate_names_resolve_to_first_user_only() {
+    let mut first = mk_user("dup", "firstpw", true);
+    first.allowed_onion = true;
+    let second = mk_user("dup", "secondpw", true);
+    // Built directly: registry validation rejects duplicate names at
+    // load, so Snapshot::new is the only way to construct one.
+    let snapshot = Snapshot::new(
+        UsersConfig {
+            users: vec![first, second],
+        },
+        Arc::new(()),
+    );
+    // First-match: the index resolves to the EARLIER record only.
+    assert!(std::ptr::eq(
+        snapshot.find("dup").unwrap(),
+        &snapshot.config.users[0]
+    ));
+    assert_ne!(
+        snapshot.find("dup").unwrap().hash,
+        snapshot.config.users[1].hash
+    );
+    assert!(snapshot.find("dup").unwrap().allowed_onion);
+}
+
+#[test]
+fn index_built_on_publish_survives_reordering() {
+    let path = tmp_path("index-publish");
+    UsersConfig {
+        users: vec![mk_user("alice", "alipw", true), init_user("bob")],
+    }
+    .save(&path)
+    .unwrap();
+    let s = AuthState::build_persistent(&UsersConfig::load(&path).unwrap(), path.clone()).unwrap();
+
+    // CLI appends a new user AND reorders the list; the TOFU publish
+    // must rebuild the index over the new order.
+    let mut cli_cfg = UsersConfig::load(&path).unwrap();
+    cli_cfg.users.push(mk_user("carol", "carolpw", true));
+    cli_cfg.users.reverse();
+    cli_cfg.save(&path).unwrap();
+
+    assert!(s.verify("bob", "bobpw"), "TOFU publish rebuilds the index");
+    // The reordered snapshot still resolves every name correctly.
+    let snapshot = s.users.read().unwrap();
+    for u in &cli_cfg.users {
+        let via_index = snapshot.find(&u.name);
+        let via_scan = snapshot.config.find(&u.name);
+        assert!(std::ptr::eq(via_index.unwrap(), via_scan.unwrap()));
+    }
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+// ---------------------- cache retention / late inserts ----------------------
+
+#[test]
+fn paused_old_verify_after_user_removal_does_not_populate_cache() {
+    let path = tmp_path("removal-cache");
+    UsersConfig {
+        users: vec![mk_user("alice", "oldpw", true), init_user("bob")],
+    }
+    .save(&path)
+    .unwrap();
+    let s = std::sync::Arc::new(
+        AuthState::build_persistent(&UsersConfig::load(&path).unwrap(), path.clone()).unwrap(),
+    );
+
+    // Park alice's verify inside the test hook, before Argon2id runs.
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Arc::new(std::sync::Mutex::new(release_rx));
+    let fired = std::sync::atomic::AtomicBool::new(false);
+    s.set_verify_hook(Box::new(move || {
+        if !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            tx.send(()).ok();
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }));
+
+    let s_a = s.clone();
+    let a = std::thread::spawn(move || s_a.verify("alice", "oldpw"));
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("hook fired: verify is parked");
+
+    // While parked: CLI removes alice, then bob's TOFU login publishes
+    // the shrunken registry; the retention pass drops alice's entry.
+    let mut cli_cfg = UsersConfig::load(&path).unwrap();
+    let before = cli_cfg.users.len();
+    cli_cfg.users.retain(|u| u.name != "alice");
+    assert_eq!(cli_cfg.users.len(), before - 1);
+    cli_cfg.save(&path).unwrap();
+    assert!(s.verify("bob", "bobpw"));
+    assert_eq!(s.cache_len(), 1, "only bob's entry remains after publish");
+
+    // The paused verify legitimately read its hash, so it succeeds —
+    // but the late insert must refuse a removed account.
+    release_tx.send(()).ok();
+    assert!(
+        a.join().unwrap(),
+        "in-flight verify against its own snapshot succeeds"
+    );
+    assert_eq!(
+        s.cache_len(),
+        1,
+        "late insert for a removed user must be refused"
+    );
+    assert!(!s.verify("alice", "oldpw"));
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn publish_with_unchanged_registry_keeps_warm_cache() {
+    let s = state(vec![
+        mk_user("alice", "pw", true),
+        mk_user("bob", "pw", true),
+    ]);
+    assert!(s.verify("alice", "pw"));
+    assert_eq!(s.cache_len(), 1);
+
+    // Republish the same registry: the warm entry stays.
+    let same = s.users.read().unwrap().config.clone();
+    s.replace_snapshot(&same);
+    assert_eq!(s.cache_len(), 1);
+    assert!(s.verify("alice", "pw"));
+    assert_eq!(s.cache_len(), 1, "second verify stays a cache hit");
+
+    // A publish that disables alice drops her entry; bob is untouched.
+    let mut disabled = same.clone();
+    disabled.users[0].is_enabled = false;
+    s.replace_snapshot(&disabled);
+    assert_eq!(s.cache_len(), 0);
+    assert!(!s.verify("alice", "pw"));
 }

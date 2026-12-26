@@ -28,8 +28,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
     fingerprint mismatch). See [`docs/guide/bridges.md`](docs/guide/bridges.md).
 - **obfs4 + webtunnel** pluggable transports, run in-process (the binary re-execs itself as the
   PT — no second executable to ship).
-- **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed, with an HMAC success
-  cache and **trust-on-first-use** account provisioning.
+- **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed (`m=19456`,
+  legacy `m=5120` hashes stay verifiable and are upgraded on password rotation), with an HMAC success
+  cache and **trust-on-first-use** account provisioning. The users registry is validated at load:
+  names 1–255 UTF-8 bytes without colon/control characters, canonical PHC hashes only
+  (the `init` trust-on-first-use sentinel is the one exception), no duplicate
+  names; at most four Argon2 login jobs run concurrently (~76 MiB).
 - **Upstream SOCKS5 egress** — chain `client → tor-socks5 → upstream → target` instead of using
   Tor, with optional upstream auth.
 - **Local DNS server (optional)** — preserves typed DNS packets and negative answers
