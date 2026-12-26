@@ -9,6 +9,7 @@ argv, число мутаций и типы полей (JSON boolean/number/stri
 
 Поддержка (точные формы вызовов publish.sh):
   gh api --paginate --slurp repos/<repo>/releases?per_page=100
+  gh api repos/<repo>/commits/refs/tags/<TAG> --jq .sha
   gh api repos/<repo>/releases/tags/<TAG>
   gh api repos/<repo>/releases/<id>
   gh api --method PATCH repos/<repo>/releases/<id> --input -   (body в stdin)
@@ -43,6 +44,20 @@ argv, число мутаций и типы полей (JSON boolean/number/stri
                         отвергает БЕЗ 'Готово'
   corrupt_get_after_patch — true: после PATCH GET возвращает draft=true
                             (модель неуспешного readback)
+  tag_sha             — коммит, который возвращает commits/refs/tags/<TAG>
+                        (в тестах = fixture SOURCE_COMMIT)
+  tag_sha_after_first — если задано: значение .sha начиная СО ВТОРОГО вызова
+                        commits/refs/tags (модель «тег передвинули mid-upload»:
+                        первая сверка до upload проходит, вторая перед PATCH
+                        обязана отвергнуть mismatch БЕЗ PATCH)
+  tag_sha_fail_on_call— если задано: commits/refs/tags падает (сеть) на вызове
+                        с этим 1-based номером
+
+Модель документированных ограничений GitHub API:
+  - GET /releases/tags/<tag> НЕ возвращает draft-релизов (404): publish.sh
+    обязан брать ID существующего draft только из пагинированного списка
+    /releases (там drafts видны с push-токеном) и обновлять его после create;
+  - commits/refs/tags/<tag> сам снимает annotated-тег до коммита (peel).
 
 Форматы как у реального CLI:
   --paginate --slurp — МАССИВ СТРАНИЦ (массив массивов release-объектов);
@@ -95,6 +110,19 @@ def main():
 
     if argv[:1] == ["api"]:
         rest = argv[1:]
+        repos_args = [a for a in rest if isinstance(a, str) and a.startswith("repos/")]
+        # repos/<owner>/<name>/commits/refs/tags/<TAG> --jq .sha
+        commit_eps = [a for a in repos_args if "/commits/refs/tags/" in a]
+        if commit_eps:
+            assert "--jq" in rest and rest[rest.index("--jq") + 1] == ".sha", argv
+            n = state.get("tag_sha_calls", 0)
+            state["tag_sha_calls"] = n + 1
+            fail_at = state.get("tag_sha_fail_on_call")
+            if fail_at is not None and n + 1 >= int(fail_at):
+                done(False, 1)  # сетевая ошибка сверочной выборки
+            if n > 0 and "tag_sha_after_first" in state:
+                done(False, 0, state["tag_sha_after_first"])
+            done(False, 0, state.get("tag_sha", ""))
         if rest[:2] == ["--paginate", "--slurp"]:
             endpoint = rest[2]
             assert endpoint.endswith("releases?per_page=100"), endpoint
@@ -117,6 +145,8 @@ def main():
             found = find_by_tag(tag)
             if len(found) != 1:
                 done(False, 1)
+            if found[0].get("draft"):
+                done(False, 1)  # by-tag GET не отдаёт draft'ов (док. GitHub)
             done(False, 0, json.dumps(found[0]))
         # repos/<owner>/<name>/releases/<id>
         if len(parts) >= 5 and parts[-2] == "releases" and parts[-1].isdigit():

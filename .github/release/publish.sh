@@ -4,7 +4,22 @@
 # (в тестах подменяется stub'ом).
 #
 # === Контракт для тестов ===
-# Входные данные (только env, аргументов нет):
+# Аргументы: без аргументов (обычный режим публикации) или ровно один аргумент
+# `--preflight`. Любой другой аргумент — ошибка exit 1 (без gh-вызовов).
+#
+# Режим --preflight (только чтение): выполняет все проверки обычного режима,
+# которые не мутируют — шаг 0 (validate-tag.sh + сверка PRERELEASE), шаг 1
+# (комплект/симлинки/пустые файлы, побайтная сверка .sha256, source-companion
+# verify), шаг 2 (read-only gh: состояние релиза) и шаг 2.5 (tag identity:
+# refs/tags/$TAG == SOURCE_COMMIT). Затем exit 0 ДО любых мутаций:
+#   - absent|draft → в $GITHUB_OUTPUT пишется multiline-блок `subjects<<EOF`
+#     с точными путями всех 28 валидированных файлов (по одному на строку,
+#     без glob) для actions/attest subject-path;
+#   - published → вывода нет (outputs.subjects пуст — workflow пропускает
+#     attestation), скрипт продолжает работу и завершается обычным no-op
+#     (проверка полноты/класса ассетов).
+# Без GITHUB_OUTPUT блок subjects печатается в stdout в том же формате.
+# Входные данные (env):
 #   TAG           — имя тега (vX.Y.Z или vX.Y.Z-prerelease); повторно валидируется
 #                   через .github/release/validate-tag.sh, класс сверяется с PRERELEASE;
 #   PRERELEASE    — true|false (из validate-tag.sh);
@@ -23,7 +38,14 @@
 # Source verification regenerates Cargo vendor data and may access the registry.
 # Step 2 (read-only gh): query "repos/$REMOTE_REPO/releases" with gh api and
 # jq for the exact tag => absent | draft | published. API/network failure is
-# explicit, never 'absent'. An empty list is honestly 'absent'.
+# explicit, never 'absent'. An empty list is honestly 'absent'. This
+# paginated, validated list is ALSO the only source of the release ID for an
+# existing draft (get-by-tag is never used for drafts), and it is refreshed
+# right after `gh release create` to learn the new draft's ID.
+# Step 2.5 (read-only gh): refs/tags/$TAG must point exactly at SOURCE_COMMIT,
+# verified via gh api repos/$REMOTE_REPO/commits/refs/tags/$TAG --jq .sha
+# (that endpoint peels annotated tags to the commit) BEFORE create/upload and
+# again immediately before the publication PATCH.
 # Step 3 (mutations): a complete published release (one asset per name, size>0,
 # state=uploaded) of the matching class is a no-op, exit 0 without a success
 # message; any mismatch fails without mutations. Draft/absent requires a fresh
@@ -36,6 +58,15 @@
 set -euo pipefail
 
 fail() { echo "ОШИБКА (publish.sh): $*" >&2; exit 1; }
+
+# === Разбор аргументов: без аргументов или ровно --preflight ===
+PREFLIGHT=false
+case "${1:-}" in
+  "") [ $# -eq 0 ] || fail "пустой аргумент недопустим (допустимо: без аргументов или --preflight)" ;;
+  --preflight) PREFLIGHT=true ;;
+  *) fail "неизвестный аргумент: '$1' (допустимо только --preflight)" ;;
+esac
+[ $# -le 1 ] || fail "ожидается не более одного аргумента (--preflight)"
 
 [ -n "${TAG:-}" ] || fail "не задан env TAG"
 [ -n "${PRERELEASE:-}" ] || fail "не задан env PRERELEASE"
@@ -188,6 +219,42 @@ case "$state" in
   *) fail "неожиданное состояние релиза: '$state'" ;;
 esac
 
+# === Шаг 2.5: сверка remote-коммита тега с SOURCE_COMMIT ===
+[[ "${SOURCE_COMMIT:-}" =~ ^[0-9a-f]{40}$ ]] || fail "SOURCE_COMMIT не задан или не является полным 40-hex SHA"
+# commits/refs/tags/<tag> сам снимает annotated-тег до коммита (peel),
+# поэтому достаточно сравнить .sha.
+verify_tag_commit() {
+  local remote_sha
+  remote_sha="$(gh api "repos/$REMOTE_REPO/commits/refs/tags/$TAG" --jq .sha)" \
+    || fail "не удалось получить коммит тега $TAG на remote (gh api commits/refs/tags)"
+  [ "$remote_sha" = "$SOURCE_COMMIT" ] \
+    || fail "тег $TAG на remote указывает на '$remote_sha', а не на SOURCE_COMMIT=$SOURCE_COMMIT"
+}
+verify_tag_commit
+
+# ID релиза по тегу — ТОЛЬКО из пагинированного списка (by-tag GET не
+# возвращает draft'ов). Ожидается ровно один draft с этим тегом.
+id_of_draft_from_list() {
+  printf '%s' "$releases_json" | jq -r --arg tag "$TAG" '
+    (if (type == "array") and ((.[0]? // null | type) == "array") then flatten else . end)
+    | map(select(.tag_name == $tag))
+    | if length != 1 then error("ожидался ровно один релиз с тегом") else .[0] end
+    | if (.draft | type) != "boolean" or .draft != true
+        or (.id | type) != "number" or .id <= 0
+      then error("релиз не является валидным draft") else .id end
+  ' || fail "не удалось извлечь ID draft-релиза из списка"
+}
+
+# === Preflight: exit после read-only проверок (published идёт дальше в no-op) ===
+if [ "$PREFLIGHT" = "true" ] && [ "$state" != "published" ]; then
+  {
+    echo 'subjects<<EOF'
+    for f in $expected_files; do printf '%s/%s\n' "$ARTIFACTS_DIR" "$f"; done
+    echo 'EOF'
+  } >> "${GITHUB_OUTPUT:-/dev/stdout}"
+  exit 0
+fi
+
 # === Общая проверка ассетов по ответу API ===
 # For EACH of the 28 expected names: exactly one asset, .size is a number > 0,
 # and .state == "uploaded". Argument: report (JSON release, stdin).
@@ -271,6 +338,10 @@ upload_and_publish() {
   bad="$(check_asset_sizes "$report" "$sizes_json")"
   [ -z "$bad" ] || fail "сверка размеров ассетов не пройдена: $bad (релиз остался в draft, latest не изменён)"
 
+  # Непосредственно перед публикацией: remote-тег ВСЁ ЕЩЁ указывает на
+  # SOURCE_COMMIT (мог быть передвинут внешней гонкой во время upload).
+  verify_tag_commit
+
   # PATCH: make_latest — STRING enum по GitHub REST; draft/prerelease — JSON boolean.
   # Для prerelease используем "false" (не в /releases/latest), для stable — "legacy"
   # (latest = новейший stable по правилам GitHub).
@@ -318,14 +389,16 @@ case "$state" in
       --title "tor-socks5 $TAG" \
       --notes "tor-socks5 $TAG. Source and license/notice material: matching <target>-source.tar.gz companion; see .github/release/README.md in project.tar." \
       || fail "не удалось создать draft release (существует ли тег $TAG на remote?)"
-    release_id="$(gh api "repos/$REMOTE_REPO/releases/tags/$TAG" | jq -r '.id')" \
-      || fail "не удалось получить ID созданного релиза"
+    # Обновляем пагинированный список и берём ID нового draft ИЗ НЕГО
+    # (by-tag GET не используется: он не отдаёт draft'ов).
+    releases_json="$(gh api --paginate --slurp "repos/$REMOTE_REPO/releases?per_page=100")" \
+      || fail "не удалось обновить список релизов после create"
+    release_id="$(id_of_draft_from_list)"
     upload_and_publish "$release_id"
     ;;
 
   draft)
-    release_id="$(gh api "repos/$REMOTE_REPO/releases/tags/$TAG" | jq -r '.id')" \
-      || fail "не удалось получить ID draft-релиза"
+    release_id="$(id_of_draft_from_list)"
     upload_and_publish "$release_id"
     ;;
 esac

@@ -14,6 +14,12 @@ on:
       base_ref:
         type: string
         description: 'Базовый коммит обязателен для режима affected'
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        default: affected
+        description: 'affected — по диффу (commit footer CI-Full: sprint-end игнорируется); sprint-full — полный прогон без footer'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -37,25 +43,29 @@ jobs:
       plan: ${{ steps.plan.outputs.plan }}
       rust_rows: ${{ steps.plan.outputs.rust_rows }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
       - run: python -I scripts/testing/test_ci_planner.py
       - run: python -I scripts/testing/test_ci_integration.py
       - run: python -I scripts/testing/lint_tests/test_structure_lints.py
+      - name: Release script + workflow guard suite (mocked file/readelf, no network)
+        run: python3 -I .github/release/tests/test_guards.py
+        shell: bash
       - id: plan
         env:
-          EVENT: ${{ github.event_name }}
+          EVENT: ${{ github.ref_type == 'tag' && 'workflow_dispatch' || github.event_name }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           # Для PR — исходный head; push/dispatch — текущий checkout (github.sha), event.before не используется как head
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_REF: ${{ inputs.base_ref }}
-          MODE: ${{ inputs.mode || 'affected' }}
+          MODE: ${{ github.ref_type == 'tag' && 'sprint-full' || inputs.mode || 'affected' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -75,10 +85,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Установить зависимости сборки Tor
         run: sudo apt-get update && sudo apt-get install --yes libevent-dev libssl-dev zlib1g-dev
       - name: Собрать тест и закреплённый инструмент Tor
@@ -116,10 +127,10 @@ jobs:
     name: Rustfmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           components: rustfmt
       - run: cargo fmt --all -- --check
 
@@ -127,7 +138,7 @@ jobs:
     name: First-party line limit (1000)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check first-party code files stay under 1000 lines
         run: sh scripts/check-line-limit.sh
 
@@ -135,7 +146,7 @@ jobs:
     name: First-party folder size (7 code files)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check first-party folders hold at most 7 code files
         run: sh scripts/check-dir-entries.sh
 
@@ -143,7 +154,7 @@ jobs:
     name: No machine-specific paths in tracked files
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check tracked files stay free of machine-specific paths
         run: sh .githooks/check-private-paths.sh
 
@@ -151,7 +162,7 @@ jobs:
     name: Publish guard (publish = false)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check every package manifest is marked publish = false
         run: sh scripts/check-publish-guard.sh
 
@@ -159,7 +170,7 @@ jobs:
     name: Packageability (cargo package)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # The publishable set has a single source — scripts/publishable-crates.sh,
       # the same list scripts/check-publish-guard.sh enforces. It is empty
       # today (all 20 package manifests carry publish = false), so the job
@@ -173,10 +184,10 @@ jobs:
       # cargo package --no-verify packs the .crate tarball without compiling
       # anything, so there is no build cache worth restoring, and the
       # toolchain is only needed once the list is non-empty.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         if: steps.crates.outputs.crates != ''
-      - uses: ./.github/actions/setup-local-sdk
-        if: steps.crates.outputs.crates != ''
+        with:
+          toolchain: stable
       - name: cargo package every publishable crate (or log the empty no-op)
         run: sh scripts/check-packageability.sh
 
@@ -191,18 +202,18 @@ jobs:
     env:
       PLAN: ${{ needs.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - if: runner.os == 'macOS'
         run: sudo ifconfig lo0 alias 127.0.0.2 up
       - name: Clippy
@@ -218,7 +229,7 @@ jobs:
       - name: DNS stress
         if: runner.os == 'Windows' && github.event_name == 'pull_request' && contains(fromJSON(needs.plan.outputs.plan).command_packages.rust, 'tor-socks5-dns')
         run: cargo nextest run -p tor-socks5-dns --locked --profile flaky-hunt --stress-count 10
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: junit-${{ matrix.row.target }}
@@ -232,9 +243,10 @@ jobs:
     env:
       PLAN: ${{ needs.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@1.92
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: 1.92
       - run: python3 -I -c 'import json,os,subprocess; p=json.loads(os.environ["PLAN"]); a=sum((["-p",n] for n in p["command_packages"]["msrv"]),[]); subprocess.run(["cargo","check","--locked","--all-targets",*a],check=True)'
 
   android:
@@ -244,12 +256,12 @@ jobs:
     env:
       PLAN: ${{ needs.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           targets: aarch64-linux-android
-      - uses: nttld/setup-ndk@v1
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         id: ndk
         with:
           ndk-version: r27c
@@ -264,9 +276,10 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.plan).segments, 'docs-contract')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
       - name: Проверить наличие поставляемых документов
         run: |
           set -eu
@@ -286,7 +299,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Syntax check (sh -n installer, bash -n release helpers)
         run: |
           set -eu
@@ -309,7 +322,7 @@ jobs:
     name: Installer PowerShell offline tests (5.1 + 7)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       # Обе версии движка ОБЯЗАТЕЛЬНО: парсер-проверка встроенным
       # System.Management.Automation.Language.Parser + UTF-8 BOM check
       # (5.1 без BOM читает файл как ANSI), без сетевых установок
@@ -372,14 +385,16 @@ jobs:
     name: Release helpers offline suite (validate-tag, publish)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: validate-tag.sh + publish.sh offline suite (gh stub, real jq/sha256sum/stat)
         run: python3 -I .github/install/tests/test_release.py
         shell: bash
       - name: Pinned musl source-material regressions
         run: python3 -I .github/release/test_source_companion.py NativeMuslSourceTests
         shell: bash
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: 1.100.0
       - name: Source companion with real locked Cargo vendor
         shell: bash
         run: |
@@ -416,17 +431,25 @@ jobs:
       PLAN: ${{ needs.plan.outputs.plan }}
       TARGET: ${{ matrix.row.target }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.row.target }}
       - if: matrix.row.musl
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
-      - uses: nttld/setup-ndk@v1
+      - name: Закреплённый musl-тулчейн (идентичность до сборки)
+        if: matrix.row.musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal --no-self-update --target "$TARGET"
+          rustup override set 1.100.0
+          bash .github/release/require-reviewed-toolchain.sh "$TARGET"
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
         if: matrix.row.target == 'aarch64-linux-android'
         id: ndk
         with:
@@ -455,12 +478,7 @@ jobs:
         run: |
           set -euo pipefail
           bin="target/$TARGET/release/socks5-proxy"
-          file "$bin" > /tmp/file-info.txt
-          grep -Eq 'statically linked|static-pie linked' /tmp/file-info.txt
-          readelf -l "$bin" > /tmp/program-headers.txt
-          readelf -d "$bin" > /tmp/dynamic-section.txt
-          ! grep -q INTERP /tmp/program-headers.txt
-          ! grep -q NEEDED /tmp/dynamic-section.txt
+          bash .github/release/check-static-elf.sh "$bin"
           docker run --rm --network none --read-only --tmpfs /tmp --mount "type=bind,source=$PWD/$bin,target=/app,readonly" alpine:3.22 /app --version
 
   vendor-extra:
@@ -468,9 +486,10 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.plan).segments, 'vendor-extra') || contains(fromJSON(needs.plan.outputs.plan).segments, 'vendor')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
       - shell: bash
         run: |
           python3 -I -c 'from pathlib import Path; p=Path("Cargo.toml"); s=p.read_text(encoding="utf-8"); marker="    \"vendor/tor-guardmgr\","; assert s.count(marker)==1; p.write_text(s.replace(marker, marker + "\n    \"vendor/tor-chanmgr\",\n    \"vendor/tor-dirmgr\",\n    \"vendor/tor-dirclient\","), encoding="utf-8")'
@@ -482,12 +501,12 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.plan).segments, 'features')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: stable
           components: clippy
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-hack
       - run: cargo hack check --each-feature --no-dev-deps -p tor-socks5-config -p arti-wrapper
@@ -539,10 +558,11 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.plan).segments, 'stress')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: nextest
       - run: cargo nextest run --locked --profile flaky-hunt --stress-count 10 -p tor-socks5-dns -p tor-circmgr -p tor-guardmgr -p socks5-proxy
@@ -552,7 +572,7 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.plan).segments, 'license-offline')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Check root license and policy are present
         run: test -s LICENSE-MIT && test -s LICENSE-APACHE && test -s .github/deny.toml
 
@@ -561,9 +581,11 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.plan).segments, 'license-audit')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-deny
       - name: Fetch locked registry sources
@@ -578,11 +600,13 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.plan).segments, 'vendor-notices')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - name: Test the vendor notice check
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Test the vendor notice checker
         run: python3 -B .github/license/test_check_vendor_notices.py
+      - name: Test the vendor notice check
+        run: python3 -B -I scripts/license/test_vendor_paths.py
       - name: Check vendored Arti notices against the pristine archives
-        run: python3 -B -I .github/license/check_vendor_notices.py --repo-root .
+        run: python3 -B -I scripts/license/check_vendor_paths.py --repo-root .
 
   required:
     name: CI required
@@ -593,8 +617,8 @@ jobs:
       NEEDS: ${{ toJSON(needs) }}
       PLAN: ${{ needs.plan.outputs.plan }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Проверить обязательные результаты

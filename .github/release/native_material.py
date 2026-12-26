@@ -15,8 +15,16 @@ import os
 import re
 import stat
 import subprocess
+import time
 import urllib.error
 import urllib.request
+
+# Bounded retries cover only transient transport failures (URLError/OSError,
+# including Errno 101 network-unreachable, mid-read failures, and HTTP
+# 408/429/5xx). Size, redirect, and SHA-256 pin checks fail closed.
+MUSL_SOURCE_FETCH_ATTEMPTS = 3
+MUSL_SOURCE_FETCH_BACKOFF_SECONDS = (1, 2)
+MUSL_SOURCE_TRANSIENT_STATUS = frozenset((408, 429)) | frozenset(range(500, 600))
 
 ROOT = "native-material/"
 DOC_ROOT = ROOT + "share/doc/rust/"
@@ -139,6 +147,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _transient_fetch_error(exc):
+    # HTTPError is a URLError/OSError subclass, so it must be tested first.
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in MUSL_SOURCE_TRANSIENT_STATUS
+    return isinstance(exc, (urllib.error.URLError, OSError,
+                            http.client.HTTPException))
+
+
+def _read_pinned_response(response, url, name, limit):
+    """One fetch attempt: check redirect and size, then read to the limit."""
+    with response:
+        if response.geturl() != url:
+            _fail("pinned musl source redirected unexpectedly: " + name)
+        length = response.headers.get("Content-Length")
+        try:
+            content_length = int(length) if length is not None else None
+        except ValueError:
+            _fail("pinned musl source has malformed Content-Length: " + name)
+        if content_length is not None and content_length > limit:
+            _fail("pinned musl source exceeds size limit: " + name)
+        data = bytearray()
+        while len(data) <= limit:
+            chunk = response.read(min(65536, limit + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+    return data
+
+
 def _fetch_musl_sources():
     opener = urllib.request.build_opener(_NoRedirect())
     payload = {}
@@ -146,23 +183,19 @@ def _fetch_musl_sources():
         if not url.startswith("https://"):
             _fail("pinned musl source URL is not HTTPS: " + name)
         limit = MUSL_SOURCE_MAX_BYTES
-        try:
-            with opener.open(url, timeout=30) as response:
-                if response.geturl() != url:
-                    _fail("pinned musl source redirected unexpectedly: " + name)
-                length = response.headers.get("Content-Length")
-                if length is not None and int(length) > limit:
-                    _fail("pinned musl source exceeds size limit: " + name)
-                data = bytearray()
-                while len(data) <= limit:
-                    chunk = response.read(min(65536, limit + 1 - len(data)))
-                    if not chunk:
-                        break
-                    data.extend(chunk)
-        except Invalid:
-            raise
-        except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as exc:
-            _fail("cannot retrieve pinned musl source %s: %s" % (name, exc))
+        for attempt in range(MUSL_SOURCE_FETCH_ATTEMPTS):
+            try:
+                data = _read_pinned_response(opener.open(url, timeout=30),
+                                             url, name, limit)
+            except Invalid:
+                raise
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+                if (not _transient_fetch_error(exc) or
+                        attempt == MUSL_SOURCE_FETCH_ATTEMPTS - 1):
+                    _fail("cannot retrieve pinned musl source %s: %s" % (name, exc))
+                time.sleep(MUSL_SOURCE_FETCH_BACKOFF_SECONDS[attempt])
+                continue
+            break
         if not data:
             _fail("pinned musl source is empty: " + name)
         if len(data) > limit:

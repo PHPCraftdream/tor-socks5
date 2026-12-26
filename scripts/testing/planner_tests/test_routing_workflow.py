@@ -1,4 +1,5 @@
 """Маршрутизация: workflow, native, контракты, точечные правки."""
+import re
 import unittest
 
 from support import ROOT, p, RoutingCase
@@ -121,6 +122,30 @@ class RoutingWorkflow(RoutingCase):
             self.route("scripts/testing/unknown.sh")
         with self.assertRaisesRegex(p.MappingError, "missing mapping"):
             self.route(".cargo/unknown")
+
+    def test_guards_run_unconditionally_in_plan(self):
+        path = ".github/workflows/ci.yml"
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        blocks = p.workflow_blocks(text)
+        plan = blocks["plan"]
+        guard = "python3 -I .github/release/tests/test_guards.py"
+        self.assertIn(guard, plan)
+        self.assertLess(plan.index(guard), plan.index("id: plan"))
+        guard_step = plan[plan.index("- name: Release script"):plan.index("- id: plan")]
+        self.assertIn(guard, guard_step)
+        self.assertNotIn("if:", guard_step)
+        self.assertNotIn(guard, blocks["release-scripts"])
+        # Мутация только тегового режима plan: сегмент fast — план правится
+        # всегда, guard в plan выполняется независимо от release-сегмента.
+        tag_new = text.replace("'tag' && 'sprint-full'", "'tag' && 'affected'")
+        self.assertNotEqual(tag_new, text)
+        self.assertEqual(self.route(path, blobs={path: (text, tag_new)})["segments"], ["fast"])
+        # Мутация только pin у checkout в fmt: тоже fast, plan не затронут.
+        fmt = blocks["fmt"]
+        self.assertIn("actions/checkout@", fmt)
+        new_fmt = re.sub(r"actions/checkout@[0-9a-f]{40}", "actions/checkout@v7", fmt, count=1)
+        self.assertNotEqual(new_fmt, fmt)
+        self.assertEqual(self.route(path, blobs={path: (text, text.replace(fmt, new_fmt))})["segments"], ["fast"])
 
     def test_workflow_command_packages(self):
         path = ".github/workflows/ci.yml"

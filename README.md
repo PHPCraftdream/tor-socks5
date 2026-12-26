@@ -229,7 +229,8 @@ fixes are lost.
 ## Installing a prebuilt binary
 
 The installer installs the **latest stable release** (not `main` or a prerelease), verifying SHA256
-before installation. On Unix, the file is replaced atomically; on Windows, replacement uses
+before installation — checksum only, no provenance/attestation check (see
+[Publishing a release by tag](#publishing-a-release-by-tag) for `gh attestation verify`). On Unix, the file is replaced atomically; on Windows, replacement uses
 renaming with rollback on failure.
 
 Unix (Linux x86_64/aarch64 GNU/glibc and musl, macOS x86_64 and Apple Silicon):
@@ -303,33 +304,71 @@ that directory, just as when running in the foreground.
 ### Publishing a release by tag
 
 Tags in the formats `vX.Y.Z` (stable) and `vX.Y.Z-rc.N` (prerelease) are supported;
-build metadata (`+`) and leading zeros (`v01.2.3`) are not accepted.
+build metadata (`+`) and leading zeros (`v01.2.3`) are not accepted. The tag must
+**exactly equal** `v` + `[package].version` of `apps/socks5-proxy/Cargo.toml`,
+including any prerelease suffix; validation (`.github/release/validate-tag.sh`)
+fails closed on any mismatch.
 
 ```bash
 git tag v0.3.0
 git push origin v0.3.0
 ```
 
+Pushing a tag **automatically runs full CI**: the release workflow invokes the
+reusable CI workflow with `mode=sprint-full` for the tagged commit before any
+release artifacts are built or published. Ordinary affected-mode CI does not
+substitute for it.
+
+Both musl targets (`x86_64`/`aarch64-unknown-linux-musl`) are built with the
+**pinned Rust 1.100.0** toolchain (identity checked before the build) and run
+an offline **Alpine smoke** check on the produced static binary; non-musl
+targets keep the stable toolchain.
+
+Every one of the **28 release artifacts** (7 targets × archive + `.sha256` +
+source companion + companion `.sha256`) carries **keyless GitHub provenance**
+(SLSA attestation signed by the release workflow's OIDC identity). Verify a
+downloaded file against the repository, the signing workflow and the tag ref:
+
+```bash
+gh attestation verify tor-socks5-v0.3.0-x86_64-unknown-linux-musl.tar.gz \
+  --repo PHPCraftdream/tor-socks5 \
+  --signer-workflow PHPCraftdream/tor-socks5/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.3.0
+```
+
+The installers (`.github/install/install.sh` / `install.ps1`) verify the
+**SHA256 checksum only**; they do not check attestations. Verify provenance
+yourself with `gh attestation verify` as above.
+
 Publication is automatic — there is no separate "manual publish" step. After a tag is pushed,
 the `.github/workflows/release.yml` workflow:
 
-- builds 7 native binaries (Linux x86_64 GNU/musl, Linux aarch64 GNU/musl, macOS x86_64/aarch64, Windows x86_64 MSVC) and publishes **7 archives + 7 SHA256 files**
-  (`tor-socks5-<tag>-<target>.tar.gz/.zip` + `.sha256`);
+- builds 7 native binaries (Linux x86_64 GNU/musl, Linux aarch64 GNU/musl, macOS x86_64/aarch64, Windows x86_64 MSVC) and publishes **28 assets**
+  (`tor-socks5-<tag>-<target>.tar.gz/.zip` + `.sha256`, and
+  `tor-socks5-<tag>-<target>-source.tar.gz` + `.sha256`, per target);
+- re-checks the **remote tag** before publishing: the tag must exist on the
+  remote and point at the commit being released;
 - first stages everything in a **draft release**; before upload, the SHA256 hashes
-  of the local archives are checked against their checksum files; after upload, the presence,
-  sizes and status of all 14 assets (7 archives + 7 SHA256 files) are checked; then the draft is published
-  (draft → published);
+  of the local archives are checked against their checksum files; the remote
+  release list is read through `gh api` only (state is `absent`, `draft`,
+  `published` or an explicit failure — never a guess); after upload, the presence,
+  sizes and status of all 28 assets are checked; then the draft is published
+  (draft → published). A leftover **draft is recovered**: all 28 assets are
+  re-uploaded to the resumed draft (`--clobber`, replacing any partial
+  leftovers) and the draft is published;
 - selection of the stable release for `/releases/latest` is left to GitHub's rules (`legacy`):
   publication does not force every new maintenance tag to become latest;
   a prerelease (`vX.Y.Z-rc.N`) is published with the prerelease flag and **never**
   becomes latest;
-- rerunning for a tag with a complete set of 14 published assets is
+- rerunning for a tag with a complete set of 28 published assets is
   a safe no-op: files are neither overwritten nor deleted. The old set
   of 8 assets is rejected without changes; a draft can have its remaining assets uploaded and be published.
 
-Important: the actual release build happens when a tag is pushed **after merging** into `main`;
-PRs only run offline checks of the helpers (tag validation and publication
-logic with a mock `gh`).
+Rules by owner and ref: releases are built **only from tags** (the workflow has
+no branch trigger), and tags are expected to point at commits on **`main`**
+after review; pushes to `main` and PRs do not publish anything — PRs only run
+offline checks of the helpers (tag validation and publication logic with a mock
+`gh`).
 
 ## Quick start
 
