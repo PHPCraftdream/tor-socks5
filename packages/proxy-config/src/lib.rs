@@ -62,6 +62,7 @@ pub use client_acl::{
 };
 const ENV_VAR: &str = "TOR_SOCKS5_CONFIG";
 const DEFAULT_FILE: &str = "tor-socks5.ktav";
+mod settings_write;
 pub(crate) static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Startup settings. Load with [`Config::load_with_override`], save with

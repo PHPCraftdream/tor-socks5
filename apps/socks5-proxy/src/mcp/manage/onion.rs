@@ -1,0 +1,356 @@
+//! Local MCP management of onion-service configuration. Changes are persisted
+//! for the next startup; this module deliberately does not reload a live Tor.
+//! Administrators with access to this local MCP may publish services reachable
+//! on loopback; only literal loopback targets are accepted for remote edits.
+
+use std::net::SocketAddr;
+use std::path::Path;
+
+use serde_json::{json, Map, Value};
+
+use super::Action;
+use crate::config::{Config, OnionServiceEntry, OnionServicePort};
+
+pub(super) fn run(path: &Path, action: Action, args: Value) -> Result<Value, &'static str> {
+    let fields = args.as_object().ok_or("Expected object arguments")?;
+    match action {
+        Action::OnionList => {
+            exact(fields, &[])?;
+            let services =
+                Config::read_onion_services(path).map_err(|_| "Unable to read onion services")?;
+            let services: Vec<_> = services.into_iter().map(|s| json!({
+                "nickname": s.nickname,
+                "enabled": s.enabled,
+                "ports": s.ports.iter().map(|p| format!("{}={}", p.onion_port, p.target)).collect::<Vec<_>>(),
+                "circuit_hops": s.circuit_hops,
+                "bridge_group": s.bridge_group,
+                "bridges": s.bridges,
+            })).collect();
+            Ok(json!({"services": services}))
+        }
+        Action::OnionRemove => {
+            exact(fields, &["nickname"])?;
+            let nickname = nickname(fields)?;
+            Config::update_onion_services(path, |services| {
+                let index = services
+                    .iter()
+                    .position(|s| s.nickname == nickname)
+                    .ok_or_else(|| anyhow::anyhow!("not found"))?;
+                services.remove(index);
+                Ok(())
+            })
+            .map_err(|_| "Unable to remove onion service")?;
+            Ok(json!({"restart_required": true}))
+        }
+        Action::OnionAdd => {
+            exact(
+                fields,
+                &[
+                    "nickname",
+                    "enabled",
+                    "ports",
+                    "circuit_hops",
+                    "bridge_group",
+                    "bridges",
+                ],
+            )?;
+            let nickname = nickname(fields)?;
+            let enabled = optional_bool(fields, "enabled")?.unwrap_or(true);
+            let ports = parse_ports(fields.get("ports"))?.unwrap_or_default();
+            let circuit_hops = optional_hops(fields)?.unwrap_or(4);
+            let (bridge_group, bridges) = parse_group(fields)?;
+            Config::update_onion_services(path, |services| {
+                if services.iter().any(|s| s.nickname == nickname) {
+                    anyhow::bail!("already exists");
+                }
+                services.push(OnionServiceEntry {
+                    nickname,
+                    enabled,
+                    address: None,
+                    key: None,
+                    circuit_hops,
+                    bridge_group,
+                    bridges,
+                    ports,
+                });
+                Ok(())
+            })
+            .map_err(|_| {
+                "Unable to add onion service; check service fields and cross-service settings"
+            })?;
+            Ok(json!({"restart_required": true}))
+        }
+        Action::OnionChange => {
+            exact(
+                fields,
+                &[
+                    "nickname",
+                    "enabled",
+                    "ports",
+                    "circuit_hops",
+                    "bridge_group",
+                    "bridges",
+                ],
+            )?;
+            let nickname = nickname(fields)?;
+            if fields.len() == 1 {
+                return Err("Empty patch");
+            }
+            let enabled = optional_bool(fields, "enabled")?;
+            let ports = parse_ports(fields.get("ports"))?;
+            let hops = optional_hops(fields)?;
+            let group = if fields.contains_key("bridge_group") {
+                Some(optional_group(fields.get("bridge_group"))?)
+            } else {
+                None
+            };
+            let bridges = if fields.contains_key("bridges") {
+                Some(optional_bridges(fields.get("bridges"))?)
+            } else {
+                None
+            };
+            Config::update_onion_services(path, |services| {
+                let service = services.iter_mut().find(|s| s.nickname == nickname).ok_or_else(|| anyhow::anyhow!("not found"))?;
+                // Enabling an existing legacy/configured target must not bypass
+                // loopback validation. A supplied ports patch replaces it first.
+                if enabled == Some(true) && ports.is_none() && service.ports.iter().any(|port| !is_loopback_target(&port.target)) {
+                    anyhow::bail!("replace non-loopback ports before enabling");
+                }
+                if let Some(value) = enabled { service.enabled = value; }
+                if let Some(value) = ports { service.ports = value; }
+                if let Some(value) = hops { service.circuit_hops = value; }
+                if let Some(value) = group { service.bridge_group = value; }
+                if let Some(value) = bridges { service.bridges = value; }
+                Ok(())
+            }).map_err(|_| "Unable to change onion service; replace non-loopback ports before enabling and check cross-service settings")?;
+            Ok(json!({"restart_required": true}))
+        }
+        _ => Err("Unsupported action"),
+    }
+}
+
+fn exact(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'static str> {
+    if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
+        Err("Unknown argument")
+    } else {
+        Ok(())
+    }
+}
+fn nickname(fields: &Map<String, Value>) -> Result<String, &'static str> {
+    let name = fields
+        .get("nickname")
+        .and_then(Value::as_str)
+        .ok_or("Invalid nickname")?;
+    if name.is_empty()
+        || name.len() > 25
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Invalid nickname");
+    }
+    Ok(name.to_owned())
+}
+fn optional_bool(fields: &Map<String, Value>, key: &str) -> Result<Option<bool>, &'static str> {
+    fields
+        .get(key)
+        .map(|v| v.as_bool().ok_or("Invalid enabled"))
+        .transpose()
+}
+fn optional_hops(fields: &Map<String, Value>) -> Result<Option<u8>, &'static str> {
+    match fields.get("circuit_hops") {
+        None => Ok(None),
+        Some(v) => match v.as_u64().and_then(|n| u8::try_from(n).ok()) {
+            Some(n @ 2..=4) => Ok(Some(n)),
+            _ => Err("Invalid circuit_hops"),
+        },
+    }
+}
+fn parse_group(fields: &Map<String, Value>) -> Result<(Option<String>, Option<u8>), &'static str> {
+    Ok((
+        optional_group(fields.get("bridge_group"))?,
+        optional_bridges(fields.get("bridges"))?,
+    ))
+}
+fn optional_group(value: Option<&Value>) -> Result<Option<String>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s))
+            if !s.is_empty()
+                && s.len() <= 25
+                && s.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                }) =>
+        {
+            Ok(Some(s.clone()))
+        }
+        _ => Err("Invalid bridge_group"),
+    }
+}
+fn optional_bridges(value: Option<&Value>) -> Result<Option<u8>, &'static str> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64().and_then(|n| u8::try_from(n).ok()) {
+            Some(n @ 1..=8) => Ok(Some(n)),
+            _ => Err("Invalid bridges"),
+        },
+    }
+}
+fn is_loopback_target(raw: &str) -> bool {
+    raw.parse::<SocketAddr>()
+        .is_ok_and(|target| target.ip().is_loopback())
+}
+fn parse_ports(value: Option<&Value>) -> Result<Option<Vec<OnionServicePort>>, &'static str> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let list = value.as_array().ok_or("Invalid ports")?;
+    let mut ports = Vec::with_capacity(list.len());
+    for item in list {
+        let raw = item.as_str().ok_or("Invalid ports")?;
+        let parsed: OnionServicePort = raw.parse().map_err(|_| "Invalid ports")?;
+        let target: SocketAddr = parsed
+            .target
+            .parse()
+            .map_err(|_| "Port target must be a literal loopback address")?;
+        if !target.ip().is_loopback() {
+            return Err("Port target must be a literal loopback address");
+        }
+        ports.push(OnionServicePort {
+            onion_port: parsed.onion_port,
+            target: target.to_string(),
+        });
+    }
+    Ok(Some(ports))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn invoke(path: &Path, action: Action, args: Value) -> Result<Value, &'static str> {
+        run(path, action, args)
+    }
+    fn assert_unchanged(path: &Path, action: Action, args: Value) {
+        let before = std::fs::read(Config::onion_path(path)).unwrap();
+        assert!(invoke(path, action, args).is_err());
+        assert_eq!(std::fs::read(Config::onion_path(path)).unwrap(), before);
+    }
+
+    #[test]
+    fn list_reads_fields_and_redacts_key() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        let key = "LS0tLS1CRUdJTg==";
+        Config::write_onion_services(
+            &path,
+            &[OnionServiceEntry {
+                nickname: "web".into(),
+                enabled: true,
+                address: None,
+                key: Some(crate::config::IdentityKey::new(key).unwrap()),
+                circuit_hops: 3,
+                bridge_group: Some("edge".into()),
+                bridges: Some(2),
+                ports: vec!["80=127.0.0.1:8080".parse().unwrap()],
+            }],
+        )
+        .unwrap();
+        let listed = invoke(&path, Action::OnionList, json!({})).unwrap();
+        assert_eq!(listed["services"][0]["nickname"], "web");
+        assert_eq!(listed["services"][0]["circuit_hops"], 3);
+        assert!(listed.to_string().find(key).is_none());
+        assert!(invoke(&path, Action::OnionList, json!({"key":1})).is_err());
+    }
+    #[test]
+    fn add_success_and_invalid_unchanged() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        assert_eq!(
+            invoke(
+                &path,
+                Action::OnionAdd,
+                json!({"nickname":"web", "ports":["80=127.0.0.1:8080"], "circuit_hops":3})
+            )
+            .unwrap()["restart_required"],
+            true
+        );
+        let stored = Config::read_onion_services(&path).unwrap();
+        assert_eq!(stored[0].nickname, "web");
+        assert_eq!(stored[0].circuit_hops, 3);
+        assert!(stored[0].key.is_none());
+        assert_unchanged(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"bad", "ports":["80=example.com:8080"]}),
+        );
+    }
+    #[test]
+    fn change_reload_fields_and_reject_legacy_nonloopback_enable() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        Config::write_onion_services(
+            &path,
+            &[OnionServiceEntry {
+                nickname: "legacy".into(),
+                enabled: false,
+                address: None,
+                key: None,
+                circuit_hops: 4,
+                bridge_group: None,
+                bridges: None,
+                ports: vec!["80=example.com:8080".parse().unwrap()],
+            }],
+        )
+        .unwrap();
+        assert_unchanged(
+            &path,
+            Action::OnionChange,
+            json!({"nickname":"legacy", "enabled":true}),
+        );
+        invoke(&path, Action::OnionChange, json!({"nickname":"legacy", "enabled":true, "ports":["80=[::1]:8080"], "bridge_group":"edge", "bridges":3, "circuit_hops":2})).unwrap();
+        let stored = Config::read_onion_services(&path).unwrap();
+        let service = &stored[0];
+        assert!(service.enabled);
+        assert_eq!(service.ports[0].target, "[::1]:8080");
+        assert_eq!(service.bridge_group.as_deref(), Some("edge"));
+        assert_eq!(service.bridges, Some(3));
+        assert_eq!(service.circuit_hops, 2);
+        assert_unchanged(
+            &path,
+            Action::OnionChange,
+            json!({"nickname":"legacy", "enabled":"no"}),
+        );
+    }
+    #[test]
+    fn remove_reloads_and_preserves_surviving_comment() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        std::fs::write(
+            Config::onion_path(&path),
+            "services: [\n\
+             \t## survivor note\n\
+             \t{\n\
+             \t\tnickname: two\n\
+             \t\tports: [ 80=127.0.0.1:8081 ]\n\
+             \t}\n\
+             ]\n",
+        )
+        .unwrap();
+        invoke(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"one", "ports":["80=127.0.0.1:8080"]}),
+        )
+        .unwrap();
+        invoke(&path, Action::OnionRemove, json!({"nickname":"one"})).unwrap();
+        let stored = Config::read_onion_services(&path).unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].nickname, "two");
+        let saved = std::fs::read_to_string(Config::onion_path(&path)).unwrap();
+        assert!(saved.contains("## survivor note"), "{saved}");
+        assert_unchanged(&path, Action::OnionRemove, json!({"nickname":"missing"}));
+    }
+}

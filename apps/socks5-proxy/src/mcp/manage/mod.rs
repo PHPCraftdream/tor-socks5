@@ -1,0 +1,132 @@
+//! MCP management wiring and the shared redacted action audit writer.
+
+mod bridges;
+mod onion;
+mod settings;
+mod users;
+
+use mcp_jack::error::JackError;
+use mcp_jack::server::audit::{AuditEvent, AuditSink};
+use std::fs::File;
+use std::io::Write;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Action {
+    UserList,
+    UserAdd,
+    UserRemove,
+    UserSetPassword,
+    UserSetEnabled,
+    UserSetOnion,
+    UserSetClients,
+    UserSetPool,
+    OnionList,
+    OnionAdd,
+    OnionRemove,
+    OnionChange,
+    BridgeList,
+    BridgeAdd,
+    BridgeRemove,
+    ConfigSet,
+    DnsOverridesSet,
+    McpSettingsSet,
+}
+
+#[derive(Serialize)]
+struct Event<'a> {
+    actor_kid: &'a str,
+    timestamp: i64,
+    tool: &'static str,
+    phase: &'static str,
+    status: &'static str,
+}
+
+/// Shared, already-open handle: native Jack events and application records cannot
+/// independently reopen the file and interleave multi-write JSONL records.
+pub(super) struct Audit {
+    file: Mutex<File>,
+}
+
+impl Audit {
+    pub(super) fn new(file: File) -> Self {
+        Self {
+            file: Mutex::new(file),
+        }
+    }
+    pub(super) fn record(
+        &self,
+        actor_kid: &str,
+        tool: &'static str,
+        phase: &'static str,
+        status: &'static str,
+    ) -> Result<(), ()> {
+        let mut file = self.file.lock().map_err(|_| ())?;
+        let timestamp = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| ())?
+                .as_secs(),
+        )
+        .map_err(|_| ())?;
+        serde_json::to_writer(
+            &mut *file,
+            &Event {
+                actor_kid,
+                timestamp,
+                tool,
+                phase,
+                status,
+            },
+        )
+        .map_err(|_| ())?;
+        file.write_all(b"\n")
+            .and_then(|_| file.sync_data())
+            .map_err(|_| ())
+    }
+}
+
+impl AuditSink for Audit {
+    fn record(&self, event: AuditEvent) -> Result<(), JackError> {
+        let failed = |_| JackError::new(500, "internal", "audit write failed");
+        let mut line = serde_json::to_vec(&event)
+            .map_err(|_| JackError::new(500, "internal", "audit encode failed"))?;
+        line.push(b'\n');
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| JackError::new(500, "internal", "audit lock failed"))?;
+        file.write_all(&line)
+            .and_then(|_| file.sync_data())
+            .map_err(failed)
+    }
+}
+
+pub(super) fn run(
+    path: &std::path::Path,
+    action: Action,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, &'static str> {
+    match action {
+        Action::UserList
+        | Action::UserAdd
+        | Action::UserRemove
+        | Action::UserSetPassword
+        | Action::UserSetEnabled
+        | Action::UserSetOnion
+        | Action::UserSetClients
+        | Action::UserSetPool => users::run(path, action, args),
+        Action::OnionList | Action::OnionAdd | Action::OnionRemove | Action::OnionChange => {
+            onion::run(path, action, args)
+        }
+        Action::BridgeList | Action::BridgeAdd | Action::BridgeRemove => {
+            bridges::run(path, action, args)
+        }
+        Action::ConfigSet | Action::DnsOverridesSet | Action::McpSettingsSet => {
+            settings::run(path, action, args)
+        }
+    }
+}

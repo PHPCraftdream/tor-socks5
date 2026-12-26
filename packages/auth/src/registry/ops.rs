@@ -260,6 +260,24 @@ impl Registry {
         self.insert(new.into_user(INIT_SENTINEL.to_string()))
     }
 
+    /// Remove an account unless doing so would leave the registry empty.
+    /// The count and removal are one locked transaction, preventing a remote
+    /// mutation from switching startup into anonymous mode.
+    pub fn remove_unless_last(&self, name: &str) -> Result<(), RegistryError> {
+        self.transact(|users| {
+            if !users.users.iter().any(|user| user.name == name) {
+                return Err(RegistryError::NotFound(name.to_string()));
+            }
+            if users.users.len() <= 1 {
+                return Err(RegistryError::Storage(anyhow::anyhow!(
+                    "cannot remove the last user"
+                )));
+            }
+            users.users.retain(|user| user.name != name);
+            Ok(())
+        })
+    }
+
     /// Remove an account.
     pub fn remove(&self, name: &str) -> Result<(), RegistryError> {
         self.transact(|users| {
@@ -296,6 +314,15 @@ impl Registry {
             Hop::Pre => user.pre_proxies = setting,
             Hop::Post => user.post_proxies = setting,
         })
+    }
+
+    /// Set per-account client ACL; `None` inherits the unrestricted default.
+    pub fn set_allowed_clients(
+        &self,
+        name: &str,
+        setting: Option<client_acl::AllowedClients>,
+    ) -> Result<(), RegistryError> {
+        self.with_user(name, |user| user.allowed_clients = setting)
     }
 
     /// Enable or disable an account without removing it.

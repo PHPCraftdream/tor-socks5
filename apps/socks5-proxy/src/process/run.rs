@@ -252,6 +252,7 @@ pub(crate) async fn run_server_process(
             // Each attempt owns a new listener and the matching SDK watches.
             let endpoint = crate::mcp::bind(
                 config.clone(),
+                config_path.clone(),
                 builder.subscribe(),
                 builder.subscribe_metrics(),
             )

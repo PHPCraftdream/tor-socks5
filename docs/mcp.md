@@ -82,6 +82,43 @@ Every enrolled user can call `server_status`. Only admins can call `config_read`
 - Tail and search return actual tracing lines as timestamp, level and message (spans, target, text and fields). **Only recognized secret patterns are masked.** Other sensitive data can remain visible and searchable. Search matches the redacted message using exactly one case-insensitive `text` or `regex` (1–256 UTF-8 bytes). `since` and `until` are inclusive RFC3339 bounds.
 - Each call scans newest first, up to 1 MiB and 8,192 lines, skipping partial, malformed and over-16-KiB lines. Request 1–100 entries (default 25). A page may end early because the 896 KiB budget counts both JSON and escaped text copies. `truncated` flags clipping, not pagination. Pass a non-null `next_offset` as `offset` with the same filters; appends can shift pages.
 
+## Admin mutations
+
+Authenticated admins can call the following mutation tools. These tools make **persisted changes that take effect after a restart**; they make no live/runtime claim about the running proxy. `config_read` and the startup-derived portions of `server_status` continue to describe startup settings, not these changes. A restart loads configuration from disk, so check the on-disk file and any required restart implications before relying on a change across restart. A bridge refresh may still occur naturally through the existing bridge-management path.
+
+| Tool | Effect |
+|---|---|
+| `config_set` | Set a supported configuration value (persisted) |
+| `dns_overrides_set` | Replace DNS override masks (persisted; no DNS history is touched) |
+| `mcp_settings_set` | Accepts only `{"enabled": false}`: persistently disables MCP (restart required); re-enabling requires a local config edit and restart |
+| `user_list` | List proxy users |
+| `user_add` | Add a proxy user (encrypted connection required) |
+| `user_remove` | Remove a proxy user |
+| `user_set_password` | Set a proxy user's password (encrypted connection required) |
+| `user_set_enabled` | Enable or disable a proxy user |
+| `user_set_onion` | Set a user's onion-service access |
+| `user_set_clients` | Set a user's client limits |
+| `user_set_pool` | Set a user's pre/post proxy pool (encrypted connection required) |
+| `bridge_list` | Report only the count of configured bridges |
+| `bridge_add` | Add a bridge to the persisted pool (encrypted connection required) |
+| `bridge_remove` | Remove a bridge from the persisted pool (encrypted connection required) |
+| `onion_list` | List onion services |
+| `onion_add` | Add an onion service (persisted) |
+| `onion_remove` | Remove an onion service (persisted) |
+| `onion_change` | Change an onion service (persisted) |
+
+`config_set` accepts an exact `{"key": ..., "value": ...}` pair, and the key's existing leaf must already be present in the on-disk configuration. Supported keys: `security.block_onion` (only `true`), `conn_health.enabled` (boolean), `conn_health.interval_secs` (integer 5–86400), `dns.doh_enabled` (boolean), `dns.system_fallback` (boolean), `tor.circuit_hops` (integer 2–4), `warm_pool.enabled` (only `false`), and `log.default` (`info`, `warn` or `error`).
+
+Onion-service targets added through the admin interface are literal loopback addresses, so a trusted admin can publish services pointing back into the local machine; the corresponding keys remain local. Other MCP fields, including `mcp.allow_non_loopback`, are also local-only.
+
+This is distinct from the existing, separately authenticated native credential-administration workflow; that workflow is unchanged.
+
+The admin interface cannot change protected MCP settings: the MCP bind address, encryption setting, audience, directory, or admin credentials.
+
+Mutation handling audits both intent and outcome with the verified caller identity. Mutation arguments are not logged. A mutation must not proceed if appending its intent to the audit log fails. If a dispatch times out or its outcome is otherwise ambiguous, inspect disk/state before retrying: the operation may have been applied even when its response was not received.
+
+Remote password workflows, when used, require `mcp.encryption: true` to be set locally and the proxy restarted; the client must also be configured to require encryption.
+
 ## Listener limits
 
 The listener handles up to 32 concurrent connections. Tokio’s 15-second per-connection deadline cannot preempt synchronous nonce storage, registry or audit work, or guarantee rollback. Check state before retrying. Jack caps request bodies at 1 MiB (413 on overflow). Its separate 1 MiB response cap applies only to forwarded inner response bodies (signed 502 on overflow), not native management responses or total wire bytes.
