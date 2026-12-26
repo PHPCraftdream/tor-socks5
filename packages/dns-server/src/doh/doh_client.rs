@@ -38,7 +38,60 @@ pub(crate) struct ConnectionPool {
     idle: Idle<tokio_rustls::client::TlsStream<BoxedIo>, TorTunnel>,
 }
 
-type Idle<S, T> = Mutex<Option<PooledConnection<S, T>>>;
+impl ConnectionPool {
+    pub(crate) async fn expire_idle(&self) {
+        self.idle.expire().await;
+    }
+}
+
+struct Idle<S, T> {
+    slot: Mutex<Option<PooledConnection<S, T>>>,
+    inserted: tokio::sync::Notify,
+}
+
+impl<S, T> Default for Idle<S, T> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            inserted: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl<S, T> Idle<S, T> {
+    // Single waiter: notify_one retains a permit across the gap between
+    // inspecting the slot and polling notified(). Recheck after every wake.
+    async fn expire(&self) {
+        loop {
+            let deadline = {
+                let mut slot = self.slot.lock().await;
+                let deadline = slot.as_ref().map(PooledConnection::deadline);
+                if deadline.is_some_and(|end| end <= Instant::now()) {
+                    let expired = slot.take();
+                    drop(slot);
+                    drop(expired);
+                    continue;
+                }
+                deadline
+            };
+            if let Some(end) = deadline {
+                tokio::select! {
+                    () = tokio::time::sleep_until(end) => {},
+                    () = self.inserted.notified() => {},
+                }
+            } else {
+                self.inserted.notified().await;
+            }
+        }
+    }
+}
+
+impl<S, T> PooledConnection<S, T> {
+    fn deadline(&self) -> Instant {
+        (self.idle_since + IDLE_LIMIT).min(self.created_at + CONNECTION_LIFETIME)
+    }
+}
+
 struct PooledConnection<S, T> {
     io: S,
     provider: DohProvider,
@@ -171,13 +224,10 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<S, DnsServerError>>,
 {
-    let cached = idle.lock().await.take();
+    let cached = idle.slot.lock().await.take();
     let now = Instant::now();
     let cached = cached.filter(|c| {
-        c.provider == *provider
-            && same_tunnel(tunnel, &c.tunnel)
-            && now.duration_since(c.idle_since) < IDLE_LIMIT
-            && now.duration_since(c.created_at) < CONNECTION_LIFETIME
+        c.provider == *provider && same_tunnel(tunnel, &c.tunnel) && now < c.deadline()
     });
     let mut result = None;
     if let Some(mut conn) = cached {
@@ -210,7 +260,8 @@ where
     let answer = parse_response(query, &reply.body)?;
     if reply.reusable && conn.created_at.elapsed() < CONNECTION_LIFETIME {
         conn.idle_since = Instant::now();
-        idle.lock().await.get_or_insert(conn);
+        idle.slot.lock().await.get_or_insert(conn);
+        idle.inserted.notify_one();
     }
     Ok(answer)
 }

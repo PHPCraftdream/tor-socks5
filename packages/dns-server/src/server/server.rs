@@ -332,6 +332,7 @@ where
     let (udp_sockets, tcp_listeners, retry) = listeners;
     let backend = Arc::new(Semaphore::new(MAX_DNS_CONCURRENT_QUERIES));
     let connections = Arc::new(Semaphore::new(listener::MAX_TCP_CONNECTIONS));
+    let pool = ctx.pool.clone();
     let refresh_ctx = ctx.clone();
     let refresh_backend = backend.clone();
     let networking = run_networking(
@@ -359,10 +360,12 @@ where
                     }
                 };
                 let mut scheduler = Box::pin(scheduler);
+                let mut expiry = Box::pin(pool.expire_idle());
                 let result = loop {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break Ok(()),
+                        () = &mut expiry => unreachable!("pool expiry runs until cancelled"),
                         result = &mut networking => break result,
                         result = &mut scheduler, if !scheduler_done => {
                             scheduler_done = true;
@@ -382,6 +385,8 @@ where
                     }
                 }
                 drop(scheduler);
+                drop(expiry);
+                drop(pool);
                 if let Err(error) = drain(worker.take()).await {
                     warn!(%error, "DNS accounting degraded: final statistics drain/publication failed");
                 }

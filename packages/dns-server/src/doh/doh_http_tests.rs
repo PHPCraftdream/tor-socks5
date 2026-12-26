@@ -201,6 +201,7 @@ fn reply(query: &DnsQuery, version: &str, fields: &str, framed: bool) -> Vec<u8>
 
 // Each dial has its own write log. Responses become readable only after flush.
 struct Script {
+    _stream_guard: Arc<()>,
     reader: ChunkReader,
     writes: Vec<Vec<u8>>,
     pending: Vec<u8>,
@@ -255,6 +256,7 @@ impl Harness {
         pooled_exchange(&self.idle, key, provider, query, Arc::ptr_eq, || {
             self.dials.set(self.dials.get() + 1);
             std::future::ready(Ok(Script {
+                _stream_guard: Arc::new(()),
                 reader: ChunkReader::new(chunks),
                 writes: Vec::new(),
                 pending: Vec::new(),
@@ -279,7 +281,7 @@ async fn two_distinct_posts_use_one_stream_and_respect_identity() {
     h.run(&key.clone(), &p, &b, &[]).await.unwrap();
     assert_eq!(h.dials.get(), 1);
     {
-        let idle = h.idle.lock().await;
+        let idle = h.idle.slot.lock().await;
         let writes = &idle.as_ref().unwrap().io.writes;
         assert_eq!(
             writes,
@@ -302,6 +304,49 @@ async fn two_distinct_posts_use_one_stream_and_respect_identity() {
         h.run(&other, &p, &b, &[&second, &second]).await.unwrap();
         assert_eq!(h.dials.get(), change + 2);
     }
+}
+
+async fn check_active_expiry(refresh_count: u64, lifetime: Duration) {
+    let h = Harness::default();
+    let key = Arc::new(1);
+    let p = endpoint();
+    let q = lookup("expire.test.");
+    let wire = reply(&q, "1.1", "", true);
+    let chunks = [wire.as_slice(); 16];
+    tokio::select! {
+        biased;
+        () = h.idle.expire() => panic!("expiry stopped"),
+        () = async {
+            let start = Instant::now();
+            h.run(&key, &p, &q, &chunks).await.unwrap();
+            let stream = {
+                let slot = h.idle.slot.lock().await;
+                Arc::downgrade(&slot.as_ref().unwrap().io._stream_guard)
+            };
+            for _ in 0..refresh_count {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                h.run(&key, &p, &q, &[]).await.unwrap();
+            }
+            let end = start + lifetime;
+            tokio::time::sleep_until(end - Duration::from_millis(1)).await;
+            assert_eq!(stream.strong_count(), 1);
+            assert_eq!(Arc::strong_count(&key), 2);
+            tokio::time::sleep_until(end).await;
+            assert_eq!(stream.strong_count(), 0);
+            assert_eq!(Arc::strong_count(&key), 1);
+            assert_eq!(h.dials.get(), 1);
+        } => {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_expiry_drops_stream_and_tunnel_without_lookup() {
+    check_active_expiry(0, Duration::from_secs(5)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn absolute_expiry_drops_both_four_seconds_after_last_use() {
+    check_active_expiry(14, Duration::from_secs(60)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -341,7 +386,7 @@ async fn close_and_http_10_return_answers_without_pooling() {
         let h = Harness::default();
         let wire = reply(&q, version, fields, framed);
         h.run(&key, &p, &q, &[&wire]).await.unwrap();
-        assert!(h.idle.lock().await.is_none());
+        assert!(h.idle.slot.lock().await.is_none());
     }
 }
 
@@ -357,7 +402,7 @@ async fn stale_retries_once_but_bad_framing_and_wrong_dns_do_not_retry() {
     assert_eq!(h.dials.get(), 2);
     assert!(h.run(&key, &p, &q, &[]).await.is_err());
     assert_eq!(h.dials.get(), 3);
-    assert!(h.idle.lock().await.is_none());
+    assert!(h.idle.slot.lock().await.is_none());
     for bad in [
         b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxy".to_vec(),
         reply(&lookup("wrong.test."), "1.1", "", true),
@@ -366,6 +411,6 @@ async fn stale_retries_once_but_bad_framing_and_wrong_dns_do_not_retry() {
         h.run(&key, &p, &q, &[&wire, &bad]).await.unwrap();
         assert!(h.run(&key, &p, &q, &[&wire]).await.is_err());
         assert_eq!(h.dials.get(), 1);
-        assert!(h.idle.lock().await.is_none());
+        assert!(h.idle.slot.lock().await.is_none());
     }
 }

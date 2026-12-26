@@ -104,9 +104,20 @@ where
 #[derive(Default)]
 struct Plan {
     due: BTreeMap<(Instant, usize), Query>,
+    // Only revisits can populate this; each of the bounded slots can
+    // cross the boundary at most once, even on failure or zero TTL.
+    cooldowns: BTreeMap<(hickory_proto::rr::Name, u16, u16), Instant>,
 }
 
 impl Plan {
+    fn key(question: &Query) -> (hickory_proto::rr::Name, u16, u16) {
+        (
+            question.name().clone(),
+            u16::from(question.query_type()),
+            u16::from(question.query_class()),
+        )
+    }
+
     async fn lookup<Refresh, Exchange>(
         &mut self,
         refresh: &mut Refresh,
@@ -146,6 +157,7 @@ impl Plan {
 async fn cycle<S, Refresh, Exchange>(
     snapshot: S,
     mut refresh: Refresh,
+    mut plan: Plan,
     boundary: Instant,
 ) -> (Refresh, Plan)
 where
@@ -153,29 +165,50 @@ where
     Refresh: FnMut(Query) -> Exchange + Send,
     Exchange: Future<Output = Option<ResolvedAnswer>> + Send,
 {
-    let mut plan = Plan::default();
+    // Match only fresh snapshot members. Removing each match bounds the
+    // deferred scan independently of the new generation's TTL slot usage.
+    let mut cooldowns = std::mem::take(&mut plan.cooldowns);
+    let mut deferred = Vec::new();
     let mut after = None;
     loop {
         let page = match snapshot.page(after).await {
             Ok(page) => page,
             Err(_) => {
                 tracing::warn!("DNS popular prefetch page failed; retry next maintenance tick");
-                return (refresh, plan);
+                break;
             }
         };
         if page.is_empty() {
-            return (refresh, plan);
+            break;
         }
         after = page.last().map(S::cursor);
         for target in page {
-            let slot = plan.due.len();
-            plan.lookup(&mut refresh, S::question(target), slot, boundary)
-                .await;
+            let question = S::question(target);
+            let cooldown = if cooldowns.is_empty() {
+                None
+            } else {
+                cooldowns.remove(&Plan::key(&question))
+            };
+            if let Some(until) = cooldown.filter(|t| *t > Instant::now()) {
+                deferred.push((until, question));
+            } else {
+                let slot = plan.due.len();
+                plan.lookup(&mut refresh, question, slot, boundary).await;
+            }
             // Ready fake/cache futures must not monopolize the scheduler: the
             // bounded page is not an excuse to starve maintenance or shutdown.
             tokio::task::yield_now().await;
         }
     }
+    drop(snapshot);
+    deferred.sort_by_key(|(until, _)| *until);
+    for (until, question) in deferred {
+        tokio::time::sleep_until(until).await;
+        let slot = plan.due.len();
+        plan.lookup(&mut refresh, question, slot, boundary).await;
+        tokio::task::yield_now().await;
+    }
+    (refresh, plan)
 }
 
 async fn active_result<Refresh>(active: &mut Option<Pending<'_, Refresh>>) -> Refresh {
@@ -223,14 +256,12 @@ where
                     plan.due.clear();
                 }
             },
-            (refresh, completed_plan) = active_result(&mut active) => {
+            (refresh, mut plan) = active_result(&mut active) => {
                 active = None;
-                // A busy publication skips the cycle, not the expiry of its plan.
-                let plan = if active_boundary == boundary {
-                    completed_plan
-                } else {
-                    Plan::default()
-                };
+                // Expire stale deadlines, not the last exchange's cooldown.
+                if active_boundary != boundary {
+                    plan.due.clear();
+                }
                 idle = Some((refresh, plan));
                 continue;
             }
@@ -238,7 +269,12 @@ where
                 let (mut refresh, mut plan) = idle.take().unwrap();
                 let ((_, slot), question) = plan.due.pop_first().unwrap();
                 active = Some(Box::pin(async move {
+                    let key = Plan::key(&question);
                     plan.lookup(&mut refresh, question, slot, boundary).await;
+                    let until = Instant::now() + MIN_REVISIT_INTERVAL;
+                    if until > boundary {
+                        plan.cooldowns.insert(key, until);
+                    }
                     tokio::task::yield_now().await;
                     (refresh, plan)
                 }));
@@ -254,17 +290,18 @@ where
                 biased;
                 _ = shutdown.cancelled() => return Ok(()),
                 result = &mut publication => break result,
-                (refresh, _) = active_result(&mut active) => {
+                (refresh, mut plan) = active_result(&mut active) => {
                     active = None;
-                    idle = Some((refresh, Plan::default()));
+                    plan.due.clear();
+                    idle = Some((refresh, plan));
                 }
             }
         };
         match snapshot {
             Ok(snapshot) => {
-                if let Some((refresh, _)) = idle.take() {
+                if let Some((refresh, plan)) = idle.take() {
                     active_boundary = boundary;
-                    active = Some(Box::pin(cycle(snapshot, refresh, boundary)));
+                    active = Some(Box::pin(cycle(snapshot, refresh, plan, boundary)));
                 }
                 // Otherwise publication drops here: active snapshot + this
                 // temporary snapshot are at most two leases. No current-list
