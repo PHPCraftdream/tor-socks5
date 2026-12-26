@@ -4,6 +4,7 @@
 mod auth_tests;
 pub(crate) mod credentials;
 mod logs;
+mod manage;
 mod snapshot;
 mod tools;
 
@@ -45,14 +46,19 @@ pub(crate) struct Endpoint {
 
 pub(crate) async fn bind(
     cfg: Config,
+    config_path: std::path::PathBuf,
     status: watch::Receiver<ServerStatus>,
     metrics: watch::Receiver<Option<ServerMetrics>>,
 ) -> anyhow::Result<Endpoint> {
     anyhow::ensure!(cfg.mcp.enabled, "MCP listener is disabled");
     cfg.mcp.validate()?;
-    let layer = credentials::layer(&cfg)?;
+    let (layer, audit) = credentials::layer(&cfg)?;
     let listener = TcpListener::bind(cfg.mcp.listen).await?;
-    let service = signed_service(layer, tools::Tools::new(cfg, status, metrics));
+    let config_path = std::path::absolute(config_path)?;
+    let service = signed_service(
+        layer,
+        tools::Tools::new(cfg, status, metrics, config_path, audit),
+    );
     Ok(Endpoint { listener, service })
 }
 

@@ -20,6 +20,19 @@ fn fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
 }
 
 fn signed_fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
+    let (signed, signer) = signed_fixture_with(
+        admin,
+        std::path::PathBuf::new(),
+        Arc::new(manage::Audit::new(tempfile::tempfile().unwrap())),
+    );
+    (signed, signer)
+}
+
+fn signed_fixture_with(
+    admin: bool,
+    config_path: std::path::PathBuf,
+    audit: Arc<manage::Audit>,
+) -> (Service<Body>, InMemorySigner) {
     let signer = InMemorySigner::from_seed(&[1; 32]).unwrap();
     let registry = MemoryState::new();
     registry
@@ -39,10 +52,19 @@ fn signed_fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
         .native_tools(Some(Arc::new(Native::new(NativeOptions::default()))))
         .try_build()
         .unwrap();
-    let server = ServerSigningKey::from_seed(&[2; 32]).unwrap();
-    let layer = HandlerBuilder::new(Arc::new(verifier), server).build();
+    let layer = HandlerBuilder::new(
+        Arc::new(verifier),
+        ServerSigningKey::from_seed(&[2; 32]).unwrap(),
+    )
+    .build();
     let (_, status) = watch::channel(ServerStatus::Starting);
-    let tools = tools::Tools::new(Config::default(), status, watch::channel(None).1);
+    let tools = tools::Tools::new(
+        Config::default(),
+        status,
+        watch::channel(None).1,
+        config_path,
+        audit,
+    );
     (signed_service(layer, tools), signer)
 }
 
@@ -58,7 +80,11 @@ fn request(message: Value, signer: &InMemorySigner, nonce: u8) -> Request<Body> 
 }
 
 fn call(name: &str) -> Value {
-    json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":name,"arguments":{}}})
+    call_with(name, json!({}))
+}
+
+fn call_with(name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id":7, "method":"tools/call", "params":{"name":name,"arguments":arguments}})
 }
 
 async fn send(service: &Service<Body>, req: Request<Body>, expected: StatusCode) -> Value {
@@ -113,6 +139,194 @@ async fn only_registry_admin_can_read_sensitive_tools() {
         accepted["result"]["structuredContent"],
         snapshot::config(&Config::default())
     );
+}
+
+#[tokio::test]
+async fn non_admin_is_denied_every_management_tool() {
+    let (service, signer) = signed_fixture(false);
+    let management = [
+        "config_read",
+        "log_tail",
+        "log_search",
+        "user_list",
+        "user_add",
+        "user_remove",
+        "user_set_password",
+        "user_set_enabled",
+        "user_set_onion",
+        "user_set_clients",
+        "user_set_pool",
+        "onion_list",
+        "onion_add",
+        "onion_remove",
+        "onion_change",
+        "bridge_list",
+        "bridge_add",
+        "bridge_remove",
+        "bridge_settings_set",
+        "config_set",
+        "dns_overrides_set",
+        "mcp_settings_set",
+    ];
+    for (nonce, name) in management.iter().enumerate() {
+        let denied = send(
+            &service,
+            request(call(name), &signer, (nonce + 1) as u8),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], -32600, "tool {name}");
+        assert_eq!(denied["error"]["message"], "Administrator required");
+        assert!(denied.get("result").is_none());
+    }
+}
+
+#[tokio::test]
+async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
+    let config_dir = tempfile::tempdir().unwrap();
+    let config_path = config_dir.path().join("config.ktav");
+    std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();
+    let audit_dir = tempfile::tempdir().unwrap();
+    let audit_path = audit_dir.path().join("audit.jsonl");
+    let audit = Arc::new(manage::Audit::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(&audit_path)
+            .unwrap(),
+    ));
+    let (service, signer) = signed_fixture_with(true, config_path.clone(), audit);
+
+    let disabled = send(
+        &service,
+        request(
+            call_with("mcp_settings_set", json!({"enabled": false})),
+            &signer,
+            1,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(disabled["result"]["isError"], false);
+    assert_eq!(
+        disabled["result"]["structuredContent"]["restart_required"],
+        true
+    );
+
+    let stored = Config::load_with_override(Some(&config_path))
+        .unwrap()
+        .into_config();
+    assert!(!stored.mcp.enabled);
+
+    let lines = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["actor_kid"], signer.kid());
+    assert_eq!(events[0]["tool"], "mcp_settings_set");
+    assert_eq!(events[0]["phase"], "intent");
+    assert_eq!(events[0]["status"], "pending");
+    assert_eq!(events[1]["phase"], "outcome");
+    assert_eq!(events[1]["status"], "success");
+    for event in &events {
+        assert!(event.get("arguments").is_none());
+        let fields = event.as_object().unwrap();
+        assert_eq!(fields.len(), 5);
+        assert!(fields.contains_key("actor_kid"));
+        assert!(fields.contains_key("timestamp"));
+        assert!(fields.contains_key("tool"));
+        assert!(fields.contains_key("phase"));
+        assert!(fields.contains_key("status"));
+    }
+    let audited = std::fs::read(&audit_path).unwrap();
+
+    let secret = "s3cret-passphrase";
+    let denied = send(
+        &service,
+        request(
+            call_with(
+                "user_set_password",
+                json!({"name": "operator", "password": secret}),
+            ),
+            &signer,
+            2,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(denied["result"]["isError"], true);
+    let rendered = denied.to_string();
+    assert!(!rendered.contains(secret));
+    assert_eq!(std::fs::read(&audit_path).unwrap(), audited);
+
+    // A rejected mutation still audits intent and a failure outcome, and the
+    // configuration file stays byte-for-byte unchanged.
+    let config_before_rejection = std::fs::read(&config_path).unwrap();
+    let rejected = send(
+        &service,
+        request(
+            call_with(
+                "config_set",
+                json!({"key": "security.block_onion", "value": false}),
+            ),
+            &signer,
+            3,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    let lines = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2]["tool"], "config_set");
+    assert_eq!(events[2]["phase"], "intent");
+    assert_eq!(events[2]["status"], "pending");
+    assert_eq!(events[3]["phase"], "outcome");
+    assert_eq!(events[3]["status"], "failure");
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        config_before_rejection
+    );
+
+    // Regression for #744: when the audit sink is not writable, the mutation
+    // must be refused and the configuration file left byte-for-byte intact.
+    let second_dir = tempfile::tempdir().unwrap();
+    let second_config = second_dir.path().join("config.ktav");
+    let original_bytes = b"mcp.enabled: true\n".to_vec();
+    std::fs::write(&second_config, &original_bytes).unwrap();
+    let read_only = std::fs::File::open(&audit_path).unwrap();
+    let (second, signer) = signed_fixture_with(
+        true,
+        second_config.clone(),
+        Arc::new(manage::Audit::new(read_only)),
+    );
+    let refused = send(
+        &second,
+        request(
+            call_with("mcp_settings_set", json!({"enabled": false})),
+            &signer,
+            1,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(
+        refused["result"]["content"][0]["text"],
+        "Audit unavailable; configuration was not changed"
+    );
+    assert_eq!(
+        refused["result"]["structuredContent"]["restart_required"],
+        Value::Null
+    );
+    assert_eq!(std::fs::read(&second_config).unwrap(), original_bytes);
 }
 
 #[tokio::test]

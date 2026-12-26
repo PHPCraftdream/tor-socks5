@@ -10,7 +10,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{anyhow, ensure, Context, Result};
 use mcp_jack::encoding::encode_b64url;
 use mcp_jack::encryption::Encryption;
-use mcp_jack::server::audit::JsonlAuditSink;
 use mcp_jack::server::durable_admission::SharedDurableNonceStore;
 use mcp_jack::server::durable_store::DurableStoreOptions;
 use mcp_jack::server::http::{HandlerBuilder, JackLayer};
@@ -284,11 +283,14 @@ impl Drop for Epoch {
     }
 }
 
-pub(super) fn layer(cfg: &Config) -> Result<JackLayer> {
+pub(super) fn layer(cfg: &Config) -> Result<(JackLayer, Arc<super::manage::Audit>)> {
     layer_with_clock(cfg, now)
 }
 
-fn layer_with_clock(cfg: &Config, clock: fn() -> i64) -> Result<JackLayer> {
+fn layer_with_clock(
+    cfg: &Config,
+    clock: fn() -> i64,
+) -> Result<(JackLayer, Arc<super::manage::Audit>)> {
     let dir = directory(cfg, false)?;
     let key = read_key(&dir)?;
     let state_path = dir.join(STATE);
@@ -307,6 +309,7 @@ fn layer_with_clock(cfg: &Config, clock: fn() -> i64) -> Result<JackLayer> {
     }
     check_file(&audit_path)?;
     let audit = OpenOptions::new().append(true).open(audit_path)?;
+    let app_audit = Arc::new(super::manage::Audit::new(audit));
     let verifier = VerifierBuilder::new(&cfg.mcp.audience, state)
         .window_seconds(DEFAULT_WINDOW_SECONDS)
         .with_durable_nonces(Arc::clone(&epoch.0))
@@ -315,18 +318,21 @@ fn layer_with_clock(cfg: &Config, clock: fn() -> i64) -> Result<JackLayer> {
             clock()
         }))
         .native_tools(Some(Arc::new(Native::new(NativeOptions::default()))))
-        .audit(Some(Arc::new(JsonlAuditSink::new(audit))))
+        .audit(Some(app_audit.clone()))
         .try_build()?;
     let encryption = if cfg.mcp.encryption {
         Encryption::Required
     } else {
         Encryption::Off
     };
-    Ok(HandlerBuilder::new(Arc::new(verifier), key)
-        .encryption(encryption)
-        .max_body_bytes(BODY_LIMIT)
-        .max_response_bytes(BODY_LIMIT)
-        .build())
+    Ok((
+        HandlerBuilder::new(Arc::new(verifier), key)
+            .encryption(encryption)
+            .max_body_bytes(BODY_LIMIT)
+            .max_response_bytes(BODY_LIMIT)
+            .build(),
+        app_audit,
+    ))
 }
 
 #[cfg(test)]
@@ -416,7 +422,7 @@ mod tests {
         init(&cfg)?;
         let dir = cfg.mcp_dir();
         fs::remove_file(dir.join(INVITE))?;
-        let first = layer(&cfg)?;
+        let (first, _) = layer(&cfg)?;
         let other = tower::Layer::layer(&first, ());
         drop(first);
         assert!(layer(&cfg).is_err());
@@ -469,11 +475,11 @@ mod tests {
             .header("Jack-Auth", signed.header_value)
             .body(Full::new(Bytes::from(body)))?;
         let service = || -> Result<_> {
-            Ok(
-                layer_with_clock(&cfg, || TS)?.layer(service_fn(|_: Request<Full<Bytes>>| async {
+            Ok(layer_with_clock(&cfg, || TS)?.0.layer(service_fn(
+                |_: Request<Full<Bytes>>| async {
                     Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
-                })),
-            )
+                },
+            )))
         };
         let response = service()?.oneshot(req.clone()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -483,7 +489,7 @@ mod tests {
             .lookup_invite(&invite_id(&code)?)
             .context("no invite")?
             .is_used());
-        assert!(dir.join(AUDIT).metadata()?.len() > 0);
+        assert!(!std::fs::read(dir.join(AUDIT))?.is_empty());
         let replay = service()?.oneshot(req).await.unwrap();
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
         let bytes = replay.into_body().collect().await.unwrap().to_bytes();
