@@ -478,26 +478,31 @@ pub(super) async fn phase_launch_producers(
     // one returns to rotation; stopped by the same token as the other producers.
     let tunnel_source = tor.handle.clone();
     let pools = tor.pools.clone();
-    producer_owner.add(arti_wrapper::spawn_post_prober(
-        pools,
-        move || {
-            let handle = tunnel_source.clone();
-            async move { handle.tunnel().await }
-        },
-        producer_token.clone(),
-    ));
+    producer_owner.add_named(
+        "post-pool-prober",
+        arti_wrapper::spawn_post_prober(
+            pools,
+            move || {
+                let handle = tunnel_source.clone();
+                async move { handle.tunnel().await }
+            },
+            producer_token.clone(),
+        ),
+    );
     // Pre pool members are Tor clients of their own. Those of the global
     // pool start in the background, and quarantined ones are probed
     // directly; both stop with the other producers.
     if let Some(registry) = tor.registry.clone() {
-        producer_owner.add(super::pre_pool::spawn_prober(
-            registry.clone(),
-            producer_token.clone(),
-        ));
+        producer_owner.add_named(
+            "pre-pool-prober",
+            super::pre_pool::spawn_prober(registry.clone(), producer_token.clone()),
+        );
         if let Some(pool) = tor.global_pre.as_deref().filter(|pool| pool.len() > 1) {
             let members = pool.members().iter().map(crate::route::pre_endpoint);
             if let Some(start) = registry.start_background(members.collect()).await {
-                producer_owner.add(start);
+                // The monitor handle only signals completion of the finite
+                // background start; its normal `Ok(())` is not an anomaly.
+                producer_owner.add_finite_named("pre-pool-start", start);
             }
         }
     }
@@ -515,11 +520,14 @@ fn launch_registry_refresh(
         // The publication validator is installed immutably on the persistent
         // `AuthState` in `phase_validate`; the refresh worker only triggers
         // `reload_with_validation`, which runs the stored validator.
-        producer_owner.add(crate::user_registry_refresh::spawn(
-            auth.clone(),
-            Duration::from_secs(3),
-            producer_token.clone(),
-        ));
+        producer_owner.add_named(
+            "users-registry-refresh",
+            crate::user_registry_refresh::spawn(
+                auth.clone(),
+                Duration::from_secs(3),
+                producer_token.clone(),
+            ),
+        );
     }
 }
 
@@ -570,32 +578,35 @@ pub(super) async fn phase_dns(
         crate::api::DnsStartupPolicy::Background => (None, None),
     };
     let dns_tx = ctx.dns_tx.take().expect("one DNS producer");
-    producer_owner.add(tokio::spawn(async move {
-        // The inner per-call clone makes the future 'static: the closure
-        // owns its handle, and `tunnel()` snapshots the current slot so a
-        // watchdog rebuild is picked up on the next query.
-        let tunnel = move || {
-            let handle = producer_handle.clone();
-            async move { handle.tunnel().await }
-        };
-        let result = dns_server::server::run_with_listener_updates_and_options(
-            &dns_listen,
-            tunnel,
-            cache,
-            pool,
-            overrides,
-            cache_path,
-            dns_token,
-            dns_client_access,
-            dns_options,
-            dns_ready_tx,
-            Some(dns_tx),
-        )
-        .await;
-        if let Err(error) = result {
-            error!(%error, "dns server exited");
-        }
-    }));
+    producer_owner.add_named(
+        "dns-listener",
+        tokio::spawn(async move {
+            // The inner per-call clone makes the future 'static: the closure
+            // owns its handle, and `tunnel()` snapshots the current slot so a
+            // watchdog rebuild is picked up on the next query.
+            let tunnel = move || {
+                let handle = producer_handle.clone();
+                async move { handle.tunnel().await }
+            };
+            let result = dns_server::server::run_with_listener_updates_and_options(
+                &dns_listen,
+                tunnel,
+                cache,
+                pool,
+                overrides,
+                cache_path,
+                dns_token,
+                dns_client_access,
+                dns_options,
+                dns_ready_tx,
+                Some(dns_tx),
+            )
+            .await;
+            if let Err(error) = result {
+                error!(%error, "dns server exited");
+            }
+        }),
+    );
     if let Some(mut ready) = dns_ready_rx.take() {
         (ctx.set_stage)(crate::api::ServerStage::Bind);
         let mut shutdown = ctx.shutdown.as_mut();
@@ -633,13 +644,20 @@ pub(super) async fn phase_serve(
         .as_ref()
         .expect("metrics initialized")
         .counters();
-    producer_owner.add(tokio::spawn(
-        tor_socks5_runtime::conn_health::run_conn_health_logger(
-            conn_health.clone(),
-            ctx.cfg.conn_health,
-            producer_token.child_token(),
-        ),
+    // SRV-N10: the conn-health logger is finite when disabled (`enabled &&
+    // interval_secs != 0` arms it; otherwise the task returns at once), so
+    // only the armed variant is supervised as an infinite producer.
+    let conn_health_armed = ctx.cfg.conn_health.enabled && ctx.cfg.conn_health.interval_secs != 0;
+    let conn_health_handle = tokio::spawn(tor_socks5_runtime::conn_health::run_conn_health_logger(
+        conn_health.clone(),
+        ctx.cfg.conn_health,
+        producer_token.child_token(),
     ));
+    if conn_health_armed {
+        producer_owner.add_named("conn-health", conn_health_handle);
+    } else {
+        producer_owner.add_finite_named("conn-health", conn_health_handle);
+    }
 
     // Skip only local availability failures, visibly; fail fast if none bind
     // or an unexpected error occurs. Every successful listener shares admission.
@@ -716,7 +734,13 @@ pub(super) async fn phase_serve(
                     (ctx.on_ready)(listeners(&ctx.actual_addresses, &dns));
                 }
             }
-            _ = handler_reap.tick() => handlers.reap().await,
+            // SRV-N10: the reap tick also scans the producer set for tasks
+            // that ended on their own while serving (unexpected completion,
+            // panic) and logs them without restarting or stopping the server.
+            _ = handler_reap.tick() => {
+                handlers.reap().await;
+                producer_owner.supervise_once().await;
+            }
             _ = accept_loops.next(), if !accept_loops.is_empty() => {
                 ctx.accept_loop_exited = true;
                 warn!("accept loop exited unexpectedly");

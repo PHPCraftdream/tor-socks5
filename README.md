@@ -120,7 +120,10 @@ order, that answers a direct handshake check at startup (startup fails if none
 does; a pool of one member is used as it is). The other members' clients start
 in the background, a few at a time; a client that is still starting is passed
 over while another member is ready, and an account's own pool starts on its first
-use. A member is rotated away from only when the path through its pre proxy fails
+use. The background starts and on-demand alternate starts share a startup cap of
+three Tor clients at a time; the main client's bootstrap and the retries of
+already-starting clients run separately from that cap. A member is rotated away
+from only when the path through its pre proxy fails
 (the client cannot reach Tor or build circuits); errors of the exit, the target
 or a post proxy never rotate it. A quarantined member is probed directly with the
 proxy handshake and, once it answers, returns to rotation and its client retries
@@ -512,12 +515,16 @@ log.targets.arti_: warn
 ## stderr (default) | stdout | file
 log.output: stderr
 ## Path used when output: file (empty falls back to stderr)
+## When set, this file is the active log path: it rotates by size and six
+## numbered archive files are kept. See docs/guide/ops/logging.md.
 log.file:
 ## Colorize on a real terminal; forced off for file/pipe output
 log.ansi: true
 
 ## Stale-channel watchdog: rebuilds the Tor client when connects keep
 ## failing against channels left half-open by a silent network change.
+## While serving, the server logs unexpected exits or panics of background
+## producers; it does not automatically restart or stop them.
 watchdog.enabled: true
 ## Seconds between watchdog checks
 watchdog.check_interval_secs: 45

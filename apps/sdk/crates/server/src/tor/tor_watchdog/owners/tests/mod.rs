@@ -223,6 +223,179 @@ async fn background_start_builds_only_clients_that_are_not_started() {
 }
 
 #[tokio::test]
+async fn overlapping_background_starts_deduplicate_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&starts);
+    registry.bootstrap_hook = Some(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }));
+    let registry = Arc::new(registry);
+    let pres = vec![endpoint("first"), endpoint("second")];
+    let (first, second) = {
+        let (a, b) = (Arc::clone(&registry), Arc::clone(&registry));
+        tokio::join!(a.start_background(pres.clone()), b.start_background(pres))
+    };
+    // Both batch futures completed inside a single poll (every inner await
+    // was uncontended), so no spawned constructor has been driven yet.
+    let monitors = [first.as_ref(), second.as_ref()]
+        .into_iter()
+        .filter(|handle| handle.is_some())
+        .count();
+    assert_eq!(monitors, 1, "exactly one batch scheduled the endpoints");
+    for name in ["first", "second"] {
+        let entry = registry
+            .reserve(Some(endpoint(name)))
+            .await
+            .unwrap()
+            .unwrap();
+        let state = entry.state.lock().await;
+        assert!(state.scheduled, "{name} was scheduled exactly once");
+        assert!(
+            !state.attempted,
+            "{name} is not built before tasks are polled"
+        );
+    }
+    assert_eq!(
+        starts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no constructor ran before the schedule marks were observable"
+    );
+    for handle in [first, second].into_iter().flatten() {
+        handle.await.unwrap();
+    }
+    assert_eq!(
+        starts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "each endpoint is built exactly once across the overlapping batches"
+    );
+    assert!(registry.is_ready(&Some(endpoint("first"))).await);
+    assert!(registry.is_ready(&Some(endpoint("second"))).await);
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn background_start_limit_is_shared_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Counts hooks actually entered by blocking closures (not just spawned).
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counter, max, hook_entered) = (
+        Arc::clone(&in_flight),
+        Arc::clone(&max_in_flight),
+        Arc::clone(&entered),
+    );
+    registry.bootstrap_hook = Some(Arc::new(move || {
+        let mut gate = gate_rx.clone();
+        let (counter, max, hook_entered) = (
+            Arc::clone(&counter),
+            Arc::clone(&max),
+            Arc::clone(&hook_entered),
+        );
+        Box::pin(async move {
+            hook_entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let now = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            max.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            while !*gate.borrow_and_update() {
+                if gate.changed().await.is_err() {
+                    break;
+                }
+            }
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    }));
+    // Registry-wide counter incremented exactly at constructor spawn.
+    let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    registry.test_spawn_counter = Some(Arc::clone(&spawned));
+    let registry = Arc::new(registry);
+    let names = ["a1", "a2", "a3", "b1", "b2", "b3"];
+    let mut entries = Vec::new();
+    for name in names {
+        entries.push(
+            registry
+                .reserve(Some(endpoint(name)))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let (done_a, done_b) = {
+        let (a, b) = (Arc::clone(&registry), Arc::clone(&registry));
+        let batch_a: Vec<_> = names[..3].iter().map(|name| endpoint(name)).collect();
+        let batch_b: Vec<_> = names[3..].iter().map(|name| endpoint(name)).collect();
+        tokio::join!(a.start_background(batch_a), b.start_background(batch_b))
+    };
+    // Park every constructor before releasing any, deterministically. All
+    // six entry locks held means each select_inner branch was polled (each
+    // holds its entry lock while running: in the hook or waiting for a
+    // shared permit); with the shared semaphore exactly three constructors
+    // have spawned at that point — a removed or per-batch semaphore lets
+    // all six spawn, failing this check before the gate opens. Bounded so a
+    // regression cannot hang the test.
+    let park = tokio::time::timeout_at(Instant::now() + Duration::from_secs(10), async {
+        loop {
+            let mut all_held = true;
+            for entry in &entries {
+                let Ok(uncontended) = entry.state.try_lock() else {
+                    continue;
+                };
+                drop(uncontended);
+                all_held = false;
+            }
+            if all_held && entered.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        park.is_ok(),
+        "constructors park before the gate opens: locks held, 3 hooks entered"
+    );
+    assert_eq!(
+        spawned.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "only START_CONCURRENCY constructors spawn while the rest wait for permits"
+    );
+    // All six constructors are parked; release them together so the parked
+    // three and the permit-waiting three still contend for one shared limit
+    // (a per-batch limit would run 6).
+    gate_tx.send(true).ok();
+    for handle in [done_a, done_b].into_iter().flatten() {
+        handle.await.unwrap();
+    }
+    assert_eq!(
+        spawned.load(std::sync::atomic::Ordering::SeqCst),
+        6,
+        "all six endpoints spawned exactly one constructor"
+    );
+    assert_eq!(
+        max_in_flight.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "overlapping batches together start at most START_CONCURRENCY clients"
+    );
+    for name in names {
+        assert!(
+            registry.is_ready(&Some(endpoint(name))).await,
+            "{name} ready"
+        );
+    }
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn reservation_distinguishes_credentials_and_global_from_direct() {
     let dir = tempfile::tempdir().unwrap();
     let registry = registry(dir.path());

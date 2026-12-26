@@ -6,7 +6,8 @@
 //! layer into its own registry (e.g. together with
 //! `arti_observability::observation_layer`).
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 
 use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
 
@@ -106,11 +107,11 @@ fn make_writer(log: &LogConfig) -> (NonBlocking, WorkerGuard, bool) {
                 let ansi = resolve_ansi(log.ansi, LogOutput::Stderr, stdout_tty, stderr_tty);
                 return (nb, guard, ansi);
             }
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log.file)
-            {
+            match RotatingLogFile::open(
+                PathBuf::from(&log.file),
+                LOG_ROTATE_THRESHOLD,
+                LOG_ROTATE_ARCHIVES,
+            ) {
                 Ok(file) => {
                     let (nb, guard) = tracing_appender::non_blocking(file);
                     // Real file output: colour is always off.
@@ -129,6 +130,233 @@ fn make_writer(log: &LogConfig) -> (NonBlocking, WorkerGuard, bool) {
                 }
             }
         }
+    }
+}
+
+/// Soft per-record size threshold at which the active log rotates. Fixed on
+/// purpose (bounds disk for a high-volume single day while keeping the active
+/// name stable); not configurable.
+const LOG_ROTATE_THRESHOLD: u64 = 10 * 1024 * 1024;
+
+/// Retained archives: `<log.file>.1` (newest) … `<log.file>.N` (oldest), so
+/// at most N + 1 files per configured path. The shift deletes nothing:
+/// `std::fs::rename` replaces an existing regular-file destination on Unix
+/// and Windows alike (MoveFileEx with MOVEFILE_REPLACE_EXISTING), so the
+/// oldest slot is overwritten in place. Nothing outside `<log.file>.N`,
+/// `1..=N` is ever touched.
+const LOG_ROTATE_ARCHIVES: u32 = 6;
+
+/// Append-only log file with size-based rotation, the inner writer of the
+/// tracing `non_blocking` sink. The active file always keeps the configured
+/// `log.file` name, so tail/search tooling (and the MCP tools, which open
+/// exactly this path) keep working. Assumed to have a **single writer** (one
+/// process, the non-blocking worker thread); no cross-process coordination,
+/// and records are not atomic to external readers.
+///
+/// On rotation failure the write errors (the worker then drops the record —
+/// disk stays bounded, never silently unbounded) and the failure is reported
+/// once per failure streak on stderr (best-effort, panic-free). Every write
+/// retries the pending rotation, resuming at `next_archive`, so already-moved
+/// archives are never re-aged and transient causes recover automatically.
+struct RotatingLogFile {
+    path: PathBuf,
+    max_archives: u32,
+    threshold: u64,
+    /// Active handle, taken (`None`) while rotating: the owned file is closed
+    /// before any rename (Windows refuses to rename an open file).
+    file: Option<std::fs::File>,
+    /// Bytes in the active file, seeded from its real metadata and advanced
+    /// per write (saturating); avoids a `stat` per record.
+    written: u64,
+    /// Rotation progress: the destination slot of the *next* shift step.
+    /// `None` = idle (no rotation pending); `Some(max_archives)` = a fresh
+    /// shift starting (`.{N-1}` → `.{N}` next, N = 6); `Some(1)` = shift done,
+    /// active → `.1` pending; `Some(0)` = renames done, only the fresh active
+    /// reopen remains. Set when a rotation starts, advanced past each
+    /// finished step, and cleared **only** after a successful reopen — so a
+    /// retry never skips or redoes completed work, and a completed rotation
+    /// never leaves a stale pending state (which would make later rotations
+    /// no-op and silently reset the size counter).
+    next_archive: Option<u32>,
+    streak_reported: bool,
+}
+
+impl RotatingLogFile {
+    fn open(path: PathBuf, threshold: u64, max_archives: u32) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        // Seed from the real size: an already-huge legacy log rotates on the
+        // next write instead of growing unbounded.
+        let written = file.metadata()?.len();
+        Ok(Self {
+            path,
+            max_archives,
+            threshold,
+            file: Some(file),
+            written,
+            next_archive: None,
+            streak_reported: false,
+        })
+    }
+
+    fn archive_path(&self, n: u32) -> PathBuf {
+        // Built from the configured path's OsStr: no lossy round-trip.
+        let mut p = self.path.clone().into_os_string();
+        p.push(format!(".{n}"));
+        PathBuf::from(p)
+    }
+
+    /// Report the start of a failure streak on stderr, best-effort and
+    /// panic-free (a closed stderr must not abort the worker thread).
+    fn report_failure(&mut self, e: &std::io::Error) {
+        if !self.streak_reported {
+            self.streak_reported = true;
+            let msg =
+                format!("log rotation failed: {e} — dropping log records until it succeeds\n");
+            let _ = std::io::stderr().write_all(msg.as_bytes());
+            let _ = std::io::stderr().flush();
+        }
+    }
+
+    /// Prevalidate an archive *source* slot (before any renames run): it must
+    /// be absent or a regular file (checked via `symlink_metadata`, so a
+    /// symlink to elsewhere is also refused). Anything else fails the
+    /// rotation instead of being deleted or renamed over.
+    fn regular_or_absent(&self, n: u32) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(self.archive_path(n)) {
+            Ok(m) if m.is_file() => Ok(true),
+            Ok(_) => Err(std::io::Error::other(format!(
+                "archive slot {:?} is not a regular file; refusing to rotate",
+                self.archive_path(n)
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Like [`Self::regular_or_absent`], for a rename *destination*: rename
+    /// replaces an existing regular file, but fails obscurely on anything
+    /// else, so validate it up front to match the documented behaviour.
+    fn destination_replacable(&self, n: u32) -> std::io::Result<()> {
+        match std::fs::symlink_metadata(self.archive_path(n)) {
+            Ok(m) if m.is_file() => Ok(()),
+            Ok(_) => Err(std::io::Error::other(format!(
+                "archive destination {:?} is not a regular file; refusing to rotate",
+                self.archive_path(n)
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Resume (and finish) the pending rotation, starting at `next_archive`.
+    /// Missing slots are skipped (a young log has no `.6` yet); each step
+    /// advances `next_archive` as soon as it succeeds, so a failure never
+    /// discards or redoes completed work, and the pending state is cleared
+    /// only after the fresh active file is open.
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let mut slot = match self.next_archive {
+            Some(slot) => slot,
+            None => return Ok(()), // nothing pending: keep the writer open
+        };
+        // The owned handle must be closed before any rename (Windows).
+        drop(self.file.take());
+        while slot > 1 {
+            let n = slot - 1;
+            if self.regular_or_absent(n)? {
+                self.destination_replacable(slot)?;
+                std::fs::rename(self.archive_path(n), self.archive_path(slot))?;
+            }
+            slot -= 1;
+            self.next_archive = Some(slot);
+        }
+        if slot == 1 {
+            self.destination_replacable(1)?;
+            std::fs::rename(&self.path, self.archive_path(1))?;
+            self.next_archive = Some(0);
+        }
+        // Fresh active file: the normal end of a rotation, and the recovery
+        // path when a previous run renamed the active file but failed to
+        // reopen (create re-materialises the stable active path).
+        self.file = Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.path)?,
+        );
+        self.written = 0;
+        self.next_archive = None;
+        self.streak_reported = false;
+        Ok(())
+    }
+
+    /// Rotate only when needed: an already-pending rotation is always
+    /// resumed; otherwise a fresh rotation starts *only* if `incoming` would
+    /// push the active file past the threshold — one decision, per record.
+    fn rotate_if_full(&mut self, incoming: u64) -> std::io::Result<()> {
+        if self.next_archive.is_none()
+            && !(self.written > 0 && self.written.saturating_add(incoming) > self.threshold)
+        {
+            return Ok(());
+        }
+        if self.next_archive.is_none() {
+            self.next_archive = Some(self.max_archives);
+        }
+        if let Err(e) = self.rotate() {
+            self.report_failure(&e);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Re-derive the size counter from the file's real metadata; used after a
+    /// failed (possibly short) write, where the counted size would drift.
+    fn refresh_written(&mut self) {
+        if let Some(f) = self.file.as_ref() {
+            if let Ok(m) = f.metadata() {
+                self.written = m.len();
+            }
+        }
+    }
+
+    fn handle(&mut self) -> std::io::Result<&mut std::fs::File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("log file handle unavailable"))
+    }
+}
+
+impl Write for RotatingLogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.rotate_if_full(buf.len() as u64)?;
+        let n = self.handle()?.write(buf)?;
+        self.written = self.written.saturating_add(n as u64);
+        Ok(n)
+    }
+
+    /// One rotation decision per record: the whole record lands in a single
+    /// file even if the underlying write is short. The default `write_all`
+    /// would call [`Write::write`] per chunk and could rotate mid-record,
+    /// splitting one record across the active file and an archive.
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.rotate_if_full(buf.len() as u64)?;
+        match self.handle()?.write_all(buf) {
+            Ok(()) => {}
+            Err(e) => {
+                // Short/partial write: re-sync the counter with reality so
+                // the next rotation decision uses the true size.
+                self.refresh_written();
+                return Err(e);
+            }
+        }
+        self.written = self.written.saturating_add(buf.len() as u64);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.handle()?.flush()
     }
 }
 
@@ -355,5 +583,202 @@ mod tests {
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.contains("probe info"));
         assert!(!written.contains("probe debug"));
+    }
+
+    // --- RotatingLogFile (SRV-N6) -----------------------------------------
+    //
+    // Deterministic, wall-clock-free tests of the *production* writer at a
+    // tiny injected threshold: real bytes, real renames, real deletion.
+
+    /// A record large enough to cross the threshold on its own after the
+    /// first write (`written > 0` guard).
+    fn record(tag: char, len: usize) -> Vec<u8> {
+        let mut v = vec![b'x'; len.saturating_sub(2)];
+        v.insert(0, b'<');
+        v.insert(1, tag as u8);
+        v.push(b'>');
+        v
+    }
+
+    #[test]
+    fn rotates_shifts_window_and_keeps_active_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tor-socks5.log");
+        let threshold = 100u64;
+        let mut w = RotatingLogFile::open(log.clone(), threshold, 6).unwrap();
+
+        // 11 records × ~100 B: ten rotations, so the oldest archives are
+        // evicted and only .1..=.6 survive.
+        for i in 0..11u8 {
+            let r = record((b'A' + i) as char, 100);
+            w.write_all(&r).unwrap();
+            w.flush().unwrap();
+        }
+        drop(w);
+
+        // Active name is stable and holds the *newest* record.
+        let active = std::fs::read(&log).unwrap();
+        assert_eq!(active, record('K', 100));
+
+        // Most-recent-first window: .N-1 one record older than .N.
+        let tags = [b'J', b'I', b'H', b'G', b'F', b'E']; // .1 .. .6
+        for (idx, &expected_tag) in tags.iter().enumerate() {
+            let n = (idx + 1) as u32;
+            let p = dir.path().join(format!("tor-socks5.log.{n}"));
+            let bytes = std::fs::read(&p).unwrap();
+            assert_eq!(bytes, record(expected_tag as char, 100), "slot {n}");
+        }
+
+        // Evicted: everything older than slot 6 must be gone.
+        for tag in b'A'..b'E' {
+            let p = dir
+                .path()
+                .join(format!("tor-socks5.log.{}", 6 + (tag - b'A') + 1));
+            assert!(!p.exists(), "evicted archive {p:?} must not exist");
+        }
+    }
+
+    #[test]
+    fn appends_to_existing_log_and_format_survives_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tor-socks5.log");
+
+        // Simulate a pre-existing log written by an older build (plain
+        // append, no rotation): it must stay readable and be carried
+        // verbatim into the first archive.
+        let existing = b"2026-12-25T00:00:00Z INFO existing line one\n\
+                         2026-12-25T00:00:01Z WARN existing line two\n";
+        std::fs::write(&log, existing).unwrap();
+
+        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
+        w.write_all(&record('A', 100)).unwrap();
+        w.flush().unwrap();
+        w.write_all(&record('B', 100)).unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        // The original bytes moved intact (and alone) into slot 2 — the
+        // active file was renamed before the first new record was written,
+        // so the archive holds exactly the legacy content, no duplicates.
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.2")).unwrap(),
+            existing
+        );
+
+        // Active and slot 1 hold only the newest records, byte-exact.
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.1")).unwrap(),
+            record('A', 100)
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
+    }
+
+    #[test]
+    fn active_rename_failure_reports_no_reaging_and_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tor-socks5.log");
+        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
+        w.write_all(&record('A', 100)).unwrap();
+        w.flush().unwrap();
+
+        // Preseed a regular archive and stage the writer at the progress
+        // point where the window shift is done and only the active -> .1
+        // rename remains (white-box: `next_archive == Some(1)`).
+        std::fs::write(dir.path().join("tor-socks5.log.2"), b"marker-2").unwrap();
+        std::fs::write(dir.path().join("tor-socks5.log.3"), b"marker-3").unwrap();
+        w.next_archive = Some(1);
+
+        // A directory occupying slot .1 makes that rename fail on every
+        // platform.
+        std::fs::create_dir(dir.path().join("tor-socks5.log.1")).unwrap();
+
+        // The write fails → the non-blocking worker drops the record; the
+        // writer never silently appends without bound.
+        assert!(w.write_all(&record('B', 100)).is_err());
+
+        // Nothing moved on failure: the active file is untouched and the
+        // preseeded archives were not re-aged (no .4 appeared, markers stay
+        // at their slots).
+        assert_eq!(std::fs::read(&log).unwrap(), record('A', 100));
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.2")).unwrap(),
+            b"marker-2"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.3")).unwrap(),
+            b"marker-3"
+        );
+        assert!(!dir.path().join("tor-socks5.log.4").exists());
+
+        // Remove the obstacle: the retry finishes the *pending* rename only
+        // — no shift re-run, markers stay put — and recovers.
+        std::fs::remove_dir(dir.path().join("tor-socks5.log.1")).unwrap();
+        w.write_all(&record('B', 100)).unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.1")).unwrap(),
+            record('A', 100)
+        );
+        assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.2")).unwrap(),
+            b"marker-2"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.3")).unwrap(),
+            b"marker-3"
+        );
+        assert!(!dir.path().join("tor-socks5.log.4").exists());
+    }
+
+    #[test]
+    fn nonregular_archive_slot_stops_shift_with_progress_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tor-socks5.log");
+        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
+        w.write_all(&record('A', 100)).unwrap();
+        w.flush().unwrap();
+
+        // A directory at a *source* slot stops the shift there — earlier
+        // steps keep their progress, later ones never run.
+        std::fs::create_dir(dir.path().join("tor-socks5.log.2")).unwrap();
+        std::fs::write(dir.path().join("tor-socks5.log.3"), b"marker-3").unwrap();
+        assert!(w.write_all(&record('B', 100)).is_err());
+        // The active file was not touched, the marker was shifted exactly
+        // one step (.3 -> .4) and everything else is unchanged.
+        assert_eq!(std::fs::read(&log).unwrap(), record('A', 100));
+        assert!(dir.path().join("tor-socks5.log.2").is_dir());
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.4")).unwrap(),
+            b"marker-3"
+        );
+        assert!(!dir.path().join("tor-socks5.log.1").exists());
+        assert!(!dir.path().join("tor-socks5.log.5").exists());
+    }
+
+    #[test]
+    fn young_log_rotates_without_missing_archive_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("tor-socks5.log");
+        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
+
+        // A single rotation on a log with no archives yet exercises the
+        // expected-NotFound path for every missing slot.
+        w.write_all(&record('A', 100)).unwrap();
+        w.flush().unwrap();
+        w.write_all(&record('B', 100)).unwrap();
+        w.flush().unwrap();
+        drop(w);
+
+        assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
+        assert_eq!(
+            std::fs::read(dir.path().join("tor-socks5.log.1")).unwrap(),
+            record('A', 100)
+        );
+        for n in 2..=6u32 {
+            assert!(!dir.path().join(format!("tor-socks5.log.{n}")).exists());
+        }
     }
 }

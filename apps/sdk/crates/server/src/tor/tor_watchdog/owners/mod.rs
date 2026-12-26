@@ -26,6 +26,9 @@ const CAPACITY: usize = MAX_OWNERS + 1;
 pub(super) const SETUP_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Clients started at the same time when a pool is brought up in the background.
+/// The permits of one semaphore are shared by every background batch of the
+/// registry, so overlapping batches (per-connection and startup) together
+/// start at most `START_CONCURRENCY` clients.
 const START_CONCURRENCY: usize = 3;
 
 struct Entry {
@@ -59,6 +62,11 @@ struct EntryState {
     slot: Option<usize>,
     tunnel: Option<TorTunnel>,
     attempted: bool,
+    /// Set when a background start batch has scheduled this endpoint, so a
+    /// concurrent batch does not schedule it twice. Checked and set under the
+    /// entry lock, unlike `attempted` (which is set only when the constructor
+    /// actually starts).
+    scheduled: bool,
     failed: bool,
 }
 
@@ -68,8 +76,9 @@ struct State {
     /// Revive retries are owned here until close joins them. At most one
     /// unfinished retry is retained per owner endpoint.
     revivals: Vec<(Socks5PreEndpoint, Option<JoinHandle<()>>)>,
-    /// Background start tasks; joined on close like the revivals.
-    backgrounds: Vec<Option<JoinHandle<()>>>,
+    /// Background start tasks; each slot keeps its handle stored until a
+    /// close joins it (slots survive a cancelled close for a later attempt).
+    backgrounds: Vec<Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>>,
 }
 
 #[cfg(test)]
@@ -92,8 +101,14 @@ pub(super) struct OwnerRegistry {
     close_failed: std::sync::atomic::AtomicBool,
     /// Rotation state of the pre pools in use; owners are its members' clients.
     pre_scopes: route_pool::ScopeMap,
+    /// Shared limit of concurrent alternate-client constructor starts across
+    /// batches and first-use traffic (not the main client or revivals).
+    start_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     storage_quarantine: Arc<std::sync::Mutex<Vec<std::fs::File>>>,
+    /// Test seam: incremented exactly at alternate constructor spawn.
+    #[cfg(test)]
+    test_spawn_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     bootstrap_hook: Option<BootstrapHook>,
     #[cfg(test)]
@@ -129,10 +144,13 @@ impl OwnerRegistry {
                 backgrounds: Vec::new(),
             }),
             cancel: CancellationToken::new(),
+            start_permits: Arc::new(tokio::sync::Semaphore::new(START_CONCURRENCY)),
             close_failed: std::sync::atomic::AtomicBool::new(false),
             pre_scopes: route_pool::ScopeMap::new(),
             #[cfg(test)]
             storage_quarantine: Arc::new(std::sync::Mutex::new(Vec::new())),
+            #[cfg(test)]
+            test_spawn_counter: None,
             #[cfg(test)]
             bootstrap_hook: None,
             #[cfg(test)]
@@ -179,18 +197,38 @@ impl OwnerRegistry {
     }
 
     /// Starts the clients of `pres` in the background, a few at a time, and
-    /// returns the task doing it. Endpoints whose client was already started,
-    /// or that no client is needed for, are skipped; if nothing is left there
-    /// is no task. Endpoints beyond the capacity stay unavailable.
+    /// Returns the task doing it. Scheduling is atomic: endpoints already
+    /// started or scheduled by a concurrent batch are skipped, so each
+    /// endpoint is built once even when two callers overlap. The shared
+    /// permit limit spans every alternate constructor of the registry —
+    /// background batches and first-use (`select_endpoint`) traffic alike;
+    /// it is taken where the constructor actually spawns and lives until the
+    /// constructor finishes. The main client and revivals are not limited by
+    /// it. If nothing is left to start there is no task. Endpoints beyond
+    /// the capacity stay unavailable.
     pub(super) async fn start_background(
         self: &Arc<Self>,
         pres: Vec<Socks5PreEndpoint>,
     ) -> Option<JoinHandle<()>> {
-        let mut fresh = Vec::new();
+        let mut reserved = Vec::new();
         for pre in pres {
             if let Ok(Some(entry)) = self.reserve(Some(pre.clone())).await {
-                if entry.state.try_lock().is_ok_and(|state| !state.attempted) {
-                    fresh.push(pre);
+                reserved.push(entry);
+            }
+        }
+        // One non-await region: schedule marks, task spawn and retention
+        // commit together, so cancelling the caller between them cannot
+        // strand scheduled-but-unstarted entries.
+        let mut state = self.state.lock().await;
+        if state.closed {
+            return None;
+        }
+        let mut fresh = Vec::new();
+        for entry in reserved {
+            if let Ok(mut entry_state) = entry.state.try_lock() {
+                if !entry_state.attempted && !entry_state.scheduled {
+                    entry_state.scheduled = true;
+                    fresh.push(entry.pre.clone().expect("owner entry has an endpoint"));
                 }
             }
         }
@@ -217,16 +255,8 @@ impl OwnerRegistry {
         let handle = tokio::spawn(async move {
             let _ = done_rx.await;
         });
-        {
-            let mut state = self.state.lock().await;
-            if state.closed {
-                drop(state);
-                task.abort();
-                handle.abort();
-                return None;
-            }
-            state.backgrounds.push(Some(task));
-        }
+        let slot = Arc::new(tokio::sync::Mutex::new(Some(task)));
+        state.backgrounds.push(slot);
         Some(handle)
     }
 
@@ -359,6 +389,7 @@ impl OwnerRegistry {
                         teardown: None,
                         tunnel: None,
                         attempted: false,
+                        scheduled: false,
                         failed: false,
                     }),
                 });
@@ -402,8 +433,31 @@ impl OwnerRegistry {
             let bootstrap_hook = self.bootstrap_hook.clone();
             #[cfg(test)]
             let quarantine = Arc::clone(&self.storage_quarantine);
+            // The registry-wide start limit is taken at the actual constructor
+            // spawn, so lazy first-use starts share the same cap as background
+            // batches; the permit moves into the blocking closure and is
+            // released only when the constructor finishes, so a cancelled
+            // caller cannot free capacity early. The main client and revivals
+            // do not consume permits. Waiting here holds this entry's lock,
+            // which merely serializes selections of the same endpoint.
+            let permit = self
+                .start_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow!("start limit semaphore closed"))?;
+            if self.cancel.is_cancelled() {
+                bail!("registry is closed");
+            }
             state.attempted = true;
+            #[cfg(test)]
+            if let Some(counter) = &self.test_spawn_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             state.constructing = Some(tokio::task::spawn_blocking(move || {
+                // Held until the constructor completes (success, failure or
+                // cancellation); released when this closure returns.
+                let _permit = permit;
                 // Системный вызов нельзя прервать, пока он выполняется.
                 let _guard = runtime.enter();
                 let deadline = Instant::now() + SETUP_DEADLINE;
@@ -544,7 +598,7 @@ impl OwnerRegistry {
     // Блокирующий вызов ОС может не завершиться: конечный срок закрытия не гарантируется.
     pub(super) async fn close(&self) -> Result<()> {
         self.begin_close();
-        let entries = {
+        let (entries, slots) = {
             let mut state = self.state.lock().await;
             state.closed = true;
             // Keep handles in the registry while awaiting them: cancellation
@@ -560,23 +614,25 @@ impl OwnerRegistry {
                 }
             }
             state.revivals.clear();
-            // Same retention pattern as revivals: join finished background
-            // starts, keep the rest for a later close attempt.
-            for handle in &mut state.backgrounds {
-                if let Some(task) = handle.as_mut() {
-                    if task.is_finished() {
-                        let result = task.await;
-                        *handle = None;
-                        if result.is_err() {
-                            self.close_failed
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
+            // Slots are cloned (handles stay stored in the registry) and
+            // joined after this lock is released: cancelled batches may still
+            // need the registry lock to finish their in-flight selection. A
+            // close cancelled mid-await drops only the guard — the handle
+            // stays in its slot for a later close attempt.
+            let slots = state.backgrounds.clone();
+            (state.entries.clone(), slots)
+        };
+        for slot in &slots {
+            let mut slot = slot.lock().await;
+            if let Some(task) = slot.as_mut() {
+                let result = task.await;
+                *slot = None;
+                if result.is_err() {
+                    self.close_failed
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            state.backgrounds.retain(Option::is_some);
-            state.entries.clone()
-        };
+        }
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut pending = FuturesUnordered::new();
         for entry in entries {
