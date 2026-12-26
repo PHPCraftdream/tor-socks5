@@ -38,6 +38,8 @@ use std::time::Duration;
 use bridge_line::BridgeLine;
 use time::OffsetDateTime;
 
+mod downloaded;
+pub use downloaded::DownloadedBridges;
 mod observe;
 mod persistence;
 mod stats;
@@ -253,6 +255,8 @@ fn key_of(b: &BridgeLine) -> Key {
 pub struct BridgeStore {
     path: PathBuf,
     entries: BTreeMap<Key, Entry>,
+    // Evicted confirmations are not health entries, even after re-probing.
+    confirmation_history: BTreeMap<Key, BridgeLine>,
 }
 
 impl BridgeStore {

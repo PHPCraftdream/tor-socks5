@@ -260,6 +260,49 @@ async fn idle_circuit_handlers_expire_and_reclaim_all_sixteen_slots() {
     assert!(handlers.is_empty());
 }
 
+/// Unlike the join-only baseline above, this observes one production
+/// `serve_stream_requests` future directly: its request stream neither EOFs
+/// nor is cancelled, yet the future must drop the stream at the fixed idle
+/// deadline across unrelated wakes.
+#[tokio::test(start_paused = true)]
+async fn an_idle_serving_future_drops_its_request_stream_at_the_fixed_deadline() {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<()>(1);
+    // Never yields: the serving future parks on `requests.next()` forever
+    // while `sender` stays open, so any teardown proves the idle branch ran.
+    let requests = futures::stream::poll_fn(move |_cx| {
+        let _ = &receiver;
+        std::task::Poll::Pending::<Option<StreamRequest>>
+    });
+    let mut serving = std::pin::pin!(serve_stream_requests(
+        requests,
+        Arc::new(HashMap::new()),
+        Arc::new(Semaphore::new(1)),
+        Arc::new(Semaphore::new(1)),
+        Arc::new(std::sync::Mutex::new(None)),
+        CancellationToken::new(),
+        None,
+    ));
+    assert!(!sender.is_closed(), "stream is held before the deadline");
+    assert!(futures::poll!(&mut serving).is_pending());
+
+    // Unrelated wakes one second short of the deadline must not end it.
+    tokio::time::advance(Duration::from_secs(300) - Duration::from_secs(1)).await;
+    assert!(futures::poll!(&mut serving).is_pending());
+    assert!(
+        !sender.is_closed(),
+        "stream is held just before the deadline"
+    );
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_secs(2), &mut serving)
+        .await
+        .expect("idle serving future completes at the 300-second deadline");
+    assert!(
+        sender.is_closed(),
+        "dropped the request stream receiver at teardown"
+    );
+}
+
 // StreamRequest cannot be constructed outside arti, so the permit
 // ordering is exercised through `acquire_stream_permits` directly.
 // Deterministic: paused clock, explicit `advance`, sync `try_recv`.

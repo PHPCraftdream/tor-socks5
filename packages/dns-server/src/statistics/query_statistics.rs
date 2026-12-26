@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use hickory_proto::op::Query;
@@ -27,6 +28,9 @@ mod tests;
 
 const INGRESS_CAPACITY: usize = 4096;
 const BATCH_CAPACITY: usize = 256;
+/// Monotonic flush delay for a partial batch: events are saved either when
+/// BATCH_CAPACITY is reached or BATCH_DELAY elapses since the first event.
+const BATCH_DELAY: Duration = Duration::from_secs(4);
 const WINDOW_SECONDS: i64 = 2_592_000;
 const PAGE_SIZE: usize = 128;
 
@@ -305,18 +309,116 @@ impl PopularSnapshot {
     }
 }
 
+// None reserves a live path; Some retains its cancelled owner's work.
+static WRITERS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, Option<Pending>>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+enum Pending {
+    Running(oneshot::Receiver<Result<()>>, JoinHandle<()>),
+    Joining(tokio::task::JoinHandle<Result<()>>),
+}
+
+struct Reservation {
+    path: PathBuf,
+    pending: Option<Pending>,
+}
+
+impl Reservation {
+    fn claim(path: PathBuf) -> Result<Self> {
+        use std::collections::hash_map::Entry;
+        let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = match writers.entry(path.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(None);
+                None
+            }
+            Entry::Occupied(mut entry) => Some(
+                entry
+                    .get_mut()
+                    .take()
+                    .ok_or_else(|| anyhow!("statistics writer already active or recovering"))?,
+            ),
+        };
+        Ok(Self { path, pending })
+    }
+
+    // Borrow both awaits. Cancellation between done and native exit must
+    // retain the blocking task too, without occupying a pool slot while idle.
+    async fn join(&mut self) -> Result<()> {
+        if let Some(Pending::Running(done, _)) = &mut self.pending {
+            let result = done.await;
+            let Some(Pending::Running(_, thread)) = self.pending.take() else {
+                unreachable!()
+            };
+            self.pending = Some(Pending::Joining(tokio::task::spawn_blocking(move || {
+                thread
+                    .join()
+                    .map_err(|_| anyhow!("statistics thread panicked"))?;
+                result.map_err(|_| anyhow!("statistics thread lost completion"))?
+            })));
+        }
+        let Some(Pending::Joining(task)) = &mut self.pending else {
+            return Ok(());
+        };
+        let result = task.await;
+        self.pending = None;
+        result?
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pending.is_some() {
+            writers.insert(self.path.clone(), self.pending.take());
+        } else {
+            writers.remove(&self.path);
+        }
+    }
+}
+
 #[must_use = "call shutdown().await to flush accepted statistics and join the thread"]
 pub(crate) struct StatisticsWorker {
     tx: mpsc::Sender<Command>,
     health: Arc<Health>,
-    done: Option<oneshot::Receiver<Result<()>>>,
-    thread: Option<JoinHandle<()>>,
+    owner: Reservation,
 }
 
 impl StatisticsWorker {
-    /// cancel-safe: NO — once started, open owns a live thread. Cancellation
-    /// drops the worker guard, signalling close-and-drain (without awaiting it).
+    /// Cancellation signals stop and leaves the join for the next opener.
     pub(crate) async fn open(paths: StatisticsPaths) -> Result<(QueryStatistics, Self)> {
+        Self::open_with(paths, store::run, |result| {
+            if let Err(error) = result {
+                tracing::warn!(%error, "previous DNS statistics writer failed during recovery");
+            }
+        })
+        .await
+    }
+
+    async fn open_with(
+        paths: StatisticsPaths,
+        run: impl FnOnce(
+                StatisticsPaths,
+                mpsc::Receiver<Command>,
+                mpsc::WeakSender<Command>,
+                Arc<Health>,
+                oneshot::Sender<Result<()>>,
+                oneshot::Sender<Result<()>>,
+            ) + Send
+            + 'static,
+        mut recovered: impl FnMut(Result<()>),
+    ) -> Result<(QueryStatistics, Self)> {
+        let mut owner = Reservation::claim(paths.database.clone())?;
+        // Retry bounded waits, never concurrent opens. A slow drain should
+        // not disable accounting for the lifetime of the new server.
+        while owner.pending.is_some() {
+            match tokio::time::timeout(Duration::from_secs(2), owner.join()).await {
+                Err(_) => {
+                    tracing::warn!("DNS statistics recovering previous writer; still waiting")
+                }
+                Ok(result) => recovered(result),
+            }
+        }
         let (tx, rx) = mpsc::channel(INGRESS_CAPACITY);
         let health = Arc::new(Health::default());
         let (ready, receive) = oneshot::channel();
@@ -326,21 +428,23 @@ impl StatisticsWorker {
         let thread = std::thread::Builder::new()
             .name("dns-statistics".into())
             .spawn(move || {
-                store::run(paths, rx, thread_tx, thread_health, ready, done);
+                run(paths, rx, thread_tx, thread_health, ready, done);
             })?;
+        owner.pending = Some(Pending::Running(finished, thread));
         let mut worker = Self {
             tx: tx.clone(),
             health: health.clone(),
-            done: Some(finished),
-            thread: Some(thread),
+            owner,
         };
         match receive
             .await
-            .map_err(|_| anyhow!("statistics startup thread failed"))?
+            .unwrap_or_else(|_| Err(anyhow!("statistics startup thread failed")))
         {
             Ok(()) => Ok((QueryStatistics { tx, health }, worker)),
             Err(error) => {
-                let _shutdown = worker.finish().await;
+                if let Err(final_error) = worker.finish().await {
+                    return Err(anyhow!("{error:#}; statistics shutdown: {final_error:#}"));
+                }
                 Err(error)
             }
         }
@@ -363,30 +467,14 @@ impl StatisticsWorker {
 
     /// Close ingress, drain accepted work even with retained sender clones,
     /// perform a final refresh, and join off the async worker thread.
-    /// cancel-safe: NO — consuming shutdown cancellation still signals drain,
-    /// but caller loses the final flush/join result. Await without a timeout.
+    /// Cancellation transfers the outstanding result to same-store recovery.
     pub(crate) async fn shutdown(mut self) -> Result<()> {
         self.finish().await
     }
 
     async fn finish(&mut self) -> Result<()> {
         self.signal_stop();
-        let result = match self.done.take() {
-            Some(done) => match done.await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow!("statistics thread failed")),
-            },
-            None => Ok(()),
-        };
-        if let Some(thread) = self.thread.take() {
-            tokio::task::spawn_blocking(move || {
-                thread
-                    .join()
-                    .map_err(|_| anyhow!("statistics thread panicked"))
-            })
-            .await??;
-        }
-        result
+        self.owner.join().await
     }
 
     fn signal_stop(&self) {
@@ -403,8 +491,6 @@ impl StatisticsWorker {
 impl Drop for StatisticsWorker {
     fn drop(&mut self) {
         self.signal_stop();
-        // Synchronous fallback only. Intentional detach: dedicated thread
-        // observes stop, closes its receiver and drains its finite backlog.
-        // Explicit shutdown is required to observe durability and join errors.
+        // Reservation drops after signalling, never before.
     }
 }

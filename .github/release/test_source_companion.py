@@ -968,6 +968,33 @@ class NativeMuslSourceTests(unittest.TestCase):
                 if label == "read too large":
                     self.assertEqual(response.read_sizes, [4])
 
+    def test_fetch_falls_back_to_mirrors_when_the_primary_is_down(self):
+        urls = ("https://synthetic.invalid/source", "https://mirror.invalid/source")
+        down = native_material.urllib.error.URLError(OSError(101, "Network is unreachable"))
+
+        class Response(io.BytesIO):
+            headers, geturl = {}, lambda self: urls[1]
+
+        for replies, succeeds in (([down, Response(b"abc")], True),
+                                  ([down, Response(b"abd")], False), ([down] * 6, False)):
+            opener = Mock(**{"open.side_effect": replies})
+            with self.subTest(succeeds=succeeds, replies=len(replies)), \
+                    patch.dict(native_material.MUSL_SOURCE_PINS,
+                               {"source.bin": (urls[0], _checksum(b"abc"))}, clear=True), \
+                    patch.dict(native_material.MUSL_SOURCE_MIRRORS,
+                               {"source.bin": urls[1:]}, clear=True), \
+                    patch.object(native_material.time, "sleep"), \
+                    patch.object(native_material.urllib.request, "build_opener",
+                                 return_value=opener):
+                if succeeds:
+                    self.assertEqual(native_material._fetch_musl_sources(),
+                                     {native_material.MUSL_ROOT + "source.bin": b"abc"})
+                else:
+                    with self.assertRaises(native_material.Invalid):
+                        native_material._fetch_musl_sources()
+                self.assertEqual(opener.open.call_count, len(replies))
+                self.assertEqual(opener.open.call_args_list[1].args[0], urls[1])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

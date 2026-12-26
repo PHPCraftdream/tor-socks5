@@ -25,11 +25,13 @@ pub(super) async fn store() -> (
 #[tokio::test]
 async fn onion_questions_are_not_recorded() {
     let (dir, worker, handle) = store().await;
-    let mut context = ctx(vec![], vec![]);
-    context.statistics = Some(handle.clone());
+    let context = ctx(vec![], vec![]);
+    assert!(context.statistics.set(handle.clone()).is_ok());
     record_question(&context, &question("control.example.", RecordType::A));
     let control = handle.status().accepted;
-    record_question(&context, &question("hidden.onion.", RecordType::A));
+    for host in ["hidden.onion.", "OnIoN.", "nested.Hidden.ONION."] {
+        record_question(&context, &question(host, RecordType::A));
+    }
     let after_onion = handle.status().accepted;
 
     drop(context);
@@ -51,8 +53,8 @@ async fn real_upstream_terminal_refused_counts_udp_and_tcp_requests() {
         let (udp, tcp) = bind_pair("127.0.0.1:0").await.unwrap();
         let udp = Arc::new(udp);
         let addr = udp.local_addr().unwrap();
-        let mut context = ctx(vec![DnsOverride { pattern: "*".into(), resolver: OverrideResolver::Dns { server } }], vec![addr]);
-        context.statistics = Some(handle);
+        let context = ctx(vec![DnsOverride { pattern: "*".into(), resolver: OverrideResolver::Dns { server } }], vec![addr]);
+        assert!(context.statistics.set(handle).is_ok());
         let mut loops = Box::pin(futures::future::join(
             listener::udp_loop(udp, context.clone(), Arc::new(Semaphore::new(64))),
             listener::tcp_loop(tcp, context, Arc::new(Semaphore::new(64)), Arc::new(Semaphore::new(64))),
@@ -139,8 +141,7 @@ async fn owned_lifecycle_stops_network_then_drains_statistics_before_cache_save(
         let paths = StatisticsPaths::from_cache_path(&cache_path);
         let (udp, tcp) = bind_pair("127.0.0.1:0").await.unwrap();
         let addr = udp.local_addr().unwrap();
-        let mut context = ctx(vec![], listener_endpoints(&udp, &tcp).unwrap());
-        context.statistics = Some(handle.clone());
+        let context = ctx(vec![], listener_endpoints(&udp, &tcp).unwrap());
         let cache = context.cache.clone();
         let shutdown = CancellationToken::new();
         let (stopped_tx, stopped_rx) = oneshot::channel();
@@ -148,10 +149,17 @@ async fn owned_lifecycle_stops_network_then_drains_statistics_before_cache_save(
         let (release_tx, release_rx) = oneshot::channel();
         let (cache_tx, mut cache_rx) = oneshot::channel();
         let mut cache_tx = Some(cache_tx);
+        let (open_tx, open_rx) = oneshot::channel();
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let reply = handle.clone();
         let service = serve_owned_lifecycle(
             (vec![Arc::new(udp)], vec![tcp], vec![], None),
             context,
-            Some(worker),
+            async move {
+                open_rx.await.unwrap();
+                reply_tx.send(()).unwrap();
+                Ok((reply, worker))
+            },
             shutdown.clone(),
             move |worker| async move {
                 entered_tx.send(()).unwrap();
@@ -172,6 +180,12 @@ async fn owned_lifecycle_stops_network_then_drains_statistics_before_cache_save(
         let clients = async {
             let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut stream = TcpStream::connect(addr).await.unwrap();
+            // The same accepted stream must pick up accounting after open.
+            let early = request("localhost.", RecordType::A, 900);
+            assert_eq!(tcp_exchange(&mut stream, &early).await.answers.len(), 1);
+            assert_eq!(handle.status().accepted, 0);
+            open_tx.send(()).unwrap();
+            reply_rx.await.unwrap();
             for id in 0..50 {
                 let req = request("lifecycle.localhost.", RecordType::TXT, id);
                 assert_eq!(
@@ -280,8 +294,8 @@ async fn malformed_tcp_is_terminal_and_not_counted() {
         let (dir, mut worker, handle) = store().await;
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
-        let mut context = ctx(vec![], vec![addr]);
-        context.statistics = Some(handle);
+        let context = ctx(vec![], vec![addr]);
+        assert!(context.statistics.set(handle).is_ok());
         let mut service = Box::pin(listener::tcp_loop(
             tcp,
             context,
@@ -320,8 +334,8 @@ async fn udp_tcp_count_first_supported_question_once_before_cache_and_overload()
         let (udp, tcp) = bind_pair("127.0.0.1:0").await.unwrap();
         let udp = Arc::new(udp);
         let addr = udp.local_addr().unwrap();
-        let mut context = ctx(vec![], vec![addr]);
-        context.statistics = Some(handle);
+        let context = ctx(vec![], vec![addr]);
+        assert!(context.statistics.set(handle).is_ok());
         let warm = request("mixed.example.", RecordType::A, 1);
         context.cache.insert(
             &warm.queries[0],
@@ -449,6 +463,75 @@ async fn udp_tcp_count_first_supported_question_once_before_cache_and_overload()
             assert_eq!(target.count, count);
         }
         worker.shutdown().await.unwrap();
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A held startup reply must not hold the listeners hostage. A refresh barrier
+/// in the drain detects any startup maintenance queued by a late scheduler.
+#[tokio::test]
+async fn pending_open_serves_then_releases_both_sockets_before_late_cleanup() {
+    timeout(CASE_BUDGET, async {
+        use tokio::sync::oneshot;
+
+        let (dir, mut worker, handle) = store().await;
+        let baseline = worker.refresh().await.unwrap().generation;
+        let (udp, tcp) = bind_pair("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let context = ctx(vec![], vec![addr]);
+        let published = context.statistics.clone();
+        let shutdown = CancellationToken::new();
+        let (entered, pending) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        let (stopped, closed) = oneshot::channel();
+        let (updates, mut addresses) = tokio::sync::watch::channel(vec![addr]);
+        let reply = handle.clone();
+        let service = serve_owned_lifecycle(
+            (vec![Arc::new(udp)], vec![tcp], vec![], Some(updates)),
+            context,
+            async move {
+                entered.send(()).unwrap();
+                gate.await.unwrap();
+                Ok((reply, worker))
+            },
+            shutdown.clone(),
+            move |worker| async move {
+                let mut worker = worker.expect("late worker must be drained");
+                assert_eq!(worker.refresh().await.unwrap().generation, baseline + 1);
+                worker.shutdown().await.unwrap();
+                Ok(())
+            },
+            move || stopped.send(()).unwrap(),
+            || std::future::ready(Ok(())),
+        );
+        let client = async {
+            pending.await.unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut tcp = TcpStream::connect(addr).await.unwrap();
+            let req = request("localhost.", RecordType::A, 61);
+            for reply in [
+                udp_exchange(&udp, addr, &req).await,
+                tcp_exchange(&mut tcp, &req).await,
+            ] {
+                assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+                assert_eq!(reply.answers.len(), 1);
+            }
+            shutdown.cancel();
+            closed.await.unwrap();
+            assert!(
+                addresses.changed().await.is_err(),
+                "listener updates must close before the late open completes"
+            );
+            let _udp = UdpSocket::bind(addr).await.unwrap();
+            let _tcp = TcpListener::bind(addr).await.unwrap();
+            release.send(()).expect("open must still be owned");
+        };
+        let (result, ()) = tokio::join!(service, client);
+        result.unwrap();
+        assert!(published.get().is_none());
+        assert_eq!(handle.status().accepted, 0);
         tokio::fs::remove_dir_all(dir).await.unwrap();
     })
     .await
