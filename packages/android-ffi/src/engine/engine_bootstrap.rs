@@ -742,15 +742,12 @@ pub(super) async fn stall_watchdog(
                         unique = unique.len(),
                         duplicates, "watchdog: bridge auto-fetch complete"
                     );
-                    if !record_auto_fetched_bridges(
+                    record_auto_fetched_bridges(
                         reprobe_health.config_path.as_deref(),
                         unique,
                         reprobe_stop_rx.clone(),
                     )
-                    .await
-                    {
-                        return;
-                    }
+                    .await;
                 }
             });
         }

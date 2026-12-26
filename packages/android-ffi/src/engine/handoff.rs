@@ -190,7 +190,10 @@ fn lock_for_write_poll(
                 }
                 return Ok(lock);
             }
-            Err(err) if err.downcast_ref::<io::Error>().is_none() => {}
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_none_or(|e| e.kind() == io::ErrorKind::WouldBlock) => {}
             Err(err) => return Err(err),
         }
         attempt += 1;
