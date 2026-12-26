@@ -47,10 +47,7 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 /// `MAX_CONCURRENT_CONNECTIONS` permit.
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Pause before retrying after a failed `accept()`. Any accept error is
-/// treated as transient: the loop logs it and retries instead of tearing
-/// down the whole server. The sleep also prevents a busy-spin (and a log
-/// flood) if the error is persistent.
+/// Connection-level reset, aborted, and interrupted errors are retried immediately.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Предельное время ожидания фоновых производителей после отмены.
@@ -259,6 +256,29 @@ async fn handle_client(
     .await
 }
 
+/// cancel-safe: NO — abandoning a pending dial is terminal; never retry it.
+async fn connect_while_open<T>(
+    client: &TcpStream,
+    pipeline: &[u8],
+    connect: impl Future<Output = T>,
+) -> Option<T> {
+    // A FIN after buffered data is a valid half-close, not abandonment.
+    if !pipeline.is_empty() {
+        return Some(connect.await);
+    }
+    tokio::pin!(connect);
+    let mut byte = [0];
+    tokio::select! {
+        biased;
+        peek = client.peek(&mut byte) => match peek {
+            Ok(0) | Err(_) => None,
+            // Leave data for relay. Peeking again would spin on the same byte.
+            Ok(_) => Some(connect.await),
+        },
+        result = &mut connect => Some(result),
+    }
+}
+
 /// cancel-safe: NO — частичный ответ или relay терминальны; отмена закрывает поток.
 async fn handle_client_with_connector<C: TorConnector + Send>(
     mut client: TcpStream,
@@ -363,7 +383,10 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
                 post: route.post.as_ref(),
                 admitted: lease.is_some(),
             };
-            let connected = tor_branch::connect(&leg, &mut connector, host, port).await;
+            let attempt = tor_branch::connect(&leg, &mut connector, host, port);
+            let Some(connected) = connect_while_open(&client, &pipeline, attempt).await else {
+                return Ok(());
+            };
             drop(lease);
             let tor_stream = match connected {
                 Ok(stream) => {
@@ -402,7 +425,11 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
         }
         Egress::Upstream(up) => {
             info!(host = ?host, port = port, "forwarding through upstream SOCKS5");
-            let upstream_result = up.connect(host, port).await;
+            let attempt = up.connect(host, port);
+            let Some(upstream_result) = connect_while_open(&client, &pipeline, attempt).await
+            else {
+                return Ok(());
+            };
             drop(lease);
             let mut upstream_stream = match upstream_result {
                 Ok(s) => {
@@ -539,6 +566,72 @@ fn log_relay_outcome(
             "relay finished"
         );
         None
+    }
+}
+
+#[cfg(test)]
+mod pending_connect_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        (client, listener.accept().await.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn early_bytes_survive_pending_connect_and_fin() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client, mut server) = pair().await;
+            let (release, gate) = tokio::sync::oneshot::channel();
+            {
+                let attempt = connect_while_open(&server, &[], gate);
+                tokio::pin!(attempt);
+                // Poll the dial before sending any data, then again with a ready peek.
+                tokio::select! {
+                    biased;
+                    _ = &mut attempt => panic!("dial finished before release"),
+                    () = std::future::ready(()) => {}
+                }
+                client.write_all(b"early").await.unwrap();
+                client.shutdown().await.unwrap();
+                assert_eq!(server.peek(&mut [0]).await.unwrap(), 1);
+                tokio::select! {
+                    biased;
+                    _ = &mut attempt => panic!("early data cancelled the dial"),
+                    () = std::future::ready(()) => {}
+                }
+                release.send(42).unwrap();
+                assert_eq!(attempt.await.unwrap().unwrap(), 42);
+            }
+            let mut bytes = Vec::new();
+            server.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"early");
+        })
+        .await
+        .expect("early data must not stall the dial");
+    }
+
+    #[tokio::test]
+    async fn fin_cancels_pending_dial_only_without_pipeline() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client, server) = pair().await;
+            let (release, gate) = tokio::sync::oneshot::channel::<()>();
+            let (result, ()) = tokio::join!(
+                biased;
+                connect_while_open(&server, &[], gate),
+                async { client.shutdown().await.unwrap() },
+            );
+            assert!(result.is_none());
+            assert!(release.is_closed());
+            let dial = tokio::task::yield_now();
+            assert_eq!(connect_while_open(&server, b"prefix", dial).await, Some(()));
+        })
+        .await
+        .expect("FIN must release a pending dial");
     }
 }
 
@@ -768,6 +861,12 @@ mod relay_final_log_tests {
                 .await
                 .unwrap();
             let (server, _) = listener.accept().await.unwrap();
+            // Queue early data before starting the handler. Whether buffered by
+            // the parser or peeked, it disables cancellation before the RST.
+            client
+                .write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\nearly")
+                .await
+                .unwrap();
             let handler = tokio::spawn(handle_client(
                 server,
                 egress,
@@ -776,15 +875,6 @@ mod relay_final_log_tests {
                 false,
                 1,
             ));
-            client.write_all(&[5, 1, 0]).await.unwrap();
-            let mut method = [0; 2];
-            client.read_exact(&mut method).await.unwrap();
-            assert_eq!(method, [5, 0]);
-            // CONNECT 127.0.0.1:1 via the fake upstream.
-            client
-                .write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 1])
-                .await
-                .unwrap();
 
             // Handler has dialed upstream and is awaiting the success reply.
             ready_rx.await.unwrap();

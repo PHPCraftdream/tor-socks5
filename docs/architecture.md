@@ -184,6 +184,10 @@ the config). Requires the Tor egress — combined with an upstream SOCKS5
 proxy it is a fail-fast startup error. Wired into the binary by
 `apps/socks5-proxy/src/server/dns_wiring.rs`. See `docs/guide/dns-server.md`.
 
+DNS over TCP uses vectored writes for the two-byte length prefix and message
+body, advancing past partial writes. Writers without vectored I/O get one
+contiguous frame. A single timeout covers the writes and flush.
+
 ### `apps/socks5-proxy`
 
 The user-facing binary. Source modules under `src/`:
@@ -382,10 +386,30 @@ client app                        socks5-proxy (proxy mode)               arti-c
 
 ## Runtime / IO model
 
-Hosts apply destination policy and establish real Tor/upstream egress before
-sending SDK `Reply::Established`. After the success reply, forward
-`IncomingRequest::take_pipeline()` exactly once to egress, before unread client
-bytes, then relay bidirectionally. Never send success for an unconnected target.
+The SOCKS5/HTTP CONNECT listeners retry `accept` immediately on `ConnectionReset`,
+`ConnectionAborted` or `Interrupted`, and after 500 ms on other errors. They
+set `TCP_NODELAY` and a 60-second TCP keepalive idle time on accepted sockets
+on a best-effort basis.
+
+All listeners share 256 handler slots. Before waiting for a slot, each listener
+reserves one of 32 connections per canonical non-loopback source IP. This counts
+waiting sockets across listeners and groups IPv4-mapped IPv6 addresses with IPv4.
+The server closes excess per-IP connections before the handshake. Loopback skips
+only the per-IP check. Both limits share one warning interval across listeners
+(at most one warning every 30 seconds).
+
+Hosts apply destination policy and establish Tor or upstream egress before
+sending SDK `Reply::Established`. While the dial is pending, client EOF or a
+read error cancels it unless the SDK has buffered pipeline bytes or a socket
+peek finds queued data. A FIN alone means abandonment; a FIN after early data
+is a valid half-close.
+
+After success, the server writes and flushes the bytes from
+`IncomingRequest::take_pipeline()` exactly once before relaying unread client
+bytes. The relay has no general idle timeout. The first EOF in either direction
+starts an absolute 30-second deadline for draining, flushing and shutdown.
+A Tor read reset counts as EOF only if it carries `tor_proto::Error::CircuitClosed`,
+the client closed first and the relay wrote response bytes to the client.
 
 Tor egress failures use SDK `Reply::GeneralFailure` (SOCKS REP 1 / HTTP 502).
 `Reply::UpstreamUnavailable` maps to SOCKS REP 4 / HTTP 502; `Reply::Overloaded`
