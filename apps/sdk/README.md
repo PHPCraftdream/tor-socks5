@@ -73,6 +73,8 @@ Check the result with `cargo tree -i tor-dirclient`: the source must be this
 repository's git URL, not `crates.io`. Nothing in the facade can detect a
 missing patch, so this check is yours to make.
 
+**Host process exit:** If the live Tor consensus requires a subprotocol that the linked Arti build does not support, Arti logs the reason and exits the whole process with status 1. This is not a recoverable SDK error. Upgrade and restart; run Tor in a separate supervised process if the application must survive such an exit.
+
 ## Tor client settings
 
 With `tor` and `config`, the circuit knobs of the config file are plain
@@ -100,6 +102,12 @@ slice of it. Alongside `TorTunnel` and `Settings`, it therefore re-exports
 the vendored Arti types of the patched forks — `DataStream`,
 `BridgeConfigBuilder`, `ChannelUsage`, `ExternalActivity` — and SDK
 consumers see them through `tor_socks5::tor`.
+
+Note: with otherwise valid settings, constructing `TorTunnel` outside a Tokio
+runtime yields `BuildConfig` (invalid PT or bridge settings are reported first);
+nothing is spawned yet. `forward_bootstrap_events` invokes
+its first callback synchronously and requires a Tokio runtime when it spawns,
+so enter one before driving bootstrap.
 
 ## Accounts and config migration
 
@@ -188,8 +196,9 @@ the SDK never installs process-wide state on its own (R1).
 
 - `tor_socks5::install_crypto_provider()` (feature `runtime`): installs the
   process-wide rustls crypto provider. rustls 0.23 requires an explicit
-  provider — call this exactly once, before bootstrapping; a fresh state dir
-  fails its TLS setup without it.
+  provider — call this before bootstrapping (a fresh state dir
+  fails its TLS setup without it). Repeated calls are safe and preserve the
+  already-installed provider.
 - `tor_socks5::runtime::bind_child_processes_to_self()`: on Windows, puts the
   process in a `KILL_ON_JOB_CLOSE` Job Object so spawned children (the
   lyrebird PT) die with the host even on hard termination; a documented no-op
@@ -232,8 +241,12 @@ constructor. `TorHandle::new(tunnel)` remains available when settings are not
 at hand, but does not perform that initialization.
 
 `PtBinary::Environment` remains the default policy, matching the CLI: it uses
-`TOR_PT_BINARY` when set, otherwise the current executable (the CLI busybox PT
-dispatch). For bridge-manager producers this policy is captured for the
+`TOR_PT_BINARY` when set to a nonempty value, otherwise the current
+executable (the CLI busybox PT dispatch) — except when
+`TOR_PT_MANAGED_TRANSPORT_VER` is present, in which case the fallback is
+skipped: that guard only prevents the managed-transport process from
+recursively dispatching itself as a PT. An embedding host that runs without PT
+dispatch must therefore supply an explicit helper (`PtBinary::Explicit`). For bridge-manager producers this policy is captured for the
 manager's lifetime in `BridgeManagerConfig`; passing `Settings` directly to
 `start` or `start_with_parent_token` converts it to a config with
 `PtBinary::Environment`. This preserves the policy, not a resolved path or
@@ -485,4 +498,4 @@ a claim that CI has run for this change.
 
 The host application still owns process initialization and configuration
 loading, signals, CLI parsing/printing and operating-system service
-management. Vendored crates are never exposed through the facade.
+management. The `tor` module exposes Arti types through re-exports and `TorTunnel::raw()`. Pin the SDK revision and matching patch-kit: upgrades can change those public types, exhaustive enums, and `Settings` struct literals. The `persist` module also re-exports its entire crate.
