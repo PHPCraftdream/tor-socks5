@@ -46,6 +46,43 @@ fn tmp_path(tag: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn init_account_peer_policy_denial_does_not_claim_account() {
+    let mut user = init_user("alice");
+    user.allowed_clients = Some("192.0.2.1".parse().expect("valid ACL"));
+    let auth = state(vec![user]);
+    let result = auth.verify_proof_from(
+        "alice",
+        "candidate-password",
+        Some("192.0.2.2".parse().unwrap()),
+    );
+    assert!(matches!(result, Err(PeerPolicyDenied)));
+    assert_eq!(
+        auth.users.read().unwrap().find("alice").unwrap().hash,
+        INIT_SENTINEL
+    );
+}
+
+#[test]
+fn peer_policy_allows_matching_peer_for_init_account() {
+    let mut user = init_user("alice");
+    user.allowed_clients = Some("192.0.2.1".parse().expect("valid ACL"));
+    let auth = state(vec![user]);
+    let proof = auth
+        .verify_proof_from(
+            "alice",
+            "candidate-password",
+            Some("192.0.2.1".parse().unwrap()),
+        )
+        .unwrap()
+        .expect("allowed peer claims the account");
+    assert_eq!(proof.username(), "alice");
+    assert_ne!(
+        auth.users.read().unwrap().find("alice").unwrap().hash,
+        INIT_SENTINEL
+    );
+}
+
+#[test]
 fn accepts_correct_password() {
     let s = state(vec![mk_user("alice", "secret", true)]);
     assert!(s.verify("alice", "secret"));
@@ -422,6 +459,74 @@ fn init_transition_incorporates_cli_edits() {
     assert!(verify_hash(&alice.hash, "alipw").unwrap());
     // Memory was refreshed to the merged disk state.
     assert_eq!(st.len(), 2);
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn failed_reload_validation_keeps_live_state_and_disk_untouched() {
+    let path = tmp_path("reloadval");
+    UsersConfig {
+        users: vec![init_user("alice"), init_user("bob")],
+    }
+    .save(&path)
+    .unwrap();
+
+    let auth = AuthState::build_persistent(&UsersConfig::load(&path).unwrap(), path.clone())
+        .unwrap()
+        .with_publication_validator(std::sync::Arc::new(|cfg| {
+            anyhow::ensure!(
+                !cfg.find("bob").unwrap().allowed_onion,
+                "bob must not be granted onion"
+            );
+            Ok(())
+        }))
+        .unwrap();
+
+    // Simulate an out-of-band CLI edit granting bob the onion flag.
+    let mut on_disk = UsersConfig::load(&path).unwrap();
+    on_disk.find_mut("bob").unwrap().allowed_onion = true;
+    on_disk.save(&path).unwrap();
+
+    // The policy violation must reject the publication...
+    assert!(
+        auth.reload_with_validation().is_err(),
+        "reload must fail the validator"
+    );
+    // ...leave the live snapshot untouched...
+    assert!(
+        !auth
+            .users
+            .read()
+            .unwrap()
+            .find("bob")
+            .unwrap()
+            .allowed_onion,
+        "live bob must keep onion denied"
+    );
+    // ...and the failed reload must not itself write to disk.
+    assert!(
+        UsersConfig::load(&path)
+            .unwrap()
+            .find("bob")
+            .unwrap()
+            .allowed_onion,
+        "disk bob keeps the (invalid) CLI edit for the operator to fix"
+    );
+
+    // Alice is still an unclaimed init account: a proof login is not
+    // possible, and the failed reload must not have resolved her.
+    assert!(
+        auth.verify_proof("alice", "pw").is_none(),
+        "init account must not yield a proof"
+    );
+    let disk = UsersConfig::load(&path).unwrap();
+    let disk_alice = disk.find("alice").unwrap();
+    assert_eq!(
+        disk_alice.hash, INIT_SENTINEL,
+        "alice stays in init on disk"
+    );
+    assert!(!auth.allowed_onion("bob"));
 
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

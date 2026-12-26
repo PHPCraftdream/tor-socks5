@@ -632,7 +632,11 @@ async fn verified_handshakes_resolve_admitted_post_independently() {
                 let incoming = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let mut client = TcpStream::connect(incoming.local_addr().unwrap()).await.unwrap();
                 let (mut server, _) = incoming.accept().await.unwrap();
-                let verifier = Arc::new(AuthStateVerifier(state.clone()));
+                let verifier = Arc::new(AuthStateVerifier {
+                    state: state.clone(),
+                    peer: server.peer_addr().unwrap().ip(),
+                    security: Arc::new(crate::server::auth_controls::LoginSecurity::default()),
+                });
                 let handshake = tokio::spawn(async move {
                     socks5_proto::accept_verified(&mut server, tokio::time::Instant::now() + HANDSHAKE_DEADLINE, Some(verifier)).await.unwrap().into_parts()
                 });

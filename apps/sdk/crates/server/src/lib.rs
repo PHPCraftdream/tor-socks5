@@ -23,6 +23,9 @@ mod server;
 #[path = "server/startup.rs"]
 mod startup;
 
+#[path = "server/auth_controls/registry_refresh.rs"]
+mod user_registry_refresh;
+
 #[path = "server/egress/upstream.rs"]
 mod upstream;
 

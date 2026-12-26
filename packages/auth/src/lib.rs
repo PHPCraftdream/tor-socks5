@@ -24,7 +24,10 @@ mod registry_lock_tests;
 pub use compute_hash::{compute_hash, verify_hash};
 pub use params::{argon2_instance, ARGON_M_KIB, ARGON_P, ARGON_T};
 pub use registry::{parse_pool_override, Hop, NewUser, Registry, RegistryError, User, UsersConfig};
-pub use state::{AdmissionLease, AuthState, CredentialProof, INIT_SENTINEL};
+pub use state::{
+    AdmissionLease, AuthState, CredentialProof, PeerPolicyDenied, PublicationValidator,
+    INIT_SENTINEL,
+};
 
 #[cfg(test)]
 mod integration_tests {

@@ -264,32 +264,23 @@ impl Default for SecurityConfig {
 /// Controls whether — and from where — the SOCKS5 listener loads its
 /// RFC 1929 USERNAME/PASSWORD user registry.
 ///
-/// This is primarily an **Android affordance**: the CLI already derives
-/// its users-file path purely from `--config`/`$TOR_SOCKS5_CONFIG`
-/// (`auth::UsersConfig::resolve_path`, `{config_stem}.users.ktav` next
-/// to the main config) and never needed a config field for it — a users
-/// file simply existing is enough to switch the listener from anonymous
-/// NO_AUTH to USER/PASS. Android's Kotlin side, however, benefits from
-/// an explicit, discoverable knob in the same Ktav file it already
-/// writes for `nativeStart`, rather than relying on an implicit
-/// sibling-file convention it would have to reverse-engineer.
+/// Local listener authentication policy, shared with Android. CLI startup uses
+/// the sibling users registry by default and applies an exposure guard to
+/// non-loopback SOCKS5 listeners.
 ///
-/// Both fields are optional and additive: an absent `auth` section
-/// preserves today's behaviour exactly (registry auto-discovered next
-/// to the config, empty registry means anonymous access).
+/// An absent section preserves registry auto-discovery; missing/empty registries
+/// remain anonymous on loopback unless explicitly configured otherwise.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
-    /// Master switch. Default `true`: when a non-empty users registry is
-    /// found, the listener requires USER/PASS. Set to `false` to force
-    /// anonymous NO_AUTH even if a users file is present (e.g. to
-    /// temporarily disable auth without deleting the registry).
+    /// Master switch. Default `true`; when disabled the listener accepts
+    /// anonymous clients and does not load the registry.
     pub enabled: bool,
-    /// Optional explicit path to the `.users.ktav` registry, relative to
-    /// the process's current directory or absolute. Empty (the default)
-    /// falls back to the standard convention:
-    /// `auth::UsersConfig::resolve_path(config_path)` — same directory
-    /// and stem as the main config, `.users.ktav` suffix.
+    /// Explicitly allow anonymous access on a non-loopback CLI listener.
+    /// Defaults to false and does not affect the separate DNS listener.
+    pub allow_anonymous_non_loopback: bool,
+    /// Empty uses the config-adjacent sibling registry. The CLI `users`
+    /// commands and startup resolve this path identically.
     pub users_file: String,
 }
 
@@ -297,6 +288,7 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            allow_anonymous_non_loopback: false,
             users_file: String::new(),
         }
     }
