@@ -55,7 +55,7 @@ pub(super) struct RunContext<'a> {
     pub(super) cfg: Config,
     pub(super) config_path: PathBuf,
     pub(super) set_stage: &'a mut (dyn FnMut(crate::api::ServerStage) + Send),
-    pub(super) on_ready: &'a mut (dyn FnMut(Vec<std::net::SocketAddr>) + Send),
+    pub(super) on_ready: &'a mut (dyn FnMut(crate::api::Ready) + Send),
     pub(super) writer_started: &'a std::sync::atomic::AtomicBool,
     pub(super) startup_cancellation: CancellationToken,
     /// Set when a phase observed the shutdown signal during startup and the
@@ -583,6 +583,11 @@ pub(super) async fn phase_serve(
         super::MAX_CONCURRENT_CONNECTIONS,
     ));
     // Shared across all listeners so log-correlation conn_ids stay unique.
+    let tor = match ctx.egress.as_ref().expect("egress set") {
+        super::Egress::Tor(egress) => Some(&egress.handle),
+        super::Egress::Upstream(_) => None,
+    };
+    let metrics = crate::api::ServerMetrics::new(conn_health.clone(), tor);
     let tracking = super::handlers::ConnectionTracking {
         conn_health,
         next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -611,7 +616,10 @@ pub(super) async fn phase_serve(
 
     (ctx.set_stage)(crate::api::ServerStage::Runtime);
     super::global_init::server_ready(ctx.hooks.as_deref());
-    (ctx.on_ready)(ctx.actual_addresses.clone());
+    (ctx.on_ready)(crate::api::Ready(
+        ctx.actual_addresses.clone(),
+        metrics.clone(),
+    ));
     loop {
         let mut shutdown = ctx.shutdown.as_mut();
         tokio::select! {
@@ -629,7 +637,7 @@ pub(super) async fn phase_serve(
                     if let Ok(local_addr) = listener.local_addr() {
                         if !ctx.actual_addresses.contains(&local_addr) {
                             ctx.actual_addresses.push(local_addr);
-                            (ctx.on_ready)(ctx.actual_addresses.clone());
+                            (ctx.on_ready)(crate::api::Ready(ctx.actual_addresses.clone(), metrics.clone()));
                         }
                     }
                     accept_loops.push(super::accept_loop_future(

@@ -319,6 +319,18 @@ impl TorHandle {
         self.state_dir.as_deref()
     }
 
+    /// Nonblocking probe of Arti readiness and progress. A retained reader
+    /// never owns the tunnel; a busy or drained slot has no sample.
+    pub fn bootstrap_reader(&self) -> impl Fn() -> Option<(bool, f32)> + Send + Sync + use<> {
+        let slot = Arc::downgrade(&self.slot);
+        move || {
+            let slot = slot.upgrade()?;
+            let guard = slot.try_read().ok()?;
+            let status = guard.as_ref()?.raw().bootstrap_status();
+            Some((status.ready_for_traffic(), status.as_frac()))
+        }
+    }
+
     /// Snapshot the current tunnel for a new connection. Returns `None`
     /// only while the server is shutting down (the slot has been drained);
     /// callers should treat that as a transient "unavailable" error. A
@@ -402,7 +414,19 @@ mod sdk14_tests {
         };
         let tunnel = TorTunnel::create_unbootstrapped_with(settings.clone()).unwrap();
 
-        assert!(TorHandle::new(tunnel.clone()).active_bridges().is_empty());
+        let handle = TorHandle::new(tunnel.clone());
+        assert!(handle.active_bridges().is_empty());
+        let read = handle.bootstrap_reader();
+        let expected = tunnel.raw().bootstrap_status();
+        assert_eq!(
+            read(),
+            Some((expected.ready_for_traffic(), expected.as_frac()))
+        );
+        let guard = handle.slot.write().await;
+        assert_eq!(read(), None);
+        drop(guard);
+        drop(handle);
+        assert_eq!(read(), None);
         assert_eq!(
             TorHandle::new_with_settings(tunnel, &settings).active_bridges(),
             vec![bridge]

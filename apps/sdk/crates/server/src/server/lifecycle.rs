@@ -49,7 +49,7 @@ pub(crate) async fn run_server_with_callbacks(
     args: ServerArgs,
     shutdown: impl std::future::Future<Output = ()> + Send,
     mut set_stage: impl FnMut(crate::api::ServerStage) + Send,
-    mut on_ready: impl FnMut(Vec<std::net::SocketAddr>) + Send,
+    mut on_ready: impl FnMut(crate::api::Ready) + Send,
     writer_started: Arc<AtomicBool>,
 ) -> std::result::Result<(), RunFailure> {
     let hooks = args.test_hooks.clone();

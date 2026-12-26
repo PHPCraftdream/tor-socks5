@@ -67,14 +67,47 @@ pub(crate) async fn run_server_process(
     };
     let process = init_server_process(&config);
 
-    Server::builder(config)
+    #[cfg(not(target_os = "android"))]
+    let mcp_config = config.mcp.enabled.then(|| config.clone());
+    let builder = Server::builder(config)
         .config_path(config_path)
         .observation_sink(process.obs_sink.clone())
         .upstream(upstream_addr, upstream_user, upstream_pass)
         .no_upstream(no_upstream)
         // Keep the CLI's legacy non-fatal DNS listener behavior. Embedded SDK
         // callers default to requiring DNS bind readiness.
-        .dns_startup_policy(DnsStartupPolicy::Background)
+        .dns_startup_policy(DnsStartupPolicy::Background);
+
+    #[cfg(not(target_os = "android"))]
+    if let Some(config) = mcp_config {
+        let endpoint =
+            crate::mcp::bind(config, builder.subscribe(), builder.subscribe_metrics()).await?;
+        let mut failure = None;
+        // Dropping serve closes the endpoint. Never race run_until itself:
+        // it must finish startup cancellation and await worker cleanup.
+        let stop = async {
+            tokio::select! {
+                () = shutdown => {}
+                result = endpoint.serve() => {
+                    failure = Some(match result {
+                        Ok(()) => anyhow::anyhow!("MCP endpoint stopped unexpectedly"),
+                        Err(error) => error.context("MCP endpoint failed"),
+                    });
+                }
+            }
+        };
+        let result = builder
+            .run_until(stop)
+            .await
+            .map_err(ServerError::into_anyhow);
+        return match (result, failure) {
+            (Err(server), Some(endpoint)) => Err(server.context(format!("{endpoint:#}"))),
+            (Ok(()), Some(endpoint)) => Err(endpoint),
+            (result, None) => result,
+        };
+    }
+
+    builder
         .run_until(shutdown)
         .await
         .map_err(ServerError::into_anyhow)

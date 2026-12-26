@@ -127,10 +127,18 @@ async fn run_once(
 ) -> (Slots, anyhow::Result<()>, u16) {
     let (config_path, config) = test_config(dir, port);
     let settings = test_settings(dir);
-    let handle = match start_server(config, config_path, settings, upstream).await {
+    let builder = builder(config, config_path, upstream).test_hooks(shutdown_hook(settings, None));
+    let metrics = builder.subscribe_metrics();
+    assert!(metrics.borrow().is_none());
+    let handle = match builder.start().await {
         Ok(handle) => handle,
         Err(error) => return (slots().await, Err(error.into_anyhow()), 0),
     };
+    let reader = metrics.borrow().clone().expect("metrics at readiness");
+    assert_eq!(reader.uses_tor(), !upstream);
+    if upstream {
+        assert_eq!(reader.bootstrap(), None);
+    }
     let actual_port = match handle.status() {
         ServerStatus::Running { listen_addrs } => listen_addrs[0].port(),
         other => panic!("server did not publish Running: {other:?}"),
@@ -307,9 +315,10 @@ async fn sdk11_server_ready_address_completes_socks5_greeting() {
     let dir = tempfile::tempdir().unwrap();
     let (config_path, config) = test_config(dir.path(), 0);
     let settings = test_settings(dir.path());
-    let handle = start_server(config, config_path, settings, true)
-        .await
-        .unwrap();
+    let builder = builder(config, config_path, true).test_hooks(shutdown_hook(settings, None));
+    let metrics_rx = builder.subscribe_metrics();
+    let handle = builder.start().await.unwrap();
+    let metrics = metrics_rx.borrow().clone().expect("metrics at readiness");
     let ServerStatus::Running { listen_addrs } = handle.status() else {
         panic!("server did not publish Running");
     };
@@ -323,6 +332,8 @@ async fn sdk11_server_ready_address_completes_socks5_greeting() {
         .expect("listener did not accept SOCKS5 greeting")
         .unwrap();
     assert_eq!(reply, [5, 0]);
+    // The greeting completed but no CONNECT request has been sent.
+    assert_eq!(metrics.connections().pending, 1);
     drop(client);
     handle.shutdown().await.unwrap();
     assert_slots_free().await;

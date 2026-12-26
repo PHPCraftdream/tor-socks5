@@ -12,6 +12,8 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::server::ServerArgs;
+use tor_socks5_runtime::conn_health::{ConnHealthCounters, ConnHealthSnapshot};
+use tor_socks5_runtime::tor_watchdog::TorHandle;
 
 /// Configuration accepted by the embedded server API.
 pub use crate::config::Config;
@@ -63,6 +65,49 @@ pub enum DnsStartupPolicy {
     Required,
     /// Start DNS in the background; DNS bind failures remain non-fatal.
     Background,
+}
+
+pub(crate) struct Ready(pub Vec<SocketAddr>, pub ServerMetrics);
+
+type BootstrapReader = Box<dyn Fn() -> Option<(bool, f32)> + Send + Sync>;
+
+/// Read-only live measurements for a single server run.
+#[derive(Clone)]
+pub struct ServerMetrics(Arc<Measurements>);
+
+struct Measurements {
+    counters: ConnHealthCounters,
+    bootstrap: Option<BootstrapReader>,
+}
+
+impl std::fmt::Debug for ServerMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("ServerMetrics")
+    }
+}
+
+impl ServerMetrics {
+    pub(crate) fn new(counters: ConnHealthCounters, tor: Option<&TorHandle>) -> Self {
+        Self(Arc::new(Measurements {
+            counters,
+            bootstrap: tor.map(|handle| Box::new(handle.bootstrap_reader()) as BootstrapReader),
+        }))
+    }
+
+    /// In-flight gauge and current logger window, without draining events.
+    pub fn connections(&self) -> ConnHealthSnapshot {
+        self.0.counters.snapshot()
+    }
+
+    /// Whether this run actually uses Tor rather than upstream egress.
+    pub fn uses_tor(&self) -> bool {
+        self.0.bootstrap.is_some()
+    }
+
+    /// Arti readiness and fractional progress, if a sample is available.
+    pub fn bootstrap(&self) -> Option<(bool, f32)> {
+        self.0.bootstrap.as_ref()?()
+    }
 }
 
 /// Latest server lifecycle snapshot. This is a watch value, not an event log:
@@ -216,6 +261,7 @@ impl Server {
             test_hooks: None,
             status,
             status_rx,
+            metrics: Default::default(),
         }
     }
 }
@@ -236,6 +282,7 @@ pub struct ServerBuilder {
     test_hooks: Option<std::sync::Arc<crate::server::TestRunHooks>>,
     status: watch::Sender<ServerStatus>,
     status_rx: watch::Receiver<ServerStatus>,
+    metrics: std::sync::OnceLock<watch::Sender<Option<ServerMetrics>>>,
 }
 
 impl ServerBuilder {
@@ -321,6 +368,15 @@ impl ServerBuilder {
     /// coalesced by Tokio's watch channel.
     pub fn subscribe(&self) -> watch::Receiver<ServerStatus> {
         self.status_rx.clone()
+    }
+
+    /// Subscribe before starting. Initially `None`, then a live reader published
+    /// once before `Running`. Samples do not notify; consult lifecycle status
+    /// separately, as the last reader is retained after shutdown.
+    pub fn subscribe_metrics(&self) -> watch::Receiver<Option<ServerMetrics>> {
+        self.metrics
+            .get_or_init(|| watch::channel(None).0)
+            .subscribe()
     }
 
     /// Drives startup and the running server until `shutdown` resolves or the
@@ -460,6 +516,7 @@ impl ServerBuilder {
 
         let worker_status = self.status.clone();
         let status_rx = self.status_rx;
+        let metrics_tx = self.metrics.into_inner();
         let panic_test_hooks = self.test_hooks.clone();
         let worker_result = result.clone();
         let worker_ready = ready_once.clone();
@@ -483,10 +540,14 @@ impl ServerBuilder {
             let ready_status = worker_status.clone();
             let mut ready_tx = Some(ready_tx);
             let ready_addrs = worker_addrs.clone();
-            let ready_callback = move |addresses: Vec<SocketAddr>| {
+            let ready_callback = move |Ready(addresses, metrics)| {
                 *ready_addrs
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = addresses.clone();
+                // Recovered listeners change addresses, not the live reader.
+                if let (Some(_), Some(tx)) = (&ready_tx, &metrics_tx) {
+                    let _ = tx.send(Some(metrics));
+                }
                 worker_ready.store(true, Ordering::Release);
                 ready_status.send_replace(ServerStatus::Running {
                     listen_addrs: addresses,

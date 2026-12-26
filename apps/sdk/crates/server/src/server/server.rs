@@ -95,7 +95,7 @@ impl Drop for HandlerRunGuard {
 
 async fn run_server_inner(
     set_stage: &mut (impl FnMut(crate::api::ServerStage) + Send),
-    on_ready: &mut (impl FnMut(Vec<std::net::SocketAddr>) + Send),
+    on_ready: &mut (impl FnMut(crate::api::Ready) + Send),
     args: ServerArgs,
     shutdown: impl std::future::Future<Output = ()> + Send,
     writer_started: &std::sync::atomic::AtomicBool,
@@ -106,7 +106,7 @@ async fn run_server_inner(
 }
 async fn run_server_body(
     set_stage: &mut (impl FnMut(crate::api::ServerStage) + Send),
-    on_ready: &mut (impl FnMut(Vec<std::net::SocketAddr>) + Send),
+    on_ready: &mut (impl FnMut(crate::api::Ready) + Send),
     args: ServerArgs,
     shutdown: impl std::future::Future<Output = ()> + Send,
     writer_started: &std::sync::atomic::AtomicBool,

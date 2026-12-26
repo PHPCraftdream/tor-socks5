@@ -34,6 +34,8 @@ mod log;
 pub use log::{LogConfig, LogOutput};
 #[path = "sections/listen_addresses.rs"]
 mod listen_addresses;
+mod mcp;
+pub use mcp::{McpConfig, DEFAULT_MCP_LISTEN};
 #[path = "sections/onion_services.rs"]
 mod onion_services;
 pub use onion_services::{
@@ -62,12 +64,8 @@ const ENV_VAR: &str = "TOR_SOCKS5_CONFIG";
 const DEFAULT_FILE: &str = "tor-socks5.ktav";
 pub(crate) static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The full startup configuration, loaded from a Ktav file (see the module
-/// docs for the resolution order: `TOR_SOCKS5_CONFIG` env var, then
-/// `tor-socks5.ktav` in the current working directory, then built-in
-/// defaults). Every section has defaults, so a file setting only `listen`
-/// parses. Load with [`Config::load_with_override`], write with
-/// [`Config::write`].
+/// Startup settings. Load with [`Config::load_with_override`], save with
+/// [`Config::write`]. Omitted sections use their defaults.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -95,6 +93,12 @@ pub struct Config {
     pub listen: Vec<String>,
     /// Logging configuration.
     pub log: LogConfig,
+    /// MCP listener, disabled by default.
+    #[serde(deserialize_with = "mcp::deserialize")]
+    pub mcp: McpConfig,
+    /// Absolute parent of the loaded file; not part of the Ktav schema.
+    #[serde(skip)]
+    pub config_dir: PathBuf,
     /// Bridges configuration. Not part of the main config file: it is read
     /// from and written to the bridges file ([`Config::bridges_path`]); a
     /// `bridges` key in the main file is the old layout and is rejected.
@@ -849,6 +853,8 @@ impl Default for Config {
         Self {
             listen: vec!["127.0.0.1:1080".to_string()],
             log: LogConfig::default(),
+            mcp: McpConfig::default(),
+            config_dir: PathBuf::new(),
             bridges: BridgesConfig::default(),
             watchdog: WatchdogConfig::default(),
             warm_pool: WarmPoolConfig::default(),
@@ -870,16 +876,12 @@ impl Default for Config {
 pub enum Loaded {
     /// The configuration was read from `path` on disk.
     FromFile {
-        /// File the configuration was parsed from: whichever path won the
-        /// [`Config::load_with_override`] resolution order — the CLI
-        /// override, the env-var path, or the default file.
+        /// CLI override, environment override, or default path, in that order.
         path: PathBuf,
         /// The parsed configuration values.
         config: Config,
     },
-    /// Reserved for an explicit "skip file IO" code path; not used by
-    /// `Config::load` after the default-file-autocreate behaviour was
-    /// added, but kept so external callers can still bypass disk.
+    /// Explicit defaults without file IO. `Config::load` creates a file instead.
     #[allow(dead_code)]
     Defaults(Config),
 }
@@ -956,22 +958,18 @@ impl Config {
         let src = fs::read_to_string(path).context("read config file")?;
         legacy::check(&src, path)?;
         let mut cfg: Config = ktav::from_str(&src).context("parse Ktav config")?;
+        cfg.set_config_dir(path)?;
         cfg.bridges = bridges_file::load(path)?;
         cfg.onion_services = onion_file::load(path)?;
         Ok(cfg)
     }
 
-    /// Serialise to a Ktav file via [`persist_lock::TempFileGuard`]: a
-    /// sibling temp whose name embeds pid + a monotonic counter for
-    /// uniqueness, held under an advisory exclusive lock for the whole
-    /// create→rename span, so a reader's cleanup only deletes a temp whose
-    /// owner provably died (the kernel releases the lock on death). The
-    /// final rename is atomic: readers see either the old or the new full
-    /// file, never a torn state.
-    ///
+    /// Save via locked sibling temp files and atomic renames. Readers see
+    /// each file in full; the set of files is not updated atomically.
     /// Writes the bridges file first, then the main config (without the
     /// bridge pool); see [`Config::write_bridges`] to touch only the pool.
     pub fn write(&self, path: &Path) -> Result<()> {
+        self.mcp.validate()?;
         self.write_bridges(path)?;
         if !self.onion_services.is_empty() {
             Self::write_onion_services(path, &self.onion_services)?;

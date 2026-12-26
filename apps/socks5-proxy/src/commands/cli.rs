@@ -109,6 +109,16 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: crate::onion::commands::OnionAction,
     },
+    /// Manage MCP credentials (`init`, `info`) or run `mcp help` for management commands.
+    #[cfg(not(target_os = "android"))]
+    #[command(disable_help_flag = true, disable_help_subcommand = true)]
+    Mcp {
+        #[command(subcommand)]
+        local: Option<McpLocal>,
+        /// Forward the management command and its options verbatim to mcp-jack.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Maintain the config files (convert a config written in the old
     /// layout with `config migrate`).
     Config {
@@ -136,6 +146,15 @@ pub(crate) enum Command {
         /// A specific topic to print (e.g. `bridges`, `auth`, `webtunnel`).
         topic: Option<String>,
     },
+}
+
+#[cfg(not(target_os = "android"))]
+#[derive(Subcommand)]
+pub(crate) enum McpLocal {
+    /// Initialize the MCP server credentials.
+    Init,
+    /// Show the MCP server's public connection information.
+    Info,
 }
 
 #[derive(Subcommand)]
@@ -167,6 +186,37 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("arguments parse")
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_local_accepts_global_config_and_rejects_extra_args() {
+        let cli = parse(&["tor-socks5", "mcp", "init", "--config", "node.ktav"]);
+        assert_eq!(cli.config, Some(PathBuf::from("node.ktav")));
+        assert!(matches!(
+            cli.command,
+            Some(Command::Mcp {
+                local: Some(McpLocal::Init),
+                ..
+            })
+        ));
+        assert!(Cli::try_parse_from(["tor-socks5", "mcp", "info", "extra"]).is_err());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_forwards_help_and_management_flags() {
+        for args in [&["help"][..], &["--help"], &["keygen", "--out", "init"]] {
+            let cli = parse(&[&["tor-socks5", "mcp"][..], args].concat());
+            let Some(Command::Mcp {
+                local: None,
+                args: forwarded,
+            }) = cli.command
+            else {
+                panic!("expected an MCP management command");
+            };
+            assert_eq!(forwarded, args);
+        }
     }
 
     #[test]
