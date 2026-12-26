@@ -147,6 +147,8 @@ fn record_success_stamps_nonzero() {
     assert!(s > 0, "record_success must stamp a real unix time");
 }
 
+/// `record_success_target` is a compatibility no-op — production does not
+/// retain the last successful target. Recording therefore retains nothing.
 #[test]
 fn success_target_roundtrips_and_starts_empty() {
     let h = TorHealth::default();
@@ -154,10 +156,12 @@ fn success_target_roundtrips_and_starts_empty() {
     h.record_success_target("example.com", 443);
     assert_eq!(
         h.last_success_target(),
-        Some(("example.com".to_string(), 443))
+        None,
+        "production must not retain the recorded success target"
     );
 }
 
+/// Repeated `record_success_target` calls retain nothing.
 #[test]
 fn success_target_last_write_wins() {
     let h = TorHealth::default();
@@ -165,8 +169,8 @@ fn success_target_last_write_wins() {
     h.record_success_target("second.example", 8080);
     assert_eq!(
         h.last_success_target(),
-        Some(("second.example".to_string(), 8080)),
-        "a newer record_success_target call must overwrite the previous one"
+        None,
+        "no success target may be retained after recording"
     );
 }
 

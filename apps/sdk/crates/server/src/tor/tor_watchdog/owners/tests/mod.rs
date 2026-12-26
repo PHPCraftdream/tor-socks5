@@ -223,6 +223,32 @@ async fn background_start_builds_only_clients_that_are_not_started() {
 }
 
 #[tokio::test]
+async fn a_failed_background_start_is_retried_until_the_member_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    registry.revive_hook = Some(Arc::new(|| Box::pin(async { Ok(()) })));
+    registry.retry_interval = Duration::ZERO;
+    let entry = failed_entry_with_tunnel(&registry, dir.path(), "retry-me").await;
+    let registry = Arc::new(registry);
+
+    let pre = Some(endpoint("retry-me"));
+    let _ = registry.start_background(vec![endpoint("retry-me")]).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !registry.is_ready(&pre).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the failed member never came back");
+    assert!(!entry.state.lock().await.failed);
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(registry.state.lock().await.start_retries.is_empty());
+}
+
+#[tokio::test]
 async fn reservation_distinguishes_credentials_and_global_from_direct() {
     let dir = tempfile::tempdir().unwrap();
     let registry = registry(dir.path());

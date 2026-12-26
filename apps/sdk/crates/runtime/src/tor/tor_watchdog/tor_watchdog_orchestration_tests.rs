@@ -61,7 +61,9 @@ fn handle_with_seeded_alive_bridge(dir: &tempfile::TempDir, config_path: &Path) 
 /// ends in a failure outcome (`StillUnhealthy`, or `TerminateFailed` when
 /// termination itself fails) and bumps `consecutive_failures`.
 fn arm_failing_heal_canary(handle: &TorHandle) {
-    handle.health().record_success_target("10.255.255.1", 1);
+    handle
+        .health()
+        .test_record_success_target("10.255.255.1", 1);
 }
 
 /// Await status publications until `predicate` holds on the latest snapshot,

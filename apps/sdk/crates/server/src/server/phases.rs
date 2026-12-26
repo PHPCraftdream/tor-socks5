@@ -201,6 +201,11 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
                 true,
             )?;
             (ctx.set_stage)(crate::api::ServerStage::Startup);
+            if !cfg.security.block_onion {
+                warn!(
+                    "upstream SOCKS5 egress is enabled while security.block_onion is false; the upstream may resolve .onion names through DNS"
+                );
+            }
             warn_enabled_onion_services_with_upstream(&cfg);
             info!(
                 upstream = %up.address(),

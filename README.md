@@ -47,6 +47,9 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.
 - **Non-blocking logging** to stderr / stdout / file, configurable level and per-target filters.
+  Client and destination addresses (including `.onion` hosts) are privacy-sensitive and
+  appear only at `debug` level (connection established, upstream forwarding, per-listener
+  bind lines); default `info` logs stay address-free.
 
 ## Pre/post proxy pools
 
@@ -55,6 +58,22 @@ account. Every member independently selects SOCKS5 or plain HTTP CONNECT, and a
 pool may mix both. No scheme means SOCKS5; `socks5://` makes it explicit and
 `http://` selects HTTP CONNECT. Each member is `IP:port|username:password`, with
 the credentials suffix optional. Existing credential length/delimiter rules apply.
+
+> **Warning — the exit-to-post leg is plaintext.** The post proxy handshake is
+> negotiated inside the encrypted Tor circuit, but the leg from the Tor exit
+> relay to the post endpoint is plaintext, so SOCKS5 USER/PASS or HTTP Basic
+> credentials of a **post** endpoint are visible to anyone on that path (plain
+> SOCKS5 and plain HTTP CONNECT provide no confidentiality). Use dedicated
+> post-proxy credentials, not credentials reused for other services. Additionally, with
+> `security.block_onion: false`, `.onion` targets may be forwarded to the post
+> proxy as ordinary hostnames (a non-Tor-aware upstream mode cannot handle them
+> and may leak the name through its own DNS or error paths);
+> keep onion blocking enabled when a post pool is configured.
+
+Recovery probes check protocol replies: a SOCKS5 probe is accepted only
+if the reply selects one of the methods the proxy was actually offered, and an
+HTTP probe is accepted only on a complete `HTTP/1.0` or `HTTP/1.1` status line
+(3-digit code, 100–599), capped at 512 bytes excluding the terminating CRLF.
 
 ```text
 pre_proxies: [
@@ -92,11 +111,20 @@ in the background, a few at a time; a client that is still starting is passed
 over while another member is ready, and an account's own pool starts on its first
 use. A member is rotated away from only when the path through its pre proxy fails
 (the client cannot reach Tor or build circuits); errors of the exit, the target
-or a post proxy never rotate it. A quarantined member is probed directly with the
+or a post proxy never rotate it. An unassigned timeout — the setup deadline
+wraps the whole connector, post pool included, so the pre proxy cannot be
+blamed — also does not rotate and does not demote a member. A member other
+than the main one whose background bootstrap fails keeps its retained tunnel
+and retries starting every 30 seconds, independently of quarantine; only a
+client that cannot start behind its pre proxy is quarantined. A quarantined
+member is probed directly with the
 proxy handshake and, once it answers, returns to rotation and its client retries
 starting. The configuration may name at most 16 distinct pre endpoints in total
 (the main client's plus 15 more, one Tor client each); more is rejected at
-startup. Every extra client downloads its own directory data on each start and
+startup. Every distinct effective pool composition (global and per-account,
+for pre and post counted independently) occupies one rotation scope; at most
+64 such sets are supported per direction and more is rejected at startup.
+Every extra client downloads its own directory data on each start and
 adds bridge load, so keep pre pools small.
 
 **Android.** The Android engine serves post pools, globally and per account, with
@@ -144,7 +172,10 @@ client or guarantee network recovery. Model tests establish operation ordering,
 not a real client's route. The separate CI contract includes local real-Tor
 channel checks and negative mutations of channel termination and
 reconfiguration; channel checks alone do not establish a complete
-client → pre → Tor → post → target application exchange. The fixture uses the
+client → pre → Tor → post → target application exchange. The watchdog itself
+never probes user targets through the client: closing the channels is not
+verified by a fresh connection, so a heal that terminates successfully is not
+proof of restored connectivity. The fixture uses the
 Tor 0.4.9.15 source archive with a pinned SHA-256. Its archive signature was not
 verified, so provenance is limited to the source and the recorded checksum.
 
@@ -416,6 +447,7 @@ log.default: info
 log.targets.socks5_proxy: debug
 log.targets.arti_wrapper: debug
 log.targets.bridge_line: debug
+log.targets.tor_socks5_server: info
 log.targets.tor_: warn
 log.targets.arti_: warn
 ## stderr (default) | stdout | file
@@ -424,6 +456,13 @@ log.output: stderr
 log.file:
 ## Colorize on a real terminal; forced off for file/pipe output
 log.ansi: true
+
+## NOTE: `socks5_proxy: debug` (and any `tor_socks5_server: debug` or
+## `trace`) makes debug log lines disclose client origin addresses
+## (IP:port, .onion name). The default config pins `tor_socks5_server: info`;
+## legacy configs that only set `socks5_proxy: debug` still inherit that
+## debug level for the server crate — tighten it if addresses must not be
+## logged.
 
 ## Stale-channel watchdog: rebuilds the Tor client when connects keep
 ## failing against channels left half-open by a silent network change.
@@ -454,6 +493,8 @@ conn_health.interval_secs: 60
 
 ## Optional: egress through an upstream SOCKS5 proxy instead of Tor.
 ## When enabled, Tor is not started and dns_server must stay off.
+## With security.block_onion: false, .onion names can be sent to this
+## non-Tor-aware upstream, exposing them to its DNS and error handling.
 upstream.enabled: false
 upstream.address: 127.0.0.1:9050
 upstream.username:

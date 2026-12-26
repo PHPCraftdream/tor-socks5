@@ -15,10 +15,10 @@ pub struct TorHealth {
     /// *circuits failing*.
     attempts: Arc<AtomicU64>,
     /// `(host, port)` of the most recent successful `TorTunnel::connect`.
-    /// A plain `Mutex` rather than atomics: the value is a `String`, so it
-    /// cannot live in a lock-free cell. Read only by the watchdog (at most
-    /// once per check interval), so contention with the hot-path writer is
-    /// a non-issue.
+    /// Production never retains this (the post-rebuild canary runs with
+    /// `None`, which does no network I/O); the storage exists only under
+    /// `cfg(test)` for synthetic-target scenarios in tests.
+    #[cfg(test)]
     last_success_target: Arc<Mutex<Option<(String, u16)>>>,
     /// Monotonic count of `TorTunnel::connect` failures classified as
     /// `tor_error::ErrorKind::RemoteNetworkTimeout` — the circuit reached
@@ -64,26 +64,35 @@ impl TorHealth {
             .is_some_and(|last| last.elapsed() < window)
     }
 
-    /// Remember the `(host, port)` of the most recent successful
-    /// `TorTunnel::connect`, so the watchdog can later re-try the exact
-    /// same target as a post-rebuild usability canary (see
-    /// [`verify_usable`]). Last-write-wins — we only need *some* recently
-    /// good target, not a history of them.
-    pub fn record_success_target(&self, host: &str, port: u16) {
+    /// Compatibility no-op: production no longer retains the last
+    /// successful connect target. Kept public so callers compile unchanged.
+    pub fn record_success_target(&self, _host: &str, _port: u16) {}
+
+    /// The most recently recorded successful target, if any. Always `None`
+    /// in production; under `cfg(test)` it returns a synthetic target set
+    /// via [`test_record_success_target`].
+    pub(super) fn last_success_target(&self) -> Option<(String, u16)> {
+        #[cfg(not(test))]
+        {
+            None
+        }
+        #[cfg(test)]
+        {
+            self.last_success_target
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+    }
+
+    /// Test-only: set a synthetic success target (e.g. so the heal canary
+    /// attempts a real — doomed — connect in offline orchestration tests).
+    #[cfg(test)]
+    pub(super) fn test_record_success_target(&self, host: &str, port: u16) {
         *self
             .last_success_target
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((host.to_string(), port));
-    }
-
-    /// The most recently recorded successful target, if any. `None` before
-    /// the first success ever recorded on this handle (e.g. process just
-    /// started).
-    pub(super) fn last_success_target(&self) -> Option<(String, u16)> {
-        self.last_success_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
     }
 
     /// Unix-seconds of the last successful connect; 0 until the first

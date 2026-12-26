@@ -73,7 +73,52 @@ pub(crate) fn validate_account_routes(
             upstream,
         )?;
     }
+    validate_distinct_pools(users, global_pre, global_post)?;
     validate_pre_capacity(users, global_pre)
+}
+
+/// Проверить предел различных пулов до обработки запросов.
+///
+/// Ротация держит состояние области на каждый отдельный состав пула
+/// (`route_pool::ScopeMap`, максимум 64 области); при превышении запрос
+/// упал бы уже в рантайме. Здесь тот же метод допуска (`scope_for`)
+/// применяется заранее к глобальным и эффективным пулам включённых
+/// аккаунтов, pre и post считаются независимо в отдельных картах.
+/// Порядок членов не важен: области с одинаковыми членами делятся.
+fn validate_distinct_pools(
+    users: &UsersConfig,
+    global_pre: Option<&ProxyPool>,
+    global_post: Option<&ProxyPool>,
+) -> anyhow::Result<()> {
+    let pre_scopes = route_pool::ScopeMap::new();
+    let post_scopes = route_pool::ScopeMap::new();
+    if let Some(pool) = global_pre {
+        admit_scope(&pre_scopes, pool, "pre_proxies")?;
+    }
+    if let Some(pool) = global_post {
+        admit_scope(&post_scopes, pool, "post_proxies")?;
+    }
+    for user in users.users.iter().filter(|user| user.is_enabled) {
+        if let Some(pool) = proxy_config::resolve_pool(global_pre, user.pre_proxies.as_ref()) {
+            admit_scope(&pre_scopes, &pool, "pre_proxies")?;
+        }
+        if let Some(pool) = proxy_config::resolve_pool(global_post, user.post_proxies.as_ref()) {
+            admit_scope(&post_scopes, &pool, "post_proxies")?;
+        }
+    }
+    Ok(())
+}
+
+/// Открыть область пула заранее; отказ — ошибка запуска, не запроса.
+fn admit_scope(
+    scopes: &route_pool::ScopeMap,
+    pool: &ProxyPool,
+    setting: &str,
+) -> anyhow::Result<()> {
+    scopes
+        .scope_for(pool)
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("{setting}: {error}"))
 }
 
 /// Собственный снимок разрешённых маршрутов.
@@ -147,6 +192,12 @@ where
     }
 }
 
+/// Общие post-пулы обязательны для post-маршрута; их отсутствие — ошибка.
+fn require_post_pools(pools: Option<&PostPools>) -> arti_wrapper::Result<&PostPools> {
+    pools
+        .ok_or_else(|| arti_wrapper::TorError::PostSocks(socks5_proto::client::Error::InvalidInput))
+}
+
 /// Установить соединение через Tor и необязательный post-пул.
 ///
 /// Члены пула перебираются по очереди в пределах общего срока; исчерпанный
@@ -156,16 +207,20 @@ where
 pub(crate) async fn connect_tor_route(
     tor: &arti_wrapper::TorTunnel,
     post: Option<&ProxyPool>,
-    pools: &PostPools,
+    pools: Option<&PostPools>,
     host: &str,
     port: u16,
 ) -> Result<arti_wrapper::RoutedStream, arti_wrapper::TorError> {
     let post_connect = async {
-        let Some(pool) = post else {
-            return Err(arti_wrapper::TorError::PostSocks(
-                socks5_proto::client::Error::InvalidInput,
-            ));
+        let pool = match post {
+            Some(pool) => pool,
+            None => {
+                return Err(arti_wrapper::TorError::PostSocks(
+                    socks5_proto::client::Error::InvalidInput,
+                ));
+            }
         };
+        let pools = require_post_pools(pools)?;
         pools
             .connect(
                 tor,
@@ -196,12 +251,13 @@ pub(crate) trait TorConnector {
 }
 
 /// The connector of the running server: Tor plus the shared post pools.
+/// Pools are `None` on egress paths that never dial Tor (upstream).
 pub(crate) struct RealTorConnector {
-    pools: Arc<PostPools>,
+    pools: Option<Arc<PostPools>>,
 }
 
 impl RealTorConnector {
-    pub(crate) fn new(pools: Arc<PostPools>) -> Self {
+    pub(crate) fn new(pools: Option<Arc<PostPools>>) -> Self {
         Self { pools }
     }
 }
@@ -214,7 +270,7 @@ impl TorConnector for RealTorConnector {
         host: &'a str,
         port: u16,
     ) -> impl std::future::Future<Output = arti_wrapper::Result<RoutedStream>> + Send + 'a {
-        connect_tor_route(tor, post, &self.pools, host, port)
+        connect_tor_route(tor, post, self.pools.as_deref(), host, port)
     }
 }
 

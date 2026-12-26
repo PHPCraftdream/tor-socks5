@@ -16,7 +16,7 @@ use resocks5_net::server::Reply;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::SecurityConfig;
 use crate::route::resolve_admitted_route;
@@ -240,9 +240,11 @@ async fn handle_client(
     block_onion: bool,
     conn_id: u64,
 ) -> Result<()> {
+    // Upstream egress never dials Tor, so it carries no post pools; the
+    // connector fails closed if a post route is ever attempted without them.
     let pools = match &egress {
-        Egress::Tor(tor) => Arc::clone(&tor.pools),
-        Egress::Upstream(_) => Arc::new(PostPools::new()),
+        Egress::Tor(tor) => Some(Arc::clone(&tor.pools)),
+        Egress::Upstream(_) => None,
     };
     handle_client_with_connector(
         client,
@@ -345,7 +347,7 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
     // Global onion gate comes first. The per-account gate below remains
     // useful for CLI deployments that grant onion access selectively.
     if block_onion && socks5_proto::is_onion(host) {
-        warn!(host = %host, "refused .onion connection: blocked by security.block_onion");
+        debug!(host = ?host, "refused .onion connection: blocked by security.block_onion");
         drop(lease);
         req.reply(&mut client, Reply::Forbidden).await.ok();
         return Ok(());
@@ -416,7 +418,7 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
                     return Err(failure.into_error().context(STAGE_CONNECT_TOR));
                 }
             };
-            info!(host = ?host, port = port, "tor connection established");
+            debug!(host = ?host, port = port, "tor connection established");
             reply_established(
                 &conn_health,
                 started_at,
@@ -436,7 +438,7 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
             conn_health.record_relay_closed();
         }
         Egress::Upstream(up) => {
-            info!(host = ?host, port = port, "forwarding through upstream SOCKS5");
+            debug!(host = ?host, port = port, "forwarding through upstream SOCKS5");
             let attempt = Box::pin(up.connect(host, port));
             let Some(upstream_result) = connect_while_open(&client, &pipeline, attempt).await
             else {

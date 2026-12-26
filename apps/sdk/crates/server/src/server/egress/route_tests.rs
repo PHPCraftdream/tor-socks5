@@ -203,6 +203,33 @@ fn pre_capacity_shares_endpoints_and_skips_disabled_accounts() {
     assert!(validate_pre_capacity(&off, None).is_ok());
 }
 
+#[test]
+fn distinct_singleton_post_pools_reject_at_the_65th_scope() {
+    // Каждый отдельный состав post-пула занимает область ротации;
+    // граница детерминирована — 64 области допускаются, 65-я отказ.
+    let users = |count: usize| UsersConfig {
+        users: (0..count)
+            .map(|index| {
+                user(
+                    true,
+                    None,
+                    Some(PoolOverride::Pool(pool(&format!(
+                        "127.0.0.1:{}",
+                        7000 + index
+                    )))),
+                )
+            })
+            .collect(),
+    };
+    assert!(validate_account_routes(&users(64), None, None, false, false).is_ok());
+    let error = validate_account_routes(&users(65), None, None, false, false).unwrap_err();
+    assert!(error.to_string().contains("more than 64"), "{error}");
+    // Выключенный аккаунт не занимает область.
+    let mut off = users(65);
+    off.users[64].is_enabled = false;
+    assert!(validate_account_routes(&off, None, None, false, false).is_ok());
+}
+
 #[tokio::test]
 async fn admitted_route_uses_lease_snapshot_across_reload() {
     let dir = tempfile::tempdir().unwrap();
@@ -306,6 +333,15 @@ fn account_pre_is_independent_of_global_pre() {
         users: vec![user(true, None, Some(endpoint()))],
     };
     assert!(validate_account_routes(&users, None, None, false, false).is_ok());
+}
+
+/// A post route without the shared post pools must fail closed, never dial
+/// direct: `require_post_pools` rejects absent pools and accepts present ones.
+#[test]
+fn post_route_fails_closed_without_shared_pools() {
+    assert!(super::require_post_pools(None).is_err());
+    let pools = arti_wrapper::PostPools::new();
+    assert!(super::require_post_pools(Some(&pools)).is_ok());
 }
 
 fn owner_template_config() -> crate::config::Config {

@@ -28,6 +28,9 @@ pub(super) const SETUP_DEADLINE: Duration = Duration::from_secs(120);
 /// Clients started at the same time when a pool is brought up in the background.
 const START_CONCURRENCY: usize = 3;
 
+/// How long a retry of a failed background start waits between attempts.
+const START_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 struct Entry {
     pre: Option<Socks5PreEndpoint>,
     state: Mutex<EntryState>,
@@ -70,6 +73,9 @@ struct State {
     revivals: Vec<(Socks5PreEndpoint, Option<JoinHandle<()>>)>,
     /// Background start tasks; joined on close like the revivals.
     backgrounds: Vec<Option<JoinHandle<()>>>,
+    /// Endpoints with a retry loop for a failed background start in flight;
+    /// one loop per endpoint at a time.
+    start_retries: Vec<Socks5PreEndpoint>,
 }
 
 #[cfg(test)]
@@ -98,6 +104,9 @@ pub(super) struct OwnerRegistry {
     bootstrap_hook: Option<BootstrapHook>,
     #[cfg(test)]
     revive_hook: Option<ReviveHook>,
+    /// Test-only interval override for the background start retry loop.
+    #[cfg(test)]
+    retry_interval: Duration,
 }
 
 pub(super) struct Owner {
@@ -127,10 +136,13 @@ impl OwnerRegistry {
                 entries: Vec::new(),
                 revivals: Vec::new(),
                 backgrounds: Vec::new(),
+                start_retries: Vec::new(),
             }),
             cancel: CancellationToken::new(),
             close_failed: std::sync::atomic::AtomicBool::new(false),
             pre_scopes: route_pool::ScopeMap::new(),
+            #[cfg(test)]
+            retry_interval: START_RETRY_INTERVAL,
             #[cfg(test)]
             storage_quarantine: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
@@ -187,14 +199,23 @@ impl OwnerRegistry {
         pres: Vec<Socks5PreEndpoint>,
     ) -> Option<JoinHandle<()>> {
         let mut fresh = Vec::new();
+        let mut failed = Vec::new();
         for pre in pres {
             if let Ok(Some(entry)) = self.reserve(Some(pre.clone())).await {
-                if entry.state.try_lock().is_ok_and(|state| !state.attempted) {
-                    fresh.push(pre);
+                // Pending and failed starts are told apart: only a finished,
+                // failed start is scheduled for a retry here. A client still
+                // starting keeps its in-flight construction.
+                if let Ok(state) = entry.state.try_lock() {
+                    if !state.attempted {
+                        fresh.push(pre);
+                    } else if state.failed && state.constructing.is_none() {
+                        failed.push(pre);
+                    }
                 }
             }
         }
         if fresh.is_empty() {
+            self.schedule_start_retries(failed).await;
             return None;
         }
         let registry = Arc::clone(self);
@@ -208,7 +229,14 @@ impl OwnerRegistry {
                 .for_each_concurrent(START_CONCURRENCY, |pre| {
                     let registry = &registry;
                     async move {
-                        let _ = registry.select_endpoint(Some(pre)).await;
+                        if registry.select_endpoint(Some(pre.clone())).await.is_err()
+                            && !registry.is_closing()
+                        {
+                            // A failed start is retried in the background so
+                            // the member does not wait for a request or probe
+                            // to come back.
+                            registry.schedule_start_retries(vec![pre]).await;
+                        }
                     }
                 })
                 .await;
@@ -223,11 +251,68 @@ impl OwnerRegistry {
                 drop(state);
                 task.abort();
                 handle.abort();
+                self.schedule_start_retries(failed).await;
                 return None;
             }
             state.backgrounds.push(Some(task));
         }
+        self.schedule_start_retries(failed).await;
         Some(handle)
+    }
+
+    /// Schedules an indefinite, deduplicated retry loop for owners whose
+    /// background start failed, independent of request scoring: a failed
+    /// member is not quarantined by a skip, so without this it would stay out
+    /// of rotation until a probe happened to run.
+    ///
+    /// The loop retries through the regular revival path (at most one revival
+    /// per endpoint at a time), stops once the member is ready, and observes
+    /// the registry shutdown. The dedup marker is registered under the state
+    /// mutex and the spawned handle is stored in `backgrounds` while it is
+    /// still held, so close() always joins the loop.
+    async fn schedule_start_retries(self: &Arc<Self>, pres: Vec<Socks5PreEndpoint>) {
+        for pre in pres {
+            let mut state = self.state.lock().await;
+            if !state.entries.iter().any(|entry| {
+                entry.pre.as_ref() == Some(&pre)
+                    && entry
+                        .state
+                        .try_lock()
+                        .is_ok_and(|s| s.failed && s.tunnel.is_some())
+            }) {
+                continue;
+            }
+            if state.closed || self.cancel.is_cancelled() || state.start_retries.contains(&pre) {
+                continue;
+            }
+            state.start_retries.push(pre.clone());
+            let registry = Arc::clone(self);
+            #[cfg(test)]
+            let interval = registry.retry_interval;
+            #[cfg(not(test))]
+            let interval = START_RETRY_INTERVAL;
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = registry.cancel.cancelled() => break,
+                        _ = tokio::time::sleep(interval) => {
+                            if registry.is_ready(&Some(pre.clone())).await {
+                                break;
+                            }
+                            // Revive dedups per endpoint; the marker above
+                            // keeps a second loop from being scheduled.
+                            registry.revive(pre.clone()).await;
+                        }
+                    }
+                }
+                if registry.is_ready(&Some(pre.clone())).await {
+                    let mut state = registry.state.lock().await;
+                    state.start_retries.retain(|kept| kept != &pre);
+                }
+            });
+            state.backgrounds.push(Some(task));
+        }
     }
 
     pub(crate) async fn revive(self: &Arc<Self>, pre: Socks5PreEndpoint) {
@@ -575,6 +660,7 @@ impl OwnerRegistry {
                 }
             }
             state.backgrounds.retain(Option::is_some);
+            state.start_retries.clear();
             state.entries.clone()
         };
         use futures::stream::{FuturesUnordered, StreamExt};

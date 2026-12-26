@@ -818,13 +818,10 @@ where
 }
 
 /// Try to actually establish a connection through the client before
-/// declaring a heal attempt successful. `target` is a recently successful
-/// (host, port) pair to retry against; if none is available (process just
-/// started, nothing has ever succeeded), skip verification entirely — treat
-/// the client as usable (nothing better to compare against, and gating
-/// everything on this would block first-ever startup too — though note:
-/// `heal()` only runs after startup already succeeded once, so in practice
-/// `target` should be Some by then).
+/// declaring a heal attempt successful. `target` is a (host, port) pair to
+/// retry against; production always passes `None` (no target is retained),
+/// which short-circuits to `true` without any network I/O. The `Some` path
+/// remains for tests that arm a synthetic target via the `cfg(test)` setter.
 pub(super) async fn verify_usable(tor: &TorTunnel, target: Option<(String, u16)>) -> bool {
     let Some((host, port)) = target else {
         return true;
