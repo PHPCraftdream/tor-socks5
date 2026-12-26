@@ -1,6 +1,6 @@
 //! Owned temp-file save guards and reader-side stale-temp cleanup.
 //!
-//! # Why pid-based staleness is wrong (TS17-01)
+//! # Why pid-based staleness is wrong
 //!
 //! Reader-side cleanup helpers historically inferred staleness from
 //! `pid != std::process::id()`. That is unsound twice over: another pid is
@@ -31,12 +31,12 @@
 //! by the guard's `Drop`), so there is no window in which a canonical temp
 //! exists without a live owner's lock behind it.
 //!
-//! # Why the companion alone is not enough (TS18-01)
+//! # Why the companion alone is not enough
 //!
 //! The companion lock lives on an *unlinkable* name: cleanup removes the
 //! companion file after acquiring its lock, but unlink does not disturb an
 //! already-open locked handle, and a new opener gets a fresh inode — mutual
-//! exclusion breaks (TS18-01). The stable, never-unlinked
+//! exclusion breaks. The stable, never-unlinked
 //! `<target>.templock` file (precedent: `path_lock.rs`) serialises every
 //! (companion, temp) name-state transition: creation (companion open +
 //! `try_lock` + temp create), companion/temp removal in `Drop` and cleanup,
@@ -53,26 +53,67 @@
 //! cleanup's delete-on-missing-companion rule must not be read as a
 //! guarantee over foreign writers.
 //!
-//! # Mandatory vs best-effort templock acquisition (TS19-01)
+//! # Mandatory vs best-effort templock acquisition
 //!
 //! [`TempLock`] has two explicit constructors. Writers and critical
 //! removals (`TempFileGuard::create`, `TempFileGuard::drop`) use the
 //! BLOCKING [`TempLock::acquire`]: skipping there would let two
 //! participants run name-state transitions concurrently, re-opening
-//! TS18-01. Reader-side cleanup (`remove_temp_if_unlocked`, the
+//! that race. Reader-side cleanup (`remove_temp_if_unlocked`, the
 //! orphan-companion sweep) uses the NON-BLOCKING
 //! [`TempLock::try_acquire`]: a busy section means another participant is
 //! mid name-state transition, so the candidate behind it is either live or
 //! about to be resolved by its own owner — the best-effort sweep simply
 //! skips it and a later reader sweeps what remains.
+//!
+//! # Privacy and bounds
+//!
+//! Every file this module creates on Unix — temp, companion, templock — is
+//! owner-only (0600). A stale data temp left by a dead writer is REMOVED
+//! under the companion lock and replaced with a fresh `create_new` inode,
+//! so a reused temp name can never truncate — or inherit the mode of — a
+//! previous writer's file. The blocking templock wait is bounded and
+//! reports a stuck holder as [`io::ErrorKind::WouldBlock`], while real lock
+//! errors keep their own kind (busy vs broken are distinguishable). After a
+//! successful publish rename the save IS in place: a failing
+//! parent-directory fsync is reported as a
+//! [`PublishReport::durability_warning`], never as a failed save.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::file_lock;
 
-/// Test-only interleaving seams for the TS18-01 forcing tests. `park` is a
+// Test-only forcing flag for [`TempFileGuard::rename_into_target_reported`]
+// (and `finish`): set it on the writing thread to make the post-publish
+// parent-directory fsync fail deterministically, on every platform.
+#[cfg(test)]
+thread_local! {
+    pub static FAIL_DIR_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Owner-only permissions for every file this crate creates on Unix:
+/// temp files, their companion locks, the permanent templock and the
+/// sibling transaction locks in [`crate::path_lock`].
+#[cfg(unix)]
+const PRIVATE_MODE: u32 = 0o600;
+
+/// Wait bound for the BLOCKING templock acquisition (`TempLock::acquire`).
+/// The section covers a few syscalls and the kernel releases the lock when
+/// the holder dies, so a healthy wait is microseconds; the bound turns a
+/// pathologically stuck holder into a clear "busy" error instead of an
+/// indefinite hang. It MUST stay above the forcing tests' park timeout
+/// (5 s), so a parked participant is never failed by the bound.
+const TEMPLOCK_WAIT: Duration = Duration::from_secs(15);
+
+/// Poll interval while waiting out a busy templock section.
+const TEMPLOCK_POLL: Duration = Duration::from_millis(25);
+
+/// Test-only interleaving seams for the forcing tests. `park` is a
 /// no-op outside the crate's own unit-test build, so production code carries
 /// no synchronization. A forcing test arms a slot, parks a participant at an
 /// exact interleaving point, and releases it deterministically.
@@ -99,10 +140,8 @@ pub(crate) mod seam {
     pub const NEGATIVE_WAIT: Duration = Duration::from_secs(2);
 
     /// `TempFileGuard::create`: parked before the writer can establish
-    /// ownership of the companion (before its `try_lock`; in the pre-TS18-01
-    /// protocol the companion is already open at this point, in the fixed
-    /// protocol this sits just before the critical section that wraps
-    /// open+try_lock).
+    /// ownership of the companion (just before the critical section that
+    /// wraps open+try_lock).
     pub const CREATE_BEFORE_OWNERSHIP: usize = 0;
     /// `remove_temp_if_unlocked`: parked between `drop(lock)` and
     /// `remove_file(lock_path)` — the unlocked-name unlink window.
@@ -152,6 +191,15 @@ pub(crate) mod seam {
     /// armed slots. Must be the first statement of a spawned participant.
     pub fn enable() {
         ENABLED.with(|e| e.set(true));
+    }
+
+    /// Arm/disarm the forced parent-dir fsync failure (test-only).
+    pub fn arm_dir_fsync_failure() {
+        super::FAIL_DIR_SYNC.with(|f| f.set(true));
+    }
+
+    pub fn disarm_dir_fsync_failure() {
+        super::FAIL_DIR_SYNC.with(|f| f.set(false));
     }
 
     /// Block the calling thread iff this thread opted in AND the slot is
@@ -268,7 +316,7 @@ fn templock_path_for(target: &Path) -> PathBuf {
 /// NEVER unlinked (same rule as [`crate::path_lock::PathLock`]'s sibling
 /// `.lock`): unlinking a lock file that someone still holds open lets a
 /// later opener lock a fresh inode alongside the existing holder — exactly
-/// the TS18-01 substitution. Holding it covers only name-state transitions
+/// exactly that substitution. Holding it covers only name-state transitions
 /// (a few syscalls); writes, fsyncs and the publishing rename stay outside,
 /// so writers of one target do not serialize their payloads.
 struct TempLock {
@@ -276,7 +324,8 @@ struct TempLock {
 }
 
 impl TempLock {
-    /// Open the templock file (created on demand), without locking.
+    /// Open the templock file (created on demand, owner-only on Unix),
+    /// without locking.
     fn open_templock(target: &Path) -> io::Result<File> {
         let templock_path = templock_path_for(target);
         if let Some(dir) = templock_path.parent() {
@@ -284,30 +333,51 @@ impl TempLock {
                 fs::create_dir_all(dir).ok();
             }
         }
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&templock_path)
-            .map_err(|e| with_context(e, "create", &templock_path))
+        open_private(&templock_path, false)
     }
 
-    /// BLOCKING acquisition — the mandatory path. Used ONLY by
-    /// [`TempFileGuard::create`] (ownership establishment) and
-    /// [`TempFileGuard::drop`] (critical removals). A writer/remover MUST
-    /// wait rather than skip: skipping would let two participants run
-    /// name-state transitions concurrently, re-opening TS18-01 (a
-    /// companion unlinked while its writer sits between open and
-    /// `try_lock`; a later sweep then deletes a live writer's temp).
-    /// Waiting is bounded in practice: the section covers a few syscalls,
-    /// and the kernel releases the lock if the holder dies. Reader-side
+    /// BLOCKING acquisition — the mandatory path, BOUNDED at
+    /// [`TEMPLOCK_WAIT`]). Used ONLY by [`TempFileGuard::create`]
+    /// (ownership establishment) and [`TempFileGuard::drop`] (critical
+    /// removals). A writer/remover MUST wait rather than skip: skipping
+    /// would let two participants run name-state transitions concurrently,
+    /// re-opening the race. The bound turns a pathologically stuck holder
+    /// into a clear "busy" error ([`io::ErrorKind::WouldBlock`]) instead of
+    /// an indefinite hang; a real I/O error is returned with its own kind
+    /// preserved (busy and broken are distinguishable). Reader-side
     /// cleanup must NEVER call this — see [`Self::try_acquire`].
     fn acquire(target: &Path) -> io::Result<Self> {
+        Self::acquire_bounded(target, TEMPLOCK_WAIT)
+    }
+
+    /// [`Self::acquire`] with an explicit wait bound; the seam forcing tests
+    /// rely on the bound exceeding their park timeouts.
+    fn acquire_bounded(target: &Path, wait: Duration) -> io::Result<Self> {
+        let templock_path = templock_path_for(target);
         let file = Self::open_templock(target)?;
-        // Blocking: the holder keeps it only for a few syscalls, and the
-        // kernel releases it if the holder dies.
-        file_lock::lock(&file).map_err(|e| with_context(e, "lock", &templock_path_for(target)))?;
-        Ok(Self { file })
+        let deadline = Instant::now() + wait;
+        loop {
+            match file_lock::try_lock(&file) {
+                Ok(()) => return Ok(Self { file }),
+                Err(TryLockError::WouldBlock) => {}
+                // A lock that cannot be taken (unsupported, EINTR
+                // exhaustion, ...) is an error, not "busy".
+                Err(TryLockError::Error(e)) => {
+                    return Err(with_context(e, "lock", &templock_path));
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{} is busy: another participant holds the name-state \
+                         section (waited {wait:?})",
+                        templock_path.display()
+                    ),
+                ));
+            }
+            std::thread::sleep(TEMPLOCK_POLL);
+        }
     }
 
     /// NON-BLOCKING acquisition — the best-effort reader-cleanup path.
@@ -320,10 +390,17 @@ impl TempLock {
     /// remains. NEVER call this from a writer or a critical removal —
     /// see [`Self::acquire`].
     fn try_acquire(target: &Path) -> io::Result<Self> {
+        let templock_path = templock_path_for(target);
         let file = Self::open_templock(target)?;
-        file_lock::try_lock(&file)
-            .map_err(|e| with_context(e.into(), "try_lock", &templock_path_for(target)))?;
-        Ok(Self { file })
+        match file_lock::try_lock(&file) {
+            Ok(()) => Ok(Self { file }),
+            // Busy, not broken: reported as WouldBlock.
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("try_lock {}: busy", templock_path.display()),
+            )),
+            Err(TryLockError::Error(e)) => Err(with_context(e, "try_lock", &templock_path)),
+        }
     }
 }
 
@@ -336,7 +413,7 @@ impl Drop for TempLock {
 /// Pure name builder: canonical temp-file name for a target whose file name
 /// is `target_name`. ONE source of truth for the format; [`parse_temp_name`]
 /// is its exact inverse (recogniser), so a writer and every reader can never
-/// drift apart (TS17-04).
+/// drift apart.
 pub fn temp_file_name(target_name: &str, pid: u32, seq: u64) -> String {
     format!(".{target_name}.{pid}.{seq}.tmp")
 }
@@ -345,7 +422,7 @@ pub fn temp_file_name(target_name: &str, pid: u32, seq: u64) -> String {
 /// canonical temp name for `target_name`. Malformed suffixes (non-numeric or
 /// out-of-range pid, missing/extra segments, wrong extension, missing pid
 /// segment) must return None — they are never "our" temps and are never
-/// cleaned (TS17-01). A companion lock file ends in an extra `.lock`
+/// cleaned. A companion lock file ends in an extra `.lock`
 /// segment, so it is rejected here and never mistaken for a temp.
 pub fn parse_temp_name(entry_name: &str, target_name: &str) -> Option<(u32, u64)> {
     let rest = entry_name
@@ -374,6 +451,64 @@ fn with_context(e: io::Error, op: &str, path: &Path) -> io::Error {
     io::Error::new(e.kind(), format!("{op} {}: {e}", path.display()))
 }
 
+/// Map a companion `try_lock` failure to an `io::Error`: `WouldBlock` means
+/// the temp is owned by a live writer; a real lock error keeps its kind.
+fn companion_error(error: TryLockError, temp: &Path) -> io::Error {
+    match error {
+        TryLockError::WouldBlock => io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!("temp {} is owned by a live writer", temp.display()),
+        ),
+        TryLockError::Error(e) => with_context(e, "lock", temp),
+    }
+}
+
+/// Open `path` owner-only on Unix. With `truncate` the path is a data temp:
+/// any stale file is removed first (only NotFound ignored) and the file is
+/// created with `create_new`, so a reused name never inherits a stale
+/// inode's content or mode; the mode is 0600 at creation. Lock paths keep
+/// `create` (the templock is never unlinked) and propagate any
+/// `set_permissions` failure so a reused lock cannot keep a broader mode.
+fn open_private(path: &Path, truncate: bool) -> io::Result<File> {
+    if truncate {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(with_context(e, "remove stale temp", path)),
+        }
+    }
+    #[cfg(unix)]
+    let options = {
+        let mut o = OpenOptions::new();
+        o.write(true);
+        if truncate {
+            o.create_new(true);
+        } else {
+            o.create(true);
+        }
+        o.mode(PRIVATE_MODE);
+        o
+    };
+    #[cfg(not(unix))]
+    let options = {
+        let mut o = OpenOptions::new();
+        o.write(true);
+        if truncate {
+            o.create_new(true);
+        } else {
+            o.create(true);
+        }
+        o
+    };
+    let file = options
+        .open(path)
+        .map_err(|e| with_context(e, "create", path))?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(PRIVATE_MODE))
+        .map_err(|e| with_context(e, "set_permissions", path))?;
+    Ok(file)
+}
+
 /// Sibling temp path for `target` with the caller's unique `seq`.
 /// Returns InvalidInput if `target` has no file name.
 pub fn temp_path_for(target: &Path, seq: u64) -> io::Result<PathBuf> {
@@ -389,7 +524,7 @@ pub fn temp_path_for(target: &Path, seq: u64) -> io::Result<PathBuf> {
 /// An owned temp file on the way to `target`, with its ownership proven by
 /// an exclusive lock on a companion file.
 ///
-/// Ownership protocol (TS17-01): the guard holds an advisory exclusive
+/// Ownership protocol: the guard holds an advisory exclusive
 /// `File::lock` on `<temp>.lock` from before the temp file exists until
 /// after the temp is gone. A concurrent reader's cleanup deletes a canonical
 /// temp only when it can acquire that companion's lock — the kernel releases
@@ -447,36 +582,23 @@ impl TempFileGuard {
         // The companion is created (not create_new: a dead owner may have
         // left one behind) and locked BEFORE the temp exists, so the temp is
         // never visible without a live owner's lock standing behind it.
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| with_context(e, "create", &lock_path))?;
+        // Created owner-only.
+        let lock = open_private(&lock_path, false)?;
         // try_lock, not lock: (pid, seq) is unique per live writer, so a held
         // companion means a name collision that must be reported rather than
         // waited on. The templock guard drops on return, releasing the
-        // section.
-        if file_lock::try_lock(&lock).is_err() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                format!("temp {} is owned by a live writer", temp.display()),
-            ));
-        }
+        // section. "Held by a live writer" (WouldBlock) is reported
+        // distinctly from a lock that genuinely cannot be taken.
+        file_lock::try_lock(&lock).map_err(|error| companion_error(error, &temp))?;
 
-        // Truncating is safe: the companion lock above already proves we own
-        // this name, so any leftover content belongs to a dead writer.
-        let file = match OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)
-        {
+        // open_private removes any stale temp and creates a fresh inode, so
+        // this name never inherits a dead writer's content or mode.
+        let file = match open_private(&temp, true) {
             Ok(file) => file,
             Err(e) => {
                 drop(lock);
                 let _ = fs::remove_file(&lock_path); // still inside the section
-                return Err(with_context(e, "create", &temp));
+                return Err(e);
             }
         };
 
@@ -522,28 +644,80 @@ impl TempFileGuard {
 
     /// fsync + rename temp → target + parent-dir fsync. Marks the guard
     /// done on success; on error the guard's Drop still removes the temp.
-    pub fn finish(mut self) -> io::Result<()> {
+    /// A failing parent-directory fsync is NOT an error here: the
+    /// rename already succeeded, so the save IS in place — reporting it as
+    /// a failure made callers (auth login, `users add`, the bridge-history
+    /// writer) reject or retry an already-persisted save. Use
+    /// [`Self::finish_reported`] when the durability warning matters.
+    pub fn finish(self) -> io::Result<()> {
+        self.finish_reported().map(|_| ())
+    }
+
+    /// Like [`Self::finish`], but returns the post-publish durability
+    /// warning (a failed parent-directory fsync) separately from success
+    /// so the caller can log it without failing the save.
+    pub fn finish_reported(mut self) -> io::Result<PublishReport> {
         self.fsync()?;
-        self.rename_into_target()
+        self.rename_into_target_reported()
     }
 
     /// rename temp → target + parent-dir fsync without fsync of the data
-    /// (caller fsynced earlier). Same done/error semantics as [`Self::finish`].
-    pub fn rename_into_target(mut self) -> io::Result<()> {
+    /// (caller fsynced earlier). Same done/error semantics as
+    /// [`Self::finish`].
+    pub fn rename_into_target(self) -> io::Result<()> {
+        self.rename_into_target_reported().map(|_| ())
+    }
+
+    /// Like [`Self::rename_into_target`], but reports the post-publish
+    /// parent-directory fsync failure as a warning.
+    pub fn rename_into_target_reported(mut self) -> io::Result<PublishReport> {
         // Close the data handle first: the published target must carry no
         // open handle of ours into the reader's hands.
         self.file.take();
         fs::rename(&self.temp, &self.target).map_err(|e| with_context(e, "rename", &self.temp))?;
+        let durability_warning = self.sync_parent_dir();
+        self.done = true;
+        Ok(PublishReport {
+            persisted: true,
+            durability_warning,
+        })
+    }
+
+    /// Best-effort fsync of the target's parent directory (Unix only);
+    /// returns the failure as a warning instead of propagating it.
+    fn sync_parent_dir(&self) -> Option<io::Error> {
+        #[cfg(test)]
+        if FAIL_DIR_SYNC.get() {
+            return Some(io::Error::other("forced sync error"));
+        }
         #[cfg(unix)]
         {
             let dir = crate::parent_dir(&self.target).to_path_buf();
             fs::File::open(&dir)
                 .and_then(|d| d.sync_all())
-                .map_err(|e| with_context(e, "fsync dir", &dir))?;
+                .err()
+                .map(|e| with_context(e, "fsync dir", &dir))
         }
-        self.done = true;
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            None
+        }
     }
+}
+
+/// Outcome of a publish ([`TempFileGuard::finish_reported`] /
+/// [`TempFileGuard::rename_into_target_reported`]).
+#[derive(Debug)]
+pub struct PublishReport {
+    /// Whether the temp was renamed onto the target. Always `true` when the
+    /// publish call returns `Ok`; the file content is on disk under the
+    /// target name.
+    pub persisted: bool,
+    /// Failure of the post-publish parent-directory fsync, if any.
+    /// The file itself was successfully renamed into place; on filesystems
+    /// that do not support directory fsyncs this recurs on every save and
+    /// must be logged, not treated as a failed save.
+    pub durability_warning: Option<io::Error>,
 }
 
 impl Drop for TempFileGuard {
@@ -576,7 +750,7 @@ impl Drop for TempFileGuard {
 /// NotFound), false if a live owner holds it, the templock section is busy,
 /// or the attempt errored.
 ///
-/// The templock section is acquired NON-blocking (TS19-01): this is
+/// The templock section is acquired NON-blocking: this is
 /// best-effort reader cleanup, so a busy section — another writer or
 /// cleanup mid name-state transition — means this candidate is SKIPPED
 /// (returns false) instead of being waited on.
@@ -609,7 +783,7 @@ pub fn remove_temp_if_unlocked(target: &Path, temp: &Path) -> bool {
 /// [`remove_temp_if_unlocked`]. Read-only with respect to any live writer.
 /// Best-effort overall: a missing directory or unreadable entries are
 /// silently ignored (same policy as the helpers this replaces). Candidates
-/// are also SKIPPED while the target's templock section is busy (TS19-01):
+/// are also SKIPPED while the target's templock section is busy:
 /// the sweep never blocks on, or races behind, an in-flight name-state
 /// transition; a later reader sweeps what remains.
 pub fn cleanup_temp_files(target: &Path) {
@@ -652,7 +826,7 @@ pub fn cleanup_temp_files_with(target: &Path, legacy_match: impl Fn(&str) -> boo
     }
     for (lock, temp) in orphan_locks {
         // Re-check orphanhood INSIDE the section: a writer may have created
-        // the temp between the scan above and now. Non-blocking (TS19-01):
+        // the temp between the scan above and now. Non-blocking:
         // a busy section means this orphan is mid-transition elsewhere, so
         // skip it — a later reader sweeps what remains.
         let Ok(_section) = TempLock::try_acquire(target) else {

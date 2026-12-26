@@ -109,8 +109,7 @@ fn install(mgr: &dyn ServiceManager, config_override: Option<&Path>) -> Result<(
     // config there if none exists yet, so the service can actually start.
     let config_path = resolve_config_path(config_override)?;
     if !config_path.exists() {
-        crate::config::Config::default()
-            .write(&config_path)
+        crate::config::Config::create_default(&config_path)
             .with_context(|| format!("creating default config at {}", config_path.display()))?;
         println!("created default config at {}", config_path.display());
     }

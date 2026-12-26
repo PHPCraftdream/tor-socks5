@@ -24,7 +24,14 @@ tor-socks5 service install --user
 - Resolves the binary path (`current_exe`) and an **absolute** config path. Because a service
   has an unpredictable working directory, the config path is pinned into the service definition;
   if no `--config` is given, `tor-socks5.ktav` in the current directory is used. A default
-  config (with its bridges file) is created there if none exists, so the service can start.
+  config (with its bridges file) is created there if none exists, so the service can start;
+  an existing bridges file is preserved, never overwritten by the default creation.
+- On Unix, newly created or replaced guarded data and lock files (config, bridges, users,
+  onion services, DNS history) get mode 0600, owned by the writer's user;
+  existing SQLite databases, their `-wal`/`-shm` sidecars and their locks are tightened on
+  open; other files left by older versions with looser modes are not changed in place — check
+  them manually. Protect the containing directories (including Windows ACLs), and run the
+  CLI as the service user, on Unix and Windows alike.
 - Enables start-on-boot and an on-failure restart policy.
 
 So install from the directory holding your config, or pass `--config`:
