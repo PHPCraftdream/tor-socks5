@@ -1,10 +1,40 @@
 # bridge-store
 
-Persistent per-bridge health tracking: TCP-probe failure counters, rate-limited failure bumps, latency stamps, and pruning of bridges that fail too often — kept in a plain line-based file next to the active config.
+`BridgeStore` tracks probe and circuit health by canonical bridge identity.
+Saves use an atomic temp-file rename. A missing log loads as empty. Malformed
+or invalid UTF-8 rows are skipped; pending metadata does not leak across an
+invalid UTF-8 row. Other read errors propagate.
 
-Built for bridge managers that run as more than one process: in the tor-socks5 project a CLI angel and an Android app both probe bridges, and both want to remember which ones tend to work across restarts. A missing file loads as an empty store; every save publishes atomically (temp file + rename), so a crash mid-save never corrupts the health log.
+`note_probe_round` ignores rounds with no responders, including pruning.
+Otherwise, responses reset probe failures and record latency; failures count
+at most once per `fail_window`. The store returns entries reaching either
+threshold for config removal. It evicts ordinary failures but retains retired
+identities as persistent tombstones, even after successful observations or
+config removal. Later rounds can return them again. Set either threshold
+(`max_fails` or `max_circuit_fails`) to `0` or `u32::MAX` to disable
+that rule independently. Ordinary circuit failures saturate below the retirement
+sentinel. Disabling pruning does not undo retirement.
 
-Health is driven by what this process controls directly — probe-layer reachability. A successful probe resets the failure counter and stamps the latency; a failed probe bumps it at most once per `fail_window` (a burst of retries counts once); once the consecutive-failure counter reaches its limit, the bridge is pruned and returned to the caller, which should also drop it from its config.
+Ordinary eviction preserves prior channel or circuit confirmation as a
+`# confirmed-v1 <bridge line>` comment. `has_confirmation_history` uses it
+to protect that identity from stale-twin cleanup. It grants no health or
+ranking credit, even if a new probe creates a fresh health entry.
+
+Config removal is a caller decision: tor-socks5 skips the whole pruning edit
+if fewer than three distinct usable bridges would remain.
+
+## Downloaded bridges
+
+`DownloadedBridges` stores sensitive full bridge lines in `<stem>.bridges.downloaded`,
+separate from health. Copy and back it up with the config. Load it after reading
+the config snapshot. Absence means no marks (legacy/manual); the configured
+lines cannot reconstruct them. An unreadable or malformed file fails closed
+for probing and recording.
+
+Use `record_added` under the config lock before promotion or `record_candidates`
+before handoff. Marks persist after removal or a failed handoff, so the same
+canonical identity still gets public-only probes if re-added. This policy does
+not constrain independent transport lookups.
 
 ## Usage
 

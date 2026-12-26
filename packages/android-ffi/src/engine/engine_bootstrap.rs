@@ -676,7 +676,13 @@ pub(super) async fn stall_watchdog(
                 let mut round = tokio::select! {
                     biased;
                     _ = reprobe_stop_rx.changed() => return,
-                    round = bridge_probe::probe_round_with_policy(reprobe_bridges.clone(), BRIDGE_REPROBE_TIMEOUT, reprobe_health.resolver_policy) => round,
+                    round = probe_configured(reprobe_bridges.clone(), BRIDGE_REPROBE_TIMEOUT, &reprobe_health) => match round {
+                        Ok(round) => round,
+                        Err(error) => {
+                            warn!(%error, "watchdog: skipping probe without bridge origins");
+                            return;
+                        }
+                    },
                 };
                 if crate::jni_verify::cancel::cancellable(
                     reprobe_stop_rx.clone(),
@@ -742,12 +748,15 @@ pub(super) async fn stall_watchdog(
                         unique = unique.len(),
                         duplicates, "watchdog: bridge auto-fetch complete"
                     );
-                    record_auto_fetched_bridges(
-                        reprobe_health.config_path.as_deref(),
-                        unique,
-                        reprobe_stop_rx.clone(),
-                    )
-                    .await;
+                    if !unique.is_empty() {
+                        let _ = super::origins::probe_auto_fetched(
+                            unique,
+                            BRIDGE_REPROBE_TIMEOUT,
+                            &reprobe_health,
+                            reprobe_stop_rx.clone(),
+                        )
+                        .await;
+                    }
                 }
             });
         }

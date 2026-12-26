@@ -136,6 +136,18 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         }
 
         let (unique, duplicates) = bridge_fetcher::dedup_bridges(fetched);
+        let unique = rt
+            .block_on(engine::mark_downloads(
+                Some(std::path::PathBuf::from(&config_path_str)),
+                cfg.bridges.clone(),
+                unique,
+            ))
+            .inspect_err(|_| {
+                let _ = env.throw_new(
+                    "java/lang/RuntimeException",
+                    "could not record bridge origins",
+                );
+            })?;
         info!(unique = unique.len(), duplicates, "bridge refresh complete");
 
         let joined = unique
@@ -251,11 +263,18 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
                 anyhow::anyhow!(msg)
             })?;
 
-        let mut round = rt.block_on(bridge_probe::probe_round_with_policy(
-            candidates.clone(),
-            Duration::from_secs(5),
-            bridge_health.resolver_policy,
-        ));
+        let mut round = rt
+            .block_on(engine::probe_configured(
+                candidates.clone(),
+                Duration::from_secs(5),
+                &bridge_health,
+            ))
+            .inspect_err(|_| {
+                let _ = env.throw_new(
+                    "java/lang/RuntimeException",
+                    "could not read bridge origins",
+                );
+            })?;
         let alive = round.alive.len();
         let unmeasured = round.unmeasured.len();
         engine::persist_and_rank_probe(&candidates, &mut round, &bridge_health);
