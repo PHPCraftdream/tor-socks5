@@ -42,7 +42,7 @@ async fn run_phase_shutdown(
     let tunnel = arti_wrapper::TorTunnel::create_unbootstrapped_with(settings.clone()).unwrap();
     let handle = tor_socks5_runtime::tor_watchdog::TorHandle::new_with_settings(tunnel, &settings);
     let mut set_stage = |_stage: crate::api::ServerStage| {};
-    let mut on_ready = |_: Vec<std::net::SocketAddr>| {};
+    let mut on_ready = |_: crate::api::Ready| {};
     let writer_started = std::sync::atomic::AtomicBool::new(false);
     let mut shutdown = std::pin::pin!(std::future::pending::<()>());
     let mut ctx = crate::server::phases::RunContext {
@@ -59,6 +59,9 @@ async fn run_phase_shutdown(
         })),
         binding: None,
         actual_addresses: Vec::new(),
+        dns_tx: None,
+        dns_rx: tokio::sync::watch::channel(Vec::new()).1,
+        metrics: None,
         auth_state: None,
         owner_template: None,
         pre_socks: None,
