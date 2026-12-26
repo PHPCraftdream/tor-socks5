@@ -243,16 +243,19 @@ class WorkflowGuardsMixin:
         line = cmds[0]
         code, _, comment = line.partition(" #")
         self.assertNotIn("echo", code, "planner command must be executed, not echoed")
-        self.assertRegex(code, r"^\s*python3? -I ",
-                         "planner command must be an anchored python -I invocation")
         self.assertNotIn(PLANNER, comment, "inline # must not hide the planner command")
-        for flag, forwarded in (("--event", '"$EVENT"'), ("--mode", '"$MODE"')):
-            hits = re.findall(re.escape(flag) + r"\s+(\S+)", code)
-            self.assertEqual(1, len(hits),
-                             f"planner command must pass {flag} exactly once, got: {hits}")
-            self.assertEqual(forwarded, hits[0],
-                             f"{flag} must forward the {forwarded} variable, got: "
-                             f"{hits[0] if hits else None}")
+
+        # Anchor the real invocation: the whole command is the planner run
+        # redirected to plan.json, with every workflow variable forwarded
+        # exactly once; any extra/duplicate --event/--mode spelling, including
+        # `--flag=value`, breaks the anchored regex (ci_planner.py:817-820).
+        self.assertRegex(
+            code,
+            rf'^\s*python3? -I {re.escape(PLANNER)} --event "\$EVENT"'
+            rf' --base "\$BASE" --head "\$HEAD" --base-ref "\$BASE_REF"'
+            rf' --mode "\$MODE"\s*>\s*plan\.json\s*$',
+            "planner must forward workflow variables exactly once")
+        for flag in ("--event", "--mode"):
             self.assertNotIn(flag, comment,
                              "inline # must not hide planner arguments")
 
@@ -284,18 +287,19 @@ class WorkflowGuardsMixin:
         self.assertIsNotNone(job, "release.yml must have a release job")
         steps = steps_of(job)
 
-        pub_steps = [i for i, s in enumerate(steps)
-                     if uncommented(s, "bash .github/release/publish.sh")]
+        pub_steps = [(i, publish_run_lines(s))
+                     for i, s in enumerate(steps) if publish_run_lines(s)]
         self.assertEqual(2, len(pub_steps),
                          "release job must have exactly preflight + final publish")
 
-        pre_i = pub_steps[0]
+        pre_i, pre_lines = pub_steps[0]
         pre = steps[pre_i]
         assert_enabled(self, pre, "preflight")
-        self.assertIn("id: preflight", pre, "preflight step must carry id: preflight")
-        pre_run = uncommented(pre, "bash .github/release/publish.sh --preflight")
-        self.assertEqual(1, len(pre_run),
+        self.assertEqual(1, len(pre_lines),
+                         "preflight step must carry exactly one publish.sh run")
+        self.assertEqual(" --preflight", pre_lines[0][1],
                          "preflight run must invoke publish.sh --preflight")
+        self.assertIn("id: preflight", pre, "preflight step must carry id: preflight")
 
         att_i = step_index(
             steps,
@@ -324,13 +328,37 @@ class WorkflowGuardsMixin:
                          "attest subject-path must consume preflight subjects "
                          "on an exact active line")
 
-        final = steps[pub_steps[1]]
+        final = steps[pub_steps[1][0]]
         assert_enabled(self, final, "final publish")
-        final_run = uncommented(final, "bash .github/release/publish.sh")
-        self.assertTrue(all("--preflight" not in l for l in final_run),
-                        "final publish must not be the preflight invocation")
+        final_lines = pub_steps[1][1]
+        self.assertEqual(1, len(final_lines),
+                         "final publish step must carry exactly one publish.sh run")
+        self.assertEqual("", final_lines[0][1],
+                         "final publish must be the bare publish.sh invocation, "
+                         "not the preflight invocation")
         self.assertLess(pre_i, att_i, "preflight must precede attest")
-        self.assertLess(att_i, pub_steps[1], "attest must precede the final publish")
+        self.assertLess(att_i, pub_steps[1][0],
+                        "attest must precede the final publish")
+
+
+PUBLISH_RUN = re.compile(
+    r"^\s*run:\s*bash \.github/release/publish\.sh( --preflight)?(?:\s+#.*)?$")
+
+
+def publish_run_lines(step):
+    """Active anchored `run:` lines invoking publish.sh, with their argv tail.
+
+    An echoed command (`run: echo bash ...`) does not match, and an inline
+    YAML comment is tolerated only after the exact anchored command.
+    """
+    hits = []
+    for l in step.splitlines():
+        if l.lstrip().startswith("#"):
+            continue
+        m = PUBLISH_RUN.match(l)
+        if m:
+            hits.append((l, m.group(1) or ""))
+    return hits
 
 
 def job_names(workflow_text):
@@ -494,6 +522,25 @@ class WorkflowMutationTests(WorkflowGuardsMixin, unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assert_plan_step_wiring(mutated)
 
+    def test_equals_mode_mutation_is_caught(self):
+        # argparse `store` keeps the last --mode; an inserted --mode=affected
+        # before the plan.json redirect must not slip past the anchor.
+        ci = self.read(CI)
+        mutated = ci.replace('--mode "$MODE" > plan.json',
+                             '--mode "$MODE" --mode=affected > plan.json', 1)
+        self.assertNotEqual(ci, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_equals_event_mutation_is_caught(self):
+        # Same for --event=push: last occurrence would win in argparse.
+        ci = self.read(CI)
+        mutated = ci.replace('--event "$EVENT"',
+                             '--event "$EVENT" --event=push', 1)
+        self.assertNotEqual(ci, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
     def test_disabled_plan_step_is_caught(self):
         ci = self.read(CI)
         mutated = ci.replace("      - id: plan\n",
@@ -636,6 +683,15 @@ class WorkflowMutationTests(WorkflowGuardsMixin, unittest.TestCase):
     def test_preflight_removed_flag_is_caught(self):
         rel = self.read(RELEASE)
         mutated = rel.replace("publish.sh --preflight", "publish.sh", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_preflight_echoed_run_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace(
+            "run: bash .github/release/publish.sh --preflight",
+            "run: echo bash .github/release/publish.sh --preflight", 1)
+        self.assertNotEqual(rel, mutated)
         with self.assertRaises(AssertionError):
             self.assert_release_chain(mutated)
 
