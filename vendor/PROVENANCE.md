@@ -80,13 +80,13 @@ configuration; source diffs identify divergence, not its author or license.
 | `tor-chanmgr` | `.cargo-ok` | `Cargo.toml`, `src/builder.rs`, `src/config.rs`, `src/lib.rs`, `src/mgr/select.rs`, `src/mgr/state.rs`, `src/mgr.rs` |
 | `tor-circmgr` | `.cargo-ok` | `Cargo.toml`, `src/config.rs`, `src/hspool/pool.rs`, `src/hspool.rs`, `src/lib.rs`, `src/mocks.rs`, `src/path/exitpath.rs`, `src/path/hspath.rs`, `src/path.rs`, `src/timeouts/pareto.rs` |
 | `tor-dirclient` | `.cargo-ok`, `src/local_test.rs` | `Cargo.toml`, `src/err.rs`, `src/lib.rs` |
-| `tor-dirmgr` | `.cargo-ok` | `Cargo.toml`, `src/bridgedesc.rs`, `src/err.rs`, `src/shared_ref.rs` |
+| `tor-dirmgr` | `.cargo-ok`, `src/time_arith.rs` | `Cargo.toml`, `src/bridgedesc.rs`, `src/err.rs`, `src/lib.rs`, `src/shared_ref.rs`, `src/state.rs`, `src/storage/sqlite.rs` |
 | `tor-guardmgr` | `.cargo-ok` | `Cargo.toml`, `src/events.rs`, `src/guard.rs`, `src/lib.rs`, `src/pending.rs`, `src/sample.rs` |
 | `tor-ptmgr` | none observed | `Cargo.toml`, `src/ipc.rs`, `src/lib.rs`, `src/managed.rs` |
 | `saturating-time` | `.cargo-ok` | `Cargo.toml`, `src/internal.rs`, `src/lib.rs` |
 
 All eight vendor `README.md` files were byte-equal to their extracted archive
-READMEs (SHA-256 comparison). The two vendor-only Rust paths above are local
+READMEs (SHA-256 comparison). The vendor-only Rust paths above are local
 additions relative to the archives; source changes and additions alone do not
 establish authorship or licensing for patches. The README's patch table also
 identifies local patches, including `tor-circmgr` service-circuit-hop changes;
@@ -94,6 +94,21 @@ that description is not a rights grant. `saturating-time` 0.6.0 itself adopted
 the lazy `saturating_add`/`saturating_sub` arithmetic and a termination check
 of the limit search, so its remaining differences are marker comments, ignored
 tests and one regression test.
+
+Post-sync addition (recorded here as a bounded local edit, still against the
+0.48.0 baseline): `tor-dirmgr` carries a local backport of TROVE-2026-073
+(Arti 2.9.0, upstream issue #2690), which fixes cache date arithmetic that
+could panic on overflow. The backport applies saturating cache date math with
+a checked reset and cutoff. As an extra local safeguard beyond the upstream
+fix, blobs whose modification times are unrepresentable in that arithmetic
+are retained rather than deleted, so an unrepresentable mtime cannot cause a
+wrong expiry deletion. The backport was compared with the
+published `tor-dirmgr` 0.49.0 archive (SHA-256
+`ceed9e6665621160a7065f3bb56f7bbc77b85aff362f0950415dd882e8c22af9`). It
+touches `src/lib.rs`, `src/state.rs`, `src/storage/sqlite.rs` and adds the
+vendor-only `src/time_arith.rs`; this is not a version bump, and the backport
+should be removed on the next sync once the upstream fix is in the vendored
+baseline.
 
 ## Published license offers and delivered text
 

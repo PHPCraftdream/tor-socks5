@@ -1,3 +1,4 @@
+// tor-socks5 local patch: checked reset deadlines.
 //! Implementation for the primary directory state machine.
 //!
 //! There are three (active) states that a download can be in: looking
@@ -725,10 +726,10 @@ impl<R: Runtime> DirState for GetCertsState<R> {
     }
 
     fn reset_time(&self) -> Option<SystemTime> {
-        Some(
-            self.consensus_meta.lifetime().valid_until()
-                + self.config.tolerance.post_valid_tolerance(),
-        )
+        Some(crate::time_arith::reset_at(
+            self.consensus_meta.lifetime().valid_until(),
+            self.config.tolerance.post_valid_tolerance(),
+        ))
     }
     fn reset(self: Box<Self>) -> Box<dyn DirState> {
         let cache_usage = if self.cache_usage == CacheUsage::CacheOnly {
@@ -929,8 +930,10 @@ impl<R: Runtime> GetMicrodescsState<R> {
         prev_netdir: Option<Arc<dyn PreviousNetDir>>,
         #[cfg(feature = "dirfilter")] filter: Arc<dyn crate::filter::DirFilter>,
     ) -> Self {
-        let reset_time =
-            consensus.lifetime().valid_until() + config.tolerance.post_valid_tolerance();
+        let reset_time = crate::time_arith::reset_at(
+            consensus.lifetime().valid_until(),
+            config.tolerance.post_valid_tolerance(),
+        );
         let n_microdescs = consensus.relays().len();
 
         let params = &config.override_net_params;
