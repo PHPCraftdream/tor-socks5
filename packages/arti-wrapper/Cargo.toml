@@ -21,7 +21,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 # Server-side onion service support (arti-client/onion-service-service).
-onion-service = ["arti-client/onion-service-service"]
+# Stable vanguards are required for hosted onion services; enable them only
+# along with this hosting feature, not for ordinary client-only builds.
+onion-service = ["arti-client/onion-service-service", "arti-client/vanguards"]
 
 [dependencies]
 arti-client.workspace = true
