@@ -12,8 +12,16 @@
 //!
 //! ```ktav
 //! users: [
-//!     { name: alice, hash: $argon2id$..., is_enabled: true }
-//!     { name: bob,   hash: $argon2id$..., is_enabled: false }
+//!     {
+//!         name: alice
+//!         hash: $argon2id$...
+//!         is_enabled: true
+//!     }
+//!     {
+//!         name: bob
+//!         hash: $argon2id$...
+//!         is_enabled: false
+//!     }
 //! ]
 //! ```
 
@@ -307,7 +315,9 @@ allowed_clients: 192.168.1*
         let path = dir.join("users-socks5.ktav");
         fs::write(
             &path,
-            format!("users: [{{ name: legacy, hash: {LEGACY_HASH} }}]\n"),
+            format!(
+                "users: [\n    {{\n        name: legacy\n        hash: {LEGACY_HASH}\n    }}\n]\n"
+            ),
         )
         .unwrap();
         let legacy = UsersConfig::load(&path).unwrap();
@@ -472,9 +482,19 @@ allowed_clients: 192.168.1*
     /// Hashes are canonical dummy PHC strings so `load` validation passes.
     const HAND_EDITED: &str = "## Accounts of the proxy.
 users: [
-    { name: alice, hash: $argon2id$v=19$m=5120,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, is_enabled: true, allowed_onion: false }
+    {
+        name: alice
+        hash: $argon2id$v=19$m=5120,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        is_enabled: true
+        allowed_onion: false
+    }
     ## bob is the test account
-    { name: bob, hash: $argon2id$v=19$m=5120,t=2,p=1$CCCCCCCCCCCCCCCCCCCCCA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA, is_enabled: true, allowed_onion: false }
+    {
+        name: bob
+        hash: $argon2id$v=19$m=5120,t=2,p=1$CCCCCCCCCCCCCCCCCCCCCA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        is_enabled: true
+        allowed_onion: false
+    }
 ]
 ";
 
@@ -767,7 +787,7 @@ users: [
         fs::write(
             &path,
             format!(
-                "users: [\n    {{ name: legacy, hash: {LEGACY_HASH} }}\n    {{ name: modern, hash: $argon2id$v=19$m=19456,t=2,p=1${SALT22}${HASH43} }}\n]\n"
+                "users: [\n    {{\n        name: legacy\n        hash: {LEGACY_HASH}\n    }}\n    {{\n        name: modern\n        hash: $argon2id$v=19$m=19456,t=2,p=1${SALT22}${HASH43}\n    }}\n]\n"
             ),
         )
         .unwrap();
