@@ -97,6 +97,7 @@ dependencies = [
  "bridge-verify-core",
  "jni 0.21.1",
  "libc",
+ "persist-lock",
  "ptrs-gesher-bridge-line",
  "resocks5-net",
  "rusqlite",

@@ -68,7 +68,8 @@ class RoutingBasics(RoutingCase):
         for path in (".github/license/check_vendor_notices.py", ".github/license/test_check_vendor_notices.py"):
             self.assertEqual(self.route(path)["segments"], ["fast", "vendor-notices"])
         self.assertIn("bridge-probe", result["packages"])
-        self.assertEqual(self.route(".github/actions/setup-local-sdk/action.yml")["packages"], ["socks5-proxy"])
+        sdk_path = ".github/actions/setup-local-sdk/action.yml"
+        self.assertEqual(self.route(sdk_path, blobs={sdk_path: ("name: 'Set up local SDK'", "")})["segments"], ["fast"])
 
     def test_manifest_and_lock(self):
         blobs = {"Cargo.toml": ('[workspace.dependencies]\nresocks5-net = "1"', '[workspace.dependencies]\nresocks5-net = "2"')}
