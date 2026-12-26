@@ -387,7 +387,7 @@ impl DnsCache {
         let job = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let (now, instant) = clock();
-            let (snapshot, generation, unchanged) = {
+            let (snapshot, generation, unchanged, clamped_snapshot) = {
                 let mut entries = lock_entries(&entries);
                 entries.expire(now, instant);
                 // Skip only when wall time has not rolled back relative to monotonic
@@ -401,6 +401,15 @@ impl DnsCache {
                     },
                 );
                 let generation = entries.generation;
+                // If wall time rolled back below any retained entry's stamp, the
+                // persisted wall ages clamp to zero, so a later wall sample can
+                // observe more age than this publication baked into the file:
+                // leave `saved` unset so the next save cannot skip on this one.
+                let clamped_snapshot = !unchanged
+                    && entries
+                        .entries
+                        .values()
+                        .any(|entry| wall_age(entry.resolved_at, now).is_none());
                 let snapshot = (!unchanged).then(|| {
                     entries
                         .entries
@@ -417,7 +426,7 @@ impl DnsCache {
                         })
                         .collect::<Vec<_>>()
                 });
-                (snapshot, generation, unchanged)
+                (snapshot, generation, unchanged, clamped_snapshot)
             };
             #[cfg(test)]
             {
@@ -436,7 +445,7 @@ impl DnsCache {
             )?;
             let mut entries = lock_entries(&entries);
             if entries.generation == generation {
-                entries.saved = Some((path, generation, now, instant));
+                entries.saved = (!clamped_snapshot).then_some((path, generation, now, instant));
             }
             Ok(())
         });

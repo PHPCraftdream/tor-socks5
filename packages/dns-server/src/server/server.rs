@@ -76,7 +76,7 @@ mod wire;
 
 #[path = "startup.rs"]
 mod startup;
-pub use startup::{run_with_client_access_and_options, DnsOptions};
+pub use startup::{run_with_client_access_and_options, run_with_listener_updates, DnsOptions};
 
 const MAX_DNS_CONCURRENT_QUERIES: usize = 64;
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -155,74 +155,13 @@ where
 /// То же, что [`run`], но с независимой DNS client ACL: политика передаётся
 /// последним параметром `client_access` и применяется к UDP и TCP слушателям
 /// по реальному source-адресу пира. Публичная сигнатура `run` не меняется.
-// 8 аргументов — сознательно: совместимость старой сигнатуры `run` не ломаем,
-// opts-структуру не вводим; clippy::too_many_arguments заглушен точечно.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_with_client_access<T, F>(
-    listen: &[String],
-    tunnel: T,
-    cache: Arc<DnsCache>,
-    providers: Vec<DohProvider>,
-    overrides: Vec<DnsOverride>,
-    cache_path: PathBuf,
-    shutdown: CancellationToken,
-    client_access: AllowedClients,
-) -> Result<()>
-where
-    T: Fn() -> F + Send + Clone + 'static,
-    F: Future<Output = Option<TorTunnel>> + Send + 'static,
-{
-    run_with_client_access_and_options(
-        listen,
-        tunnel,
-        cache,
-        providers,
-        overrides,
-        cache_path,
-        shutdown,
-        client_access,
-        DnsOptions::default(),
-        None,
-    )
-    .await
-}
+pub use startup::{run_with_client_access, run_with_client_access_and_ready};
 
-/// Like [`run_with_client_access`], but reports readiness after the initial
-/// UDP/TCP listener pairs bind. Success contains actual socket addresses; on
-/// bind failure this future returns the same error sent through `ready`.
+/// Like [`run_with_client_access_and_options`], additionally reporting latest
+/// bound socket addresses (including recovery rebinds) through the updates
+/// watch channel when provided. The updates sender closes when networking stops.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_with_client_access_and_ready<T, F>(
-    listen: &[String],
-    tunnel: T,
-    cache: Arc<DnsCache>,
-    providers: Vec<DohProvider>,
-    overrides: Vec<DnsOverride>,
-    cache_path: PathBuf,
-    shutdown: CancellationToken,
-    client_access: AllowedClients,
-    ready: tokio::sync::oneshot::Sender<Result<Vec<SocketAddr>>>,
-) -> Result<()>
-where
-    T: Fn() -> F + Send + Clone + 'static,
-    F: Future<Output = Option<TorTunnel>> + Send + 'static,
-{
-    run_with_client_access_and_options(
-        listen,
-        tunnel,
-        cache,
-        providers,
-        overrides,
-        cache_path,
-        shutdown,
-        client_access,
-        DnsOptions::default(),
-        Some(ready),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_with_client_access_inner<T, F>(
+pub async fn run_with_listener_updates_and_options<T, F>(
     listen: &[String],
     tunnel: T,
     cache: Arc<DnsCache>,
@@ -233,6 +172,7 @@ async fn run_with_client_access_inner<T, F>(
     client_access: AllowedClients,
     options: DnsOptions,
     mut ready: Option<tokio::sync::oneshot::Sender<Result<Vec<SocketAddr>>>>,
+    updates: Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
 ) -> Result<()>
 where
     T: Fn() -> F + Send + Clone + 'static,
@@ -256,7 +196,7 @@ where
         endpoints,
         retry,
     } = bound;
-    if let Some(ready) = ready.take() {
+    if ready.is_some() || updates.is_some() {
         let addresses = udp_sockets
             .iter()
             .map(|socket| socket.local_addr())
@@ -269,11 +209,18 @@ where
                     anyhow::Error::new(error).context("getting bound DNS listener addresses");
                 error!(%error, "dns server exited");
                 let (reported, returned) = shared_startup_error(error);
-                let _ = ready.send(Err(reported));
+                if let Some(ready) = ready {
+                    let _ = ready.send(Err(reported));
+                }
                 return Err(returned);
             }
         };
-        let _ = ready.send(Ok(addresses));
+        if let Some(tx) = &updates {
+            tx.send_replace(addresses.clone());
+        }
+        if let Some(ready) = ready {
+            let _ = ready.send(Ok(addresses));
+        }
     }
     let (statistics, worker) = if options.history_enabled {
         match StatisticsWorker::open(StatisticsPaths::from_cache_path(&cache_path)).await {
@@ -299,7 +246,7 @@ where
         client_access: Arc::new(client_access),
     };
     serve_owned_lifecycle(
-        (udp_sockets, tcp_listeners, retry),
+        (udp_sockets, tcp_listeners, retry, updates),
         ctx,
         worker,
         options.prefetch_enabled && options.history_enabled,
@@ -316,6 +263,13 @@ where
     .await
 }
 
+type OwnedListeners = (
+    Vec<Arc<UdpSocket>>,
+    Vec<TcpListener>,
+    Vec<String>,
+    Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
+);
+
 /// Own the production listeners, scheduler, statistics drain and cache saves.
 /// The per-instance drain/observer seams expose shutdown IO, not an alternative
 /// ordering implementation. Neither the tunnel factory nor these closures need Sync.
@@ -323,7 +277,7 @@ where
 /// explicit cancellation stops networking, joins prefetch, then awaits the drain.
 #[allow(clippy::too_many_arguments)]
 async fn serve_owned_lifecycle<T, F, Drain, Drained, Stopped, Make, Save>(
-    listeners: (Vec<Arc<UdpSocket>>, Vec<TcpListener>, Vec<String>),
+    listeners: OwnedListeners,
     ctx: QueryCtx<T>,
     worker: Option<StatisticsWorker>,
     prefetch_enabled: bool,
@@ -341,7 +295,7 @@ where
     Make: FnMut() -> Save,
     Save: Future<Output = Result<(), DnsServerError>>,
 {
-    let (udp_sockets, tcp_listeners, retry) = listeners;
+    let (udp_sockets, tcp_listeners, retry, updates) = listeners;
     let backend = Arc::new(Semaphore::new(MAX_DNS_CONCURRENT_QUERIES));
     let connections = Arc::new(Semaphore::new(listener::MAX_TCP_CONNECTIONS));
     let pool = ctx.pool.clone();
@@ -351,6 +305,7 @@ where
         udp_sockets,
         tcp_listeners,
         retry.into_iter().map(retry_listener_pair),
+        updates,
         ctx,
         backend,
         connections,
@@ -421,6 +376,7 @@ async fn run_networking<T, F, R, I>(
     udp_sockets: Vec<Arc<UdpSocket>>,
     tcp_listeners: Vec<TcpListener>,
     retry: I,
+    updates: Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
     ctx: QueryCtx<T>,
     backend: Arc<Semaphore>,
     connections: Arc<Semaphore>,
@@ -447,6 +403,10 @@ where
             pair = retries.next(), if !retries.is_empty() => {
                 if let Some((addr, udp, tcp)) = pair {
                     publish_listener_endpoints(&ctx, &udp, &tcp)?;
+                    if let Some(tx) = &updates {
+                        let pair = [udp.local_addr()?, tcp.local_addr()?];
+                        tx.send_modify(|addresses| addresses.extend(pair));
+                    }
                     info!(listen_addr = %addr, "DNS listener pair recovered");
                     udp_loops.push(listener::udp_loop(Arc::new(udp), ctx.clone(), backend.clone()));
                     tcp_loops.push(listener::tcp_loop(tcp, ctx.clone(), backend.clone(), connections.clone()));

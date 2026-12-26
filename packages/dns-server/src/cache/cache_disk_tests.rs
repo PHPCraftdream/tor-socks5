@@ -320,6 +320,50 @@ fn disk_cap_and_payload_budget_bound_restored_state() {
 }
 
 #[tokio::test]
+async fn save_after_clamped_wall_age_republishes_instead_of_skipping() {
+    let scratch = Scratch::new();
+    let cache = DnsCache::new();
+    let instant = Instant::now();
+    let resolved_at = epoch();
+    let mut original = answer(&q(), 60);
+    original.resolved_at = resolved_at;
+    cache.insert_at(&q(), &original, resolved_at, instant);
+    let path = scratch.file();
+    // First save samples a wall clock that rolled back 20 s: the entry's wall
+    // age clamps to zero and the persisted lease is the monotonic remainder.
+    cache
+        .save_with_clock(&path, move || {
+            (
+                resolved_at - time::Duration::seconds(20),
+                instant + Duration::from_secs(10),
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        disk::load(&path, resolved_at, instant).entries[&q()].ttl,
+        Duration::from_secs(50),
+        "first save persisted the clamped 50 s lease"
+    );
+    // Back at the entry's wall stamp with 20 s more monotonic time, the
+    // previous publication's elapsed equality must not let it skip: the
+    // snapshot now carries a 30 s lease, which the old code never published.
+    let republish_at = instant + Duration::from_secs(30);
+    cache
+        .save_with_clock(&path, move || (resolved_at, republish_at))
+        .await
+        .unwrap();
+    let loaded = DnsCache::from_entries(disk::load(&path, resolved_at, republish_at));
+    assert_eq!(
+        loaded.get_at(&q(), resolved_at, republish_at).unwrap().ttl,
+        Duration::from_secs(30),
+        "reload must see the republished 30 s lease, not the stale 50 s"
+    );
+    let end = instant + Duration::from_secs(60);
+    assert!(loaded.get_at(&q(), resolved_at, end).is_none());
+}
+
+#[tokio::test]
 async fn cancelled_save_retains_serialization_until_worker_finishes() {
     let scratch = Scratch::new();
     let cache = Arc::new(DnsCache::new());
