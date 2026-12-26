@@ -27,8 +27,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
     must leave at least three distinct usable bridges. See the [bridge guide](docs/guide/bridges.md).
 - **obfs4 + webtunnel** pluggable transports, run in-process (the binary re-execs itself as the
   PT — no second executable to ship).
-- **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed, with an HMAC success
-  cache and **trust-on-first-use** account provisioning.
+- **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed (`m=19456`,
+  legacy `m=5120` hashes stay verifiable and are upgraded on password rotation), with an HMAC success
+  cache and **trust-on-first-use** account provisioning. The users registry is validated at load:
+  names 1–255 UTF-8 bytes without colon/control characters, canonical PHC hashes only
+  (the `init` trust-on-first-use sentinel is the one exception), no duplicate
+  names; at most four Argon2 login jobs run concurrently (~76 MiB).
 - **Upstream SOCKS5 egress** — chain `client → tor-socks5 → upstream → target` instead of using
   Tor, with optional upstream auth.
 - **Local DNS server (optional)** — preserves typed DNS packets and negative answers
@@ -36,12 +40,21 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   opt selected names out to the OS resolver or plain DNS. Localhost/loopback policy
   runs without upstream work, as does own-IP PTR (including wildcard coverage
   derived from actual UDP/TCP socket options) unless explicitly overridden.
-  Local/cache answers bypass the shared
+  `onion` and its descendants return local NXDOMAIN before overrides, cache or
+  statistics. No new onion questions are recorded; existing history is not purged.
+  Bounded HTTP/1.1 reuse requires the same live Tor client identity and DoH
+  provider; the provider can link queries on a shared connection.
+  The indexed cache keeps the same limits. Up to 16 additional foreground UDP/TCP
+  misses per normalized name/type/class can join one lookup; further requests
+  receive SERVFAIL. Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. Payload-free query statistics
-  persist popular names and observed types/classes; startup/two-hour background
-  refresh uses existing routes with foreground headroom and never counts itself.
+  absolute 30-second miss deadline produce SERVFAIL. Payload-free popularity
+  publication is unchanged. Refresh skips entries with more than 60 seconds
+  of TTL left. Between startup and two-hour scans, serial TTL-based revisits
+  track up to 4,096 targets, at least 60 seconds apart per target. Prefetch
+  reserves foreground capacity and never counts itself. No stale answers are
+  served. These behaviors require no new settings.
   Statistics are sensitive local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.
@@ -348,6 +361,8 @@ curl --socks5-hostname 127.0.0.1:1080 https://check.torproject.org/
 
 > A working bridge is required to bootstrap. Once Tor is up, `tor-socks5 bridges fetch` can
 > discover more bridges for you.
+
+For optional authenticated monitoring, see [MCP setup](docs/mcp.md).
 
 ## Configuration
 

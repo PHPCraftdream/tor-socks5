@@ -794,3 +794,146 @@ fn real_cli_writers_preserve_allowed_clients() {
     assert!(!alice.is_enabled);
     assert!(verify_hash(&alice.hash, "newpass456").unwrap());
 }
+
+// -- username / password bounds ---
+
+#[test]
+fn add_rejects_invalid_username() {
+    for (name, needle) in [
+        ("", "must not be empty"),
+        (&"x".repeat(256), "too long"),
+        ("bad:name", "colon or control"),
+        ("bad\u{7}name", "colon or control"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tmp_users_path(dir.path());
+        let mut prompt = fixed_prompt("pw");
+        let err = cmd_add(&path, name, &mut prompt, false, &[], &[]).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains(needle),
+            "name {:?}: expected {needle:?} in: {msg}",
+            name
+        );
+        assert!(
+            !path.exists(),
+            "invalid name {name:?} must not create registry"
+        );
+    }
+}
+
+#[test]
+fn add_init_rejects_invalid_username() {
+    for name in ["", &"x".repeat(256), "bad:name"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tmp_users_path(dir.path());
+        let err = cmd_add_init(&path, name, false, &[], &[]).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("must not be empty")
+                || msg.contains("too long")
+                || msg.contains("colon or control"),
+            "name {name:?}: unexpected error: {msg}"
+        );
+        assert!(
+            !path.exists(),
+            "invalid name {name:?} must not create registry"
+        );
+    }
+}
+
+#[test]
+fn add_rejects_overlong_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = tmp_users_path(dir.path());
+    // 255 bytes is the accepted maximum, 256 must be refused before hashing.
+    let mut ok = fixed_prompt(&"a".repeat(255));
+    cmd_add(&path, "alice", &mut ok, false, &[], &[]).unwrap();
+
+    let mut long = fixed_prompt(&"b".repeat(256));
+    let err = cmd_add(&path, "bob", &mut long, false, &[], &[]).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("password too long"),
+        "expected overlong-password error: {msg}"
+    );
+    // The registry must still hold only the first account.
+    let loaded = UsersConfig::load(&path).unwrap();
+    assert_eq!(loaded.users.len(), 1);
+    assert_eq!(loaded.users[0].name, "alice");
+}
+
+#[test]
+fn set_password_rejects_overlong_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = tmp_users_path(dir.path());
+    let mut prompt = fixed_prompt("pw");
+    cmd_add(&path, "alice", &mut prompt, false, &[], &[]).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let mut long = fixed_prompt(&"x".repeat(256));
+    let err = cmd_set_password(&path, "alice", &mut long).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("password too long"),
+        "expected overlong-password error: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "failed rotation must not touch the registry"
+    );
+}
+
+#[test]
+fn set_password_to_the_same_password_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = tmp_users_path(dir.path());
+    let mut prompt = fixed_prompt("same-pass");
+    cmd_add(&path, "alice", &mut prompt, false, &[], &[]).unwrap();
+
+    cmd_set_password(&path, "alice", &mut fixed_prompt("same-pass")).unwrap();
+
+    // Fresh salt: the PHC string changes even for the same plaintext, and
+    // the stored hash must still verify that plaintext.
+    let loaded = UsersConfig::load(&path).unwrap();
+    let hash = &loaded.find("alice").unwrap().hash;
+    assert!(verify_hash(hash, "same-pass").unwrap());
+}
+
+// -- strict load: only the `init` sentinel or a canonical Argon2id PHC ---
+
+#[test]
+fn load_rejects_non_canonical_hash_but_accepts_init_sentinel() {
+    // Canonical-length parts, but m=4096 is neither the current
+    // (m=19456) nor the legacy (m=5120) parameter set.
+    let incompatible = "$argon2id$v=19$m=4096,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    for (hash, ok) in [(incompatible, false), (INIT_SENTINEL, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = tmp_users_path(dir.path());
+        UsersConfig {
+            users: vec![User {
+                name: "alice".into(),
+                hash: hash.into(),
+                is_enabled: true,
+                allowed_onion: false,
+                allowed_clients: None,
+                pre_proxies: None,
+                post_proxies: None,
+            }],
+        }
+        .save(&path)
+        .unwrap();
+        // cmd_list goes through the strict `UsersConfig::load`.
+        let result = cmd_list(&path);
+        if ok {
+            result.unwrap();
+        } else {
+            let msg = format!("{:#}", result.unwrap_err());
+            assert!(
+                msg.contains("invalid hash"),
+                "incompatible hash must fail strict load: {msg}"
+            );
+        }
+    }
+}

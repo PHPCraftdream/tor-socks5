@@ -108,10 +108,12 @@ async fn production_networking_admits_recovered_pair_and_cancellation_releases_i
             let _resource_guard = Resource(recovery_guard);
             ("recovered".to_owned(), recovered_udp, recovered_tcp)
         };
+        let (updates, actual) = tokio::sync::watch::channel(Vec::new());
         let serving = run_networking(
             vec![Arc::new(initial_udp)],
             vec![initial_tcp],
             [retry],
+            Some(updates),
             context,
             backend,
             connections,
@@ -125,6 +127,7 @@ async fn production_networking_admits_recovered_pair_and_cancellation_releases_i
             let mut stream = TcpStream::connect(recovered_addr).await.unwrap();
             let tcp_reply = tcp_exchange(&mut stream, &query).await;
             assert_eq!(tcp_reply.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(*actual.borrow(), vec![recovered_addr, recovered_addr]);
             assert!(existing.endpoints.read().unwrap().contains(&recovered_addr));
         };
         tokio::select! {

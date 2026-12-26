@@ -15,6 +15,13 @@ fn matches_case_insensitively_in_both_directions() {
 }
 
 #[test]
+fn mixed_case_backtracking_retries_star_without_lowercase_copies() {
+    assert!(matches("Ab*Cd*Ef", "aBxxcDyyEf"));
+    assert!(matches("Ab*Cd*Ef", "ABcdEF"));
+    assert!(!matches("Ab*Cd*Ef", "aBxxcDyyEg"));
+}
+
+#[test]
 fn leading_star_matches_deeper_subdomains() {
     assert!(matches("*.example.com", "foo.example.com"));
     assert!(matches("*.example.com", "a.b.example.com"));

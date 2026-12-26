@@ -32,6 +32,33 @@ fn snapshot(cache: &DnsCache) -> Vec<Entry> {
 }
 
 #[test]
+fn restore_replaces_duplicate_deadlines_and_rejects_onion_frames() {
+    let start = Instant::now();
+    let cache = DnsCache::new();
+    let onion = query("hidden.OnIoN.", RecordType::A, DNSClass::IN);
+    cache.insert_at(&onion, &answer(&onion, 60), epoch(), start);
+    assert!(cache.is_empty());
+    cache.insert_at(&q(), &answer(&q(), 60), epoch(), start);
+    let original = snapshot(&cache).pop().unwrap();
+    let mut blocked = original.clone();
+    blocked.packet = answer(&onion, 60).message.to_vec().unwrap().into();
+    let mut replacement = original.clone();
+    replacement.ttl = Duration::from_secs(20);
+    let data = disk::encode_fixture(&[original, blocked, replacement]);
+    let now = epoch() + time::Duration::seconds(5);
+    let mut restored = disk::decode(&data, now, start);
+    assert_eq!(restored.len(), 1);
+    assert_indexes(&restored);
+    assert_eq!(
+        restored.entries[&q()].remaining(now, start),
+        Duration::from_secs(15)
+    );
+    restored.expire(epoch(), start + Duration::from_secs(15));
+    assert!(restored.is_empty());
+    assert_indexes(&restored);
+}
+
+#[test]
 fn disk_roundtrip_preserves_packets_nanos_type_class_case_and_expiry() {
     let scratch = Scratch::new();
     let cache = DnsCache::new();
@@ -158,9 +185,10 @@ fn disk_cap_and_payload_budget_bound_restored_state() {
         frames.push(entry);
     }
     let restored = disk::decode(&disk::encode_fixture(&frames), epoch(), instant);
+    assert_indexes(&restored);
     assert_eq!(restored.len(), DNS_CACHE_CAP);
     // Exercise aggregate admission directly with maximally sized retained packets.
-    let mut entries = HashMap::new();
+    let mut entries = Entries::default();
     for index in 0..300 {
         let query = query(
             &format!("large-{index}.example."),
@@ -177,13 +205,8 @@ fn disk_cap_and_payload_budget_bound_restored_state() {
             instant,
         );
     }
-    assert!(
-        entries
-            .values()
-            .map(|entry| entry.packet.len())
-            .sum::<usize>()
-            <= MAX_PAYLOAD
-    );
+    assert_indexes(&entries);
+    assert!(entries.payload_bytes <= MAX_PAYLOAD);
     assert!(entries.len() < 300);
     assert!(disk::decode(
         &vec![0; MAX_PAYLOAD + DNS_CACHE_CAP * 32 + 17],
