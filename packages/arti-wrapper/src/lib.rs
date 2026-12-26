@@ -975,32 +975,16 @@ fn build_config(settings: &Settings) -> Result<TorClientConfig> {
 #[cfg(test)]
 mod tests;
 
-// Offline, in-file tests: outside any `#[tokio::test]`, there is no entered
-// Tokio runtime, so every constructor must fail with `BuildConfig` instead of
-// panicking.
+// Offline: with no entered Tokio runtime every constructor must fail with
+// `BuildConfig` instead of panicking.
 #[cfg(test)]
 #[test]
-fn create_unbootstrapped_without_tokio_runtime_returns_build_config() {
-    assert!(matches!(
-        TorTunnel::create_unbootstrapped(TorClientConfig::default()),
-        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
-    ));
-}
-
-#[cfg(test)]
-#[test]
-fn create_unbootstrapped_with_without_tokio_runtime_returns_build_config() {
-    assert!(matches!(
-        TorTunnel::create_unbootstrapped_with(Settings::default()),
-        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
-    ));
-}
-
-#[cfg(test)]
-#[test]
-fn create_manual_with_without_tokio_runtime_returns_build_config() {
-    assert!(matches!(
-        TorTunnel::create_manual_with(Settings::default()),
-        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
-    ));
+fn constructors_without_tokio_runtime_return_build_config() {
+    for error in [
+        TorTunnel::create_unbootstrapped(TorClientConfig::default()).err(),
+        TorTunnel::create_unbootstrapped_with(Settings::default()).err(),
+        TorTunnel::create_manual_with(Settings::default()).err(),
+    ] {
+        assert!(matches!(error, Some(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")));
+    }
 }
