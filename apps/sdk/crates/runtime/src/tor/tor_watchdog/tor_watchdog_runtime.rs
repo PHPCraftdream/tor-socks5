@@ -884,9 +884,7 @@ where
 /// not "verified". The `Some` path (tests that arm a synthetic target via
 /// the `cfg(test)` setter) returns `Some(connect succeeded)`.
 pub(super) async fn verify_usable(tor: &TorTunnel, target: Option<(String, u16)>) -> Option<bool> {
-    let Some((host, port)) = target else {
-        return None;
-    };
+    let (host, port) = target?;
     Some(
         tokio::time::timeout(VERIFY_TIMEOUT, tor.connect(&host, port))
             .await

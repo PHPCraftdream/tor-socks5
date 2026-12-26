@@ -146,10 +146,8 @@ mod tests {
         assert!(!answer(&no_user, &[5, 0xff]).await);
         assert!(!answer(&no_user, &[4, 0]).await);
         assert!(!answer(&no_user, b"HT").await);
-        let with_user = ProxyConfig {
-            user: Some("u".into()),
-            ..ProxyConfig::new(ProxyProtocol::Socks5, "192.0.2.1", 1080)
-        };
+        let mut with_user = ProxyConfig::new(ProxyProtocol::Socks5, "192.0.2.1", 1080);
+        with_user.user = Some("u".into());
         assert!(answer(&with_user, &[5, 0]).await);
         assert!(answer(&with_user, &[5, 2]).await);
         assert!(!answer(&with_user, &[5, 0xff]).await);

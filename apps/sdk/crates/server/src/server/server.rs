@@ -257,7 +257,7 @@ async fn handle_client_with_security(
     login_security: Arc<LoginSecurity>,
 ) -> Result<()> {
     let pools = match &egress {
-        Egress::Tor(tor) => Arc::clone(&tor.pools),
+        Egress::Tor(tor) => Some(Arc::clone(&tor.pools)),
         // Upstream egress has no Tor post pools; `RealTorConnector::new`
         // treats `None` as "no Tor pools".
         Egress::Upstream(_) => None,
