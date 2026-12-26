@@ -233,22 +233,18 @@ pub(super) async fn phase_bootstrap(
     }
     (ctx.set_stage)(crate::api::ServerStage::Startup);
     let cfg = ctx.cfg.clone();
-    if cfg.tor.circuit_hops == 2 {
-        warn!(
-            "tor.circuit_hops=2 reduces anonymity for onion client circuits, which omit the middle relay when vanguards are disabled. Ordinary Tor circuits always use 3 hops. Intended for censorship circumvention, not anonymity."
-        );
-    }
-    // Stable vanguards are enabled only by the onion-service hosting feature;
-    // with hosting absent, the service hop setting still controls the path.
+    // Stable vanguards are disabled by arti-wrapper when either configured hop
+    // count is shortened, so report that combined security tradeoff once.
     let service_circuit_hops = cfg
         .onion_services
         .iter()
         .find(|svc| svc.enabled)
         .map(|svc| svc.circuit_hops)
         .unwrap_or(4);
-    if service_circuit_hops < 4 {
+    if cfg.tor.circuit_hops < 3 || service_circuit_hops < 4 {
         warn!(
-            "onion_services.circuit_hops={service_circuit_hops} is ignored for onion-service circuits while vanguards are active; those circuits use vanguard-selected paths. Intended for censorship circumvention, not anonymity."
+            "shortened circuit hop setting (client={}, service={service_circuit_hops}) disables vanguards; this reduces anonymity protection. Intended for censorship circumvention, not anonymity.",
+            cfg.tor.circuit_hops
         );
     }
     let preparation = super::global_init::SettingsInit::start(

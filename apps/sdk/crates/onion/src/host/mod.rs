@@ -150,6 +150,8 @@ struct HostTestHooks {
     lock_wait: Option<Duration>,
     service_launched: Option<Arc<ServiceLaunchedHook>>,
     serve_started: Option<Arc<ServeStartedHook>>,
+    admission:
+        Option<tokio::sync::oneshot::Sender<(start_gate::StartGate, Arc<tokio::sync::Semaphore>)>>,
 }
 
 enum LockProbe {
@@ -441,7 +443,7 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
         activity,
         process_lock,
         #[cfg(test)]
-        test_hooks,
+        mut test_hooks,
     } = config;
 
     if token.is_cancelled() {
@@ -568,6 +570,10 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
     // (each manager gets its share; see `serve::per_service_stream_cap`).
     let stream_cap = serve::per_service_stream_cap(entries.len());
     let global_streams = start_gate::shared_streams();
+    #[cfg(test)]
+    if let Some(admission) = test_hooks.as_mut().and_then(|h| h.admission.take()) {
+        let _ = admission.send((gate.clone(), Arc::clone(&global_streams)));
+    }
     let mut managers = tokio::task::JoinSet::new();
     for service in prepared {
         if token.is_cancelled() {
@@ -607,21 +613,28 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
             serve_started,
         ));
     }
-    let startup_report = tokio::spawn(report_startup(tracker.subscribe(), token.clone()));
+    let (report_done_tx, report_done_rx) = tokio::sync::oneshot::channel();
+    let startup_report = tokio::spawn(report_startup(
+        tracker.subscribe(),
+        token.clone(),
+        report_done_rx,
+    ));
     join_logged(
         &mut managers,
         "onion service manager task ended with a join error",
     )
     .await;
-    startup_report.abort();
+    let _ = report_done_tx.send(());
+    let _ = startup_report.await;
 }
 
 /// Log startup progress at most every 15 s while services still wait for a
-/// status, then report unhealthy services every five minutes once all services
-/// have reported. Ends at shutdown or when the tracker is gone.
+/// status, then report unhealthy services every five minutes even while other
+/// services remain pending. Ends at shutdown, manager completion, or tracker loss.
 async fn report_startup(
     mut statuses: tokio::sync::watch::Receiver<status::OnionHostStatus>,
     token: CancellationToken,
+    mut report_done: tokio::sync::oneshot::Receiver<()>,
 ) {
     let started = tokio::time::Instant::now();
     let mut report = status::StartupReport::new(started);
@@ -684,7 +697,18 @@ async fn report_startup(
         tokio::select! {
             biased;
             () = token.cancelled() => return,
-            () = tokio::time::sleep(status::UNHEALTHY_EVERY), if report.is_done() => {},
+            () = tokio::time::sleep(status::UNHEALTHY_EVERY) => {},
+            _ = &mut report_done => {
+                let snapshot = statuses.borrow_and_update().clone();
+                let tally = snapshot.tally();
+                if tally.ended > 0 {
+                    error!(running = tally.running, degraded = tally.degraded,
+                        unreachable = tally.unreachable, broken = tally.broken,
+                        failed = tally.ended,
+                        "onion services: final failures after managers ended");
+                }
+                return;
+            },
             changed = statuses.changed() => {
                 if changed.is_err() {
                     return;

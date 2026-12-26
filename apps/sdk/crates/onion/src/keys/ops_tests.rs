@@ -650,8 +650,11 @@ fn current_file_port_settings_win_and_disabled_services_stay_disabled() {
 
     let prepared = identity::prepare_all(Some(&t.config), &t.keystore, &[snapshot, disabled]);
 
-    assert_eq!(prepared[0].entry, current);
-    assert!(prepared[0].address.is_some());
+    assert_eq!(prepared[0].entry.ports, current.ports);
+    let address = prepared[0].address.as_deref().expect("current key settled");
+    assert_eq!(prepared[0].entry.address.as_deref(), Some(address));
+    assert!(prepared[0].entry.key.is_some());
+    assert_eq!(prepared[0].entry.key, stored(&t)[0].key);
     assert_eq!(prepared[1].entry, current_disabled);
     assert_eq!(prepared[1].address, None);
     assert_eq!(prepared[1].failure, None);

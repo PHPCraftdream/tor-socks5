@@ -291,6 +291,7 @@ pub(crate) enum StartupLine {
 pub(crate) struct StartupReport {
     started: Instant,
     last_progress: Instant,
+    last_unhealthy: Instant,
     first_report: BTreeMap<String, Duration>,
     done: bool,
 }
@@ -300,13 +301,10 @@ impl StartupReport {
         Self {
             started,
             last_progress: started,
+            last_unhealthy: started,
             first_report: BTreeMap::new(),
             done: false,
         }
-    }
-
-    pub(crate) fn is_done(&self) -> bool {
-        self.done
     }
 
     /// Feed one snapshot taken at `now`; returns the line to log, if any.
@@ -315,18 +313,22 @@ impl StartupReport {
         snapshot: &OnionHostStatus,
         now: Instant,
     ) -> Option<StartupLine> {
-        if self.done {
-            let tally = snapshot.tally();
-            if tally.degraded + tally.unreachable + tally.broken + tally.ended > 0
-                && now.saturating_duration_since(self.last_progress) >= UNHEALTHY_EVERY
-            {
-                self.last_progress = now;
-                return Some(StartupLine::Unhealthy {
+        let tally = snapshot.tally();
+        let unhealthy = tally.degraded + tally.unreachable + tally.broken + tally.ended > 0;
+        let unhealthy_line =
+            if unhealthy && now.saturating_duration_since(self.last_unhealthy) >= UNHEALTHY_EVERY {
+                Some(StartupLine::Unhealthy {
                     elapsed: now.saturating_duration_since(self.started),
                     tally,
-                });
+                })
+            } else {
+                None
+            };
+        if self.done {
+            if unhealthy_line.is_some() {
+                self.last_unhealthy = now;
             }
-            return None;
+            return unhealthy_line;
         }
         let elapsed = now.saturating_duration_since(self.started);
         for (nickname, state) in &snapshot.services {
@@ -350,6 +352,10 @@ impl StartupReport {
                 median: times.get(times.len() / 2).copied().unwrap_or_default(),
                 slowest: times.last().copied().unwrap_or_default(),
             });
+        }
+        if let Some(line) = unhealthy_line {
+            self.last_unhealthy = now;
+            return Some(line);
         }
         if now.saturating_duration_since(self.last_progress) >= PROGRESS_EVERY {
             self.last_progress = now;
@@ -503,6 +509,25 @@ mod tests {
             }
         );
         assert_eq!(tally.pending(), 3);
+    }
+
+    #[test]
+    fn unhealthy_reporting_is_independent_of_pending_services() {
+        let start = Instant::now();
+        let mut report = StartupReport::new(start);
+        let mixed = snapshot(&[
+            ("healthy", ServiceStatus::Running),
+            ("failed", ServiceStatus::Failed),
+            ("pending", ServiceStatus::Bootstrapping),
+        ]);
+        assert!(matches!(
+            report.observe(&mixed, start + UNHEALTHY_EVERY),
+            Some(StartupLine::Unhealthy { .. })
+        ));
+        assert!(matches!(
+            report.observe(&mixed, start + UNHEALTHY_EVERY * 2),
+            Some(StartupLine::Unhealthy { .. })
+        ));
     }
 
     #[test]

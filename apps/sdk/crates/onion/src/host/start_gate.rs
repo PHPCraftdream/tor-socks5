@@ -360,6 +360,53 @@ mod tests {
         assert_eq!(SlotRelease::Cap.as_str(), "cap");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_independently_running_hosts_share_admission_resources() {
+        let tmp_a = tempfile::tempdir().expect("host A temp dir");
+        let tmp_b = tempfile::tempdir().expect("host B temp dir");
+        let keystore_a = tmp_a.path().join("state").join("keystore");
+        let keystore_b = tmp_b.path().join("state").join("keystore");
+        let (tx_a, rx_a) = tokio::sync::oneshot::channel();
+        let (tx_b, rx_b) = tokio::sync::oneshot::channel();
+        let hooks = |admission| super::super::HostTestHooks {
+            prepare_all: Some(Arc::new(|_, _, _| Vec::new())),
+            admission: Some(admission),
+            ..Default::default()
+        };
+
+        let host_a = super::super::tests::host_for_test(
+            tmp_a.path(),
+            keystore_a,
+            None,
+            super::super::tests::service("host-a"),
+            CancellationToken::new(),
+            Some(hooks(tx_a)),
+        )
+        .await;
+        let host_b = super::super::tests::host_for_test(
+            tmp_b.path(),
+            keystore_b,
+            None,
+            super::super::tests::service("host-b"),
+            CancellationToken::new(),
+            Some(hooks(tx_b)),
+        )
+        .await;
+        let resources_a = tokio::time::timeout(Duration::from_secs(5), rx_a)
+            .await
+            .expect("host A reached admission setup")
+            .expect("host A resources");
+        let resources_b = tokio::time::timeout(Duration::from_secs(5), rx_b)
+            .await
+            .expect("host B reached admission setup")
+            .expect("host B resources");
+
+        assert!(Arc::ptr_eq(&resources_a.0.permits, &resources_b.0.permits));
+        assert!(Arc::ptr_eq(&resources_a.1, &resources_b.1));
+        host_a.shutdown().await;
+        host_b.shutdown().await;
+    }
+
     /// Handles to each process-wide static are pointer-identical.
     #[tokio::test]
     async fn shared_handles_are_process_wide_statics() {

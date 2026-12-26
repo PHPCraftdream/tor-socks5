@@ -92,18 +92,14 @@ pub(crate) fn spawn_services(
             }
         };
         let prepared_count = prepared.len();
-        let failed_identities = prepared
+        let failed_names = prepared
             .iter()
             .filter(|service| service.entry.enabled && service.address.is_none())
-            .count();
-        if failed_identities > 0 {
-            let failed_names = prepared
-                .iter()
-                .filter(|service| service.entry.enabled && service.address.is_none())
-                .map(|service| service.entry.nickname.as_str())
-                .collect::<Vec<_>>();
+            .map(|service| service.entry.nickname.clone())
+            .collect::<Vec<_>>();
+        if !failed_names.is_empty() {
             tracing::error!(
-                count = failed_identities,
+                count = failed_names.len(),
                 identities = ?failed_names,
                 "onion services not started: identity preparation failed for some services"
             );
@@ -119,6 +115,7 @@ pub(crate) fn spawn_services(
         let pool = handle.clone();
         let mut hosts = Vec::new();
         if !split.shared.is_empty() {
+            let host_names = split.shared.iter().map(|entry| entry.nickname.clone()).collect();
             let host_config = OnionHostConfig::new(
                 handle,
                 tor_socks5_runtime::tor_setup::arti_keystore_dir(&config_path),
@@ -126,11 +123,11 @@ pub(crate) fn spawn_services(
             )
             .with_entries(split.shared)
             .with_process_lock(Arc::clone(&process_lock));
-            hosts.push(AbortOnDropHandle::new(
+            hosts.push((host_names, AbortOnDropHandle::new(
                 tor_socks5_onion::host::OnionHost::new(host_config)
                     .start()
                     .detach(),
-            ));
+            )));
         }
         let mut assigned = groups::assign_bridges(&settings.bridges, &split.groups);
         // Every group sees the bridges of the others, so a replacement never
@@ -140,7 +137,8 @@ pub(crate) fn spawn_services(
             let Some(bridges) = assigned.remove(&name) else {
                 continue;
             };
-            hosts.push(AbortOnDropHandle::new(tokio::spawn(groups::run_group(
+            let host_names = plan.entries.iter().map(|entry| entry.nickname.clone()).collect();
+            hosts.push((host_names, AbortOnDropHandle::new(tokio::spawn(groups::run_group(
                 groups::GroupRun {
                     name,
                     plan,
@@ -151,18 +149,62 @@ pub(crate) fn spawn_services(
                     watchdog,
                     token: token.clone(),
                 },
-            ))));
+            )))));
         }
-        for result in futures::future::join_all(hosts.iter_mut().map(AbortOnDropHandle::join)).await
-        {
-            if let Err(error) = result {
-                tracing::warn!(%error, "onion service producer task ended with a join error");
-            }
-        }
+        supervise_hosts(hosts, process_lock, token, failed_names, |names| {
+            tracing::warn!(identities = ?names,
+                "onion service failures remain; retry or repair the listed services");
+        }).await;
     }));
 }
 
-/// Aborting the supervising producer must also abort the detached host task.
+async fn supervise_hosts(
+    hosts: Vec<(Vec<String>, AbortOnDropHandle<()>)>,
+    process_lock: Arc<tor_socks5_onion::host::ProcessKeystoreLock>,
+    token: CancellationToken,
+    mut failed_names: Vec<String>,
+    mut remind: impl FnMut(&[String]),
+) {
+    use futures::StreamExt;
+
+    let mut reminder = tokio::time::interval_at(
+        tokio::time::Instant::now() + std::time::Duration::from_secs(300),
+        std::time::Duration::from_secs(300),
+    );
+    reminder.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    let mut pending: futures::stream::FuturesUnordered<_> = hosts
+        .into_iter()
+        .map(|(names, mut host)| async move { (names, host.join().await) })
+        .collect();
+    while !pending.is_empty() {
+        tokio::select! {
+            Some((names, result)) = pending.next() => {
+                match result {
+                    Ok(()) if !token.is_cancelled() => failed_names.extend(names),
+                    Err(error) if !token.is_cancelled() => {
+                        tracing::warn!(%error, identities = ?names,
+                            "onion service host task ended unexpectedly");
+                        failed_names.extend(names);
+                    }
+                    Ok(()) | Err(_) => {}
+                }
+            }
+            _ = reminder.tick(), if !failed_names.is_empty() => {
+                remind(&failed_names);
+            }
+        }
+    }
+    drop(process_lock);
+
+    while !failed_names.is_empty() && !token.is_cancelled() {
+        tokio::select! {
+            _ = token.cancelled() => break,
+            _ = reminder.tick() => remind(&failed_names),
+        }
+    }
+}
+
 pub(super) struct AbortOnDropHandle<T>(tokio::task::JoinHandle<T>);
 
 impl<T> AbortOnDropHandle<T> {
@@ -211,6 +253,7 @@ fn refreshed_enabled_entries(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use proxy_config::{Config, OnionServiceEntry, OnionServicePort};
     use tor_socks5_onion::keys::{self, NewIdentity};
@@ -240,6 +283,83 @@ mod tests {
 
     fn stored(config: &Path) -> Vec<OnionServiceEntry> {
         Config::read_onion_services(config).expect("read services file")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn supervisor_holds_lock_until_last_host_and_reminds_after_hosts_exit() {
+        let (_dir, _config, keystore) = paths();
+        std::fs::create_dir_all(&keystore).expect("keystore directory");
+        let process_lock = Arc::new(
+            tor_socks5_onion::host::ProcessKeystoreLock::acquire(&keystore)
+                .expect("acquire process lock"),
+        );
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+        let (first_done_tx, first_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (last_tx, last_rx) = tokio::sync::oneshot::channel::<()>();
+        let (last_done_tx, last_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let first_handle = tokio::spawn(async move {
+            let _ = first_rx.await;
+            let _ = first_done_tx.send(());
+        });
+        let last_handle = tokio::spawn(async move {
+            let _ = last_rx.await;
+            let _ = last_done_tx.send(());
+        });
+        let hosts = vec![
+            (
+                vec!["first".to_owned()],
+                super::AbortOnDropHandle::new(first_handle),
+            ),
+            (
+                vec!["last".to_owned()],
+                super::AbortOnDropHandle::new(last_handle),
+            ),
+        ];
+        let (reminder_tx, mut reminder_rx) = tokio::sync::mpsc::channel::<Vec<String>>(2);
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut supervisor = std::pin::pin!(super::supervise_hosts(
+            hosts,
+            process_lock,
+            token.clone(),
+            vec!["failed-service".to_owned()],
+            move |names| {
+                reminder_tx
+                    .try_send(names.to_vec())
+                    .expect("reminder receiver");
+            },
+        ));
+
+        let lock_probe =
+            || persist_lock::PathLock::acquire_bounded(&keystore, std::time::Duration::ZERO);
+        assert!(lock_probe().is_err());
+        assert!(futures::poll!(&mut supervisor).is_pending());
+
+        first_tx.send(()).expect("end first host");
+        first_done_rx.await.expect("first host completed");
+        assert!(futures::poll!(&mut supervisor).is_pending());
+        assert!(lock_probe().is_err());
+
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        assert!(futures::poll!(&mut supervisor).is_pending());
+        assert_eq!(
+            reminder_rx.try_recv().expect("pending-host reminder"),
+            ["failed-service", "first"]
+        );
+
+        last_tx.send(()).expect("end last host");
+        last_done_rx.await.expect("last host completed");
+        assert!(futures::poll!(&mut supervisor).is_pending());
+        assert!(lock_probe().is_ok());
+
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        assert!(futures::poll!(&mut supervisor).is_pending());
+        assert_eq!(
+            reminder_rx.try_recv().expect("all-hosts-exited reminder"),
+            ["failed-service", "first", "last"]
+        );
+        assert!(!token.is_cancelled(), "failed-name reminder remains active");
+        token.cancel();
+        assert!(futures::poll!(&mut supervisor).is_ready());
     }
 
     #[tokio::test]

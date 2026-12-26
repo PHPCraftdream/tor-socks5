@@ -51,6 +51,8 @@ const MAX_CONCURRENT_CIRCUITS: usize = 16;
 const MAX_CONCURRENT_STREAMS_PER_CIRCUIT: u32 = 16;
 /// Lower bound on any single service's fair share of the process-wide stream budget.
 const MIN_PER_SERVICE_STREAM_SHARE: usize = 32;
+/// Idle time allowed while an accepted circuit has no active forwarding.
+const CIRCUIT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Deadline for connecting to a service target.
 const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for acquiring per-service and global stream permits.
@@ -330,6 +332,7 @@ async fn serve_stream_requests(
             biased;
             () = token.cancelled() => break true,
             Some(_) = forwarding_tasks.join_next(), if !forwarding_tasks.is_empty() => continue,
+            () = tokio::time::sleep(CIRCUIT_IDLE_TIMEOUT), if forwarding_tasks.is_empty() => break false,
             request = stream_requests.next() => match request {
                 Some(request) => request,
                 None => break false, // client circuit closed
@@ -395,7 +398,10 @@ async fn serve_stream_requests(
 }
 
 /// Connect to the configured target, bounded by `timeout` (mapped to TimedOut).
-async fn connect_to_target(target: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+async fn connect_to_target(
+    target: impl tokio::net::ToSocketAddrs,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
     match tokio::time::timeout(timeout, TcpStream::connect(target)).await {
         Ok(result) => result,
         Err(_elapsed) => Err(std::io::Error::new(
@@ -417,7 +423,7 @@ async fn handle_stream_request(
     warning: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     activity: Option<super::GroupActivity>,
 ) {
-    let tcp = match connect_to_target(&target, TARGET_CONNECT_TIMEOUT).await {
+    let tcp = match connect_to_target(target.as_str(), TARGET_CONNECT_TIMEOUT).await {
         Ok(tcp) => tcp,
         Err(error) => {
             let now = tokio::time::Instant::now();

@@ -157,10 +157,59 @@ async fn connect_to_target_reaches_listener_and_times_out_or_refuses_dead_port()
     let addr = listener.local_addr().expect("addr");
     let target = addr.to_string();
     let accepted = tokio::spawn(async move { listener.accept().await.expect("accept") });
-    connect_to_target(&target, Duration::from_secs(1))
+    connect_to_target(target.as_str(), Duration::from_secs(1))
         .await
         .expect("connects");
     let (_stream, _) = accepted.await.expect("join");
+}
+
+#[tokio::test]
+async fn connect_to_target_tries_later_addresses_within_one_budget() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let accepted = tokio::spawn(async move { listener.accept().await.expect("accept") });
+    let addresses = ["127.0.0.1:0".parse().expect("zero port"), addr];
+    let stream = connect_to_target(&addresses[..], Duration::from_secs(1))
+        .await
+        .expect("connects to later valid address");
+    assert_eq!(stream.peer_addr().expect("peer addr"), addr);
+    let (_stream, _) = accepted.await.expect("join");
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_circuit_handlers_expire_and_reclaim_all_sixteen_slots() {
+    let mut handlers = tokio::task::JoinSet::new();
+    for _ in 0..MAX_CONCURRENT_CIRCUITS {
+        handlers.spawn(serve_stream_requests(
+            futures::stream::pending::<StreamRequest>(),
+            Arc::new(HashMap::new()),
+            Arc::new(Semaphore::new(1)),
+            Arc::new(Semaphore::new(1)),
+            Arc::new(std::sync::Mutex::new(None)),
+            CancellationToken::new(),
+            None,
+        ));
+    }
+    assert_eq!(handlers.len(), MAX_CONCURRENT_CIRCUITS);
+    assert!(
+        tokio::time::timeout(
+            CIRCUIT_IDLE_TIMEOUT - Duration::from_secs(1),
+            handlers.join_next(),
+        )
+        .await
+        .is_err(),
+        "handlers remain alive before the idle deadline"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(result) = handlers.join_next().await {
+            result.expect("clean exit");
+        }
+    })
+    .await
+    .expect("idle handlers reclaimed");
+    assert!(handlers.is_empty());
 }
 
 // StreamRequest cannot be constructed outside arti, so the permit

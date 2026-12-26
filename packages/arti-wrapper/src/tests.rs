@@ -164,23 +164,25 @@ fn build_config_applies_circuit_hops_to_path_config() {
 
 #[test]
 fn build_config_applies_service_circuit_hops_to_path_config() {
-    for (hops, settings) in [
-        (
-            2,
-            Settings {
-                service_circuit_hops: 2,
-                ..Default::default()
-            },
-        ),
-        (4, Settings::default()),
-    ] {
-        let config = build_config(&settings).expect("valid service circuit hop setting builds");
+    for (client, service) in [(3, 4), (2, 4), (3, 3), (3, 2), (2, 2)] {
+        let config = build_config(&Settings {
+            circuit_hops: client,
+            service_circuit_hops: service,
+            ..Default::default()
+        })
+        .expect("valid circuit hop settings build");
+        assert_eq!(config.path_rules().circuit_hops(), client);
+        assert_eq!(config.path_rules().service_circuit_hops(), service);
         #[cfg(feature = "onion-service")]
         {
             let v: &arti_client::config::vanguards::VanguardConfig = config.as_ref();
-            assert_eq!(v.mode(), tor_guardmgr::VanguardMode::Lite);
+            let expected = if (client, service) == (3, 4) {
+                tor_guardmgr::VanguardMode::Lite
+            } else {
+                tor_guardmgr::VanguardMode::Disabled
+            };
+            assert_eq!(v.mode(), expected);
         }
-        assert_eq!(config.path_rules().service_circuit_hops(), hops);
     }
 }
 

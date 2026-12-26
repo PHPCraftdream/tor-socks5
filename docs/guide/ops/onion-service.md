@@ -134,6 +134,10 @@ tor-socks5 onion remove <NICK> --yes           # delete the service and its key
   obsolete in the standard layout. An entry without a key yet uses the
   process keystore at startup; when an identity is settled for it, its copies
   are written into its group store.
+- **Cleanup errors require manual retry.** Fix the filesystem error, then
+  repeat the CLI operation (`remove`, `--force`, or `import` as applicable).
+  Group keystore cleanup happens before the config commit, so a cleanup failure
+  leaves the config uncommitted.
 
 ## Vanity addresses
 
@@ -245,7 +249,7 @@ per HsDir is Arti's own log: run with `RUST_LOG=info,tor_hsservice=debug`.
 
 ## Circuit length
 
-The stable Arti vanguards feature is enabled for hosting, with `Auto` as the default. Service `circuit_hops` overrides are effective only when vanguards are disabled; ordinary exit circuits are unchanged and remain three hops. In `Auto`, let Arti select its secure vanguard mode rather than treating these overrides as a way to shorten hosted circuits — the table below describes the behavior only for the vanguards-disabled case. The setting is restart-only: the running process uses its startup snapshot.
+The main configuration accepts `tor.circuit_hops: 2` or `3` (default `3`). Explicit `2` on any Tor client disables vanguards client-wide with one startup warning. An enabled onion service explicitly set to `circuit_hops: 2` or `3` likewise disables vanguards for its client, including inherited group settings; the explicit shortening wins over the normal hosting default, Auto Lite. With vanguards disabled, client-side onion-service circuit stems use the configured value; `2` omits the middle relay. Service-side circuits use each service's `circuit_hops` (default `4`); HsDir uploads never use fewer than three hops. Ordinary exit circuits remain three hops and are unchanged. Fewer hops reduce anonymity; this is intended for censorship circumvention, not anonymity.
 
 
 | `circuit_hops` | Introduction / rendezvous | HsDir uploads |
@@ -257,11 +261,7 @@ The stable Arti vanguards feature is enabled for hosting, with `Auto` as the def
 HsDir uploads never drop below three relays: HsDirs answer
 `Rejecting single hop HS descriptor post` when the previous hop is a
 client, and a bridge counts as one. Arti shares one onion-circuit pool per
-process, so all enabled services must use the same value. Values below `4`
-log a startup warning: a shorter chain trades anonymity for latency and is
-meant for censorship circumvention, not anonymity. Observed with a warm
-client: `2` → first request 7.4 s, repeats ~0.37 s; `3` → 4.7 s, repeats
-~0.7 s.
+process, so all enabled services must use the same value. Values below the normal hosting defaults log a startup warning and disable vanguards client-wide; explicit shortening wins. A shorter chain trades anonymity for latency and is meant for censorship circumvention, not anonymity. The setting is restart-only. Observed with a warm client: `2` → first request 7.4 s, repeats ~0.37 s; `3` → 4.7 s, repeats ~0.7 s.
 
 ## Many services
 
@@ -284,10 +284,7 @@ The server paces this:
 
 - **Identities are settled up front.** The identities of all enabled services
   are settled before anything launches, and the onion services file is
-  rewritten once (not once per keyless service). An identity preparation
-  failure is logged with the affected service identities (never keys), and
-  those services do not start; the rest continue. If that single write fails,
-  the services that would have needed a new key recorded do not start.
+  rewritten once (not once per keyless service). Identity preparation failures are logged and named; reminders recur, but are not automatic retries. There is no guarantee a failed launch restarts, and failed preparations require fixing the service/configuration and restarting tor-socks5.
 - **Gradual start.** At most 4 services across all hosts/groups are in their
   launch phase at once. A service holds its slot until it reports running,
   reachable-but-degraded or broken — for at most 90 s, or until shutdown.
@@ -436,9 +433,7 @@ services: [
   did have a reachable service is re-created only after the stale window,
   with a **330 s minimum** floor; service activity also keeps the group
   considered live. A group that becomes reachable resets accumulated restart
-  budgets after **600 s** of healthy operation. Startup failures are retried with reminders in the logs
-  (at most one every 5 minutes); if recovery does not settle, check service
-  status and logs and restart when appropriate. Bridges rotated out are tried again only after every other free
+  budgets after **600 s** of healthy operation. Startup failures may produce reminders in the logs (at most one every 5 minutes), but reminders are not automatic retries and failed launches are not guaranteed to restart. Fix failed preparation causes and restart tor-socks5; if a service remains unhealthy, check its status and logs. Bridges rotated out are tried again only after every other free
   one. When no bridge is free the next client starts on the same set. A group
   stops only when every service failed for a reason a new client cannot fix
   (keys, configuration). When the working list has no free bridge for a dead
@@ -467,18 +462,13 @@ services: [
 - **IPv6 targets** in the `ports` list need the Ktav block-list form with
   the `::` literal marker (an unquoted `[` starts an inline compound) —
   see the "Onion services" section of the README for the exact wording.
-- **`tor.circuit_hops` (2 or 3) affects only client-side onion
-  circuits**; service-side length is the per-service `circuit_hops`
-  (see Circuit length above and [bridges](../bridges.md)). Note that the
-  Arti vanguards feature is enabled for hosting with `Auto` as the default:
-  `circuit_hops` overrides take effect only when vanguards are disabled, and
-  ordinary exit circuits remain three hops.
+- **`tor.circuit_hops: 2` disables vanguards client-wide** with one startup warning. An enabled service explicitly set to `circuit_hops: 2` or `3` does the same, including inherited bridge-group settings; explicit shortening wins over normal Auto Lite hosting defaults. Ordinary exit circuits remain three hops.
 - **At most 512 concurrent forwarded streams across the process, 32–256
   per service, with 16 concurrent circuit handlers per service and at most
   16 streams per circuit**; each connect to the local target has a **10 s timeout**, and
-  a refused or timed-out target closes that stream only. A service whose
-  launch fails is retried with a backoff from 30 s up to 5 minutes.
-- **A stream with no activity in either direction for 300 s, including while
-  writing, is closed** on both sides. Active transfers are not limited, and a
-  half-close still reaches the other side. Keep-alives should arrive more
-  often than every 300 s. This limit is fixed, not configurable.
+  a refused or timed-out target closes that stream only. A stream with no
+  activity in either direction for 300 s, including while writing, is closed
+  on both sides. Active transfers are not limited, and a half-close still
+  reaches the other side; keep-alives should arrive more often than every 300 s.
+- **Idle circuits:** a circuit with no active streams expires after 300 s.
+  This is separate from the per-stream inactivity timeout above.

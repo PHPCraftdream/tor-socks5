@@ -67,7 +67,7 @@ fn build_config_accepts_valid_nickname() {
     assert!(config.enabled());
 }
 
-fn service(nickname: &str) -> OnionServiceEntry {
+pub(super) fn service(nickname: &str) -> OnionServiceEntry {
     OnionServiceEntry {
         nickname: nickname.to_owned(),
         enabled: true,
@@ -83,7 +83,7 @@ fn service(nickname: &str) -> OnionServiceEntry {
     }
 }
 
-fn temp_config() -> (tempfile::TempDir, PathBuf, PathBuf) {
+pub(super) fn temp_config() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().expect("temp dir");
     let config = dir.path().join("tor-socks5.ktav");
     let keystore = dir.path().join("keystore");
@@ -206,7 +206,7 @@ async fn a_host_without_enabled_services_starts_and_shuts_down() {
 
 /// Run real host choreography with a private Tor state directory.
 /// Run the real host choreography against an isolated Tor state directory.
-async fn host_for_test(
+pub(super) async fn host_for_test(
     state_dir: &std::path::Path,
     keystore: PathBuf,
     config_path: Option<PathBuf>,
@@ -503,6 +503,28 @@ async fn dropping_the_handle_cancels_the_token() {
     assert!(!token.is_cancelled());
     std::mem::drop(host_handle);
     assert!(token.is_cancelled(), "Drop cancelled the token");
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_reporter_emits_unhealthy_updates_while_another_service_is_pending() {
+    let tracker = StatusTracker::new(["degraded", "pending"].map(String::from));
+    tracker.set(
+        "degraded",
+        ServiceState {
+            status: ServiceStatus::DegradedUnreachable,
+            failure: None,
+        },
+    );
+    let token = CancellationToken::new();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let reporter = tokio::spawn(report_startup(tracker.subscribe(), token, done_rx));
+    tokio::task::yield_now().await;
+    tokio::time::advance(status::UNHEALTHY_EVERY).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(status::UNHEALTHY_EVERY).await;
+    tokio::task::yield_now().await;
+    done_tx.send(()).expect("reporter remains alive");
+    reporter.await.expect("reporter joins");
 }
 
 // Keystore-dir validation (pure; no live client, no heavy I/O).

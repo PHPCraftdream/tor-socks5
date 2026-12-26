@@ -620,16 +620,7 @@ vanity tables, security and diagnostics — is in
 `a-z 0-9 _ -` (at most 25 bytes) and `bridges` is 1 to 8 (default 2) and needs the group name; a
 wrong value is refused before any key is made or the file is touched.
 
-Setting `circuit_hops` (2..=4, default `4`) on a service shortens the server-side
-onion circuits — a latency-for-anonymity trade intended for censorship
-circumvention; all enabled services must use the same value. With `2`,
-introduction and rendezvous circuits are `[bridge, target]`; descriptor
-uploads keep three hops, because HsDirs reject posts from a bridge-adjacent
-circuit. Note that the stable Arti vanguards feature is enabled for hosting
-with `Auto` as the default: `circuit_hops` overrides take effect only when
-vanguards are disabled, and ordinary exit circuits remain three hops and are
-unchanged by them. The setting is restart-only: the running process uses its
-startup snapshot.
+Explicit shortening wins: `tor.circuit_hops: 2` on any Tor client, or `circuit_hops: 2` or `3` on an enabled service, disables vanguards client-wide with one startup warning (including settings inherited by bridge-group services). Hosting otherwise uses Auto Lite with normal `3`/`4` paths. Ordinary exit circuits remain three hops and are unchanged. These settings are restart-only.
 
 Legacy `onion_services` in the main config must be migrated with `tor-socks5 config migrate`; service identities are then carried into the process keystore at startup. Nickname matching is case-sensitive, and case-only aliases are rejected. Replacing or removing services also replaces or removes their keystore copies — in the process keystore and, for bridge-group services, in the group store (`arti-data/group-<name>/state/keystore`), including group directories left obsolete in the standard layout.
 

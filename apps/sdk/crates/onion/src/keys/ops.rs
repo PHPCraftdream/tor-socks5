@@ -311,12 +311,16 @@ pub fn remove_service(
 ) -> Result<(), KeysError> {
     let nick = store::nickname(nick)?;
     let _lock = store::lock(keystore_dir)?;
-    // Without the file there is nothing to remove: the transaction below
-    // would otherwise create an empty file.
-    if !Config::onion_path(config_path).exists() {
-        return Err(KeysError::NotFound(nick.to_string()));
-    }
+    // Validate the requested mutation before touching any keystore copy.
     let name = nick.to_string();
+    let services = Config::read_onion_services(config_path)?;
+    if !services.iter().any(|entry| entry.nickname == name) {
+        return Err(KeysError::NotFound(name));
+    }
+    // Remove dependent group copies first, while retaining the authoritative
+    // process copy until the config commit succeeds. A failed cleanup leaves
+    // the service and its key intact and can be retried.
+    forget_group_keystore_copies(keystore_dir, &nick)?;
     let removed = Config::update_onion_services(config_path, |services| {
         let before = services.len();
         services.retain(|entry| entry.nickname != name);
@@ -325,7 +329,7 @@ pub fn remove_service(
     if !removed {
         return Err(KeysError::NotFound(name));
     }
-    forget_keystore_copy(keystore_dir, &nick)?;
+    forget_process_keystore_copy(keystore_dir, &nick)?;
     Ok(())
 }
 
@@ -357,6 +361,9 @@ fn record_identity(
     let key = IdentityKey::new(store::encode_key(key_bytes)).map_err(anyhow::Error::msg)?;
     let name = nick.to_string();
     let address = address.to_owned();
+    // Clear all group copies before committing any identity mutation, while
+    // the process copy remains available until the config write succeeds.
+    forget_group_keystore_copies(keystore_dir, nick)?;
     let ports_enabled = Config::update_onion_services(config_path, |services| {
         let service = services.iter_mut().find(|entry| entry.nickname == name);
         match service {
@@ -396,25 +403,18 @@ fn record_identity(
             }
         }
     })?;
-    forget_keystore_copy(keystore_dir, nick)?;
+    forget_process_keystore_copy(keystore_dir, nick)?;
     Ok(ports_enabled)
 }
 
-/// Drop the keystore's copy of `nick`: the file is the source, and the next
-/// launch writes the key it holds back into the keystore. The caller holds
-/// the process keystore lock.
-///
-/// Under the standard layout the process keystore is
-/// `<base>/arti-data/state/keystore`; any leftover copies under
-/// `<base>/arti-data/group-*/state/keystore` are dropped too (these appear
-/// when a bridge-group server instance wrote the key before its service
-/// record was removed). A `group-*` entry whose `state` or `keystore`
-/// component is a symlink is refused rather than followed.
-fn forget_keystore_copy(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysError> {
+/// Drop `nick`'s process keystore copy after the config commit. Group copies
+/// have already been cleared by the caller while the process copy remained
+/// available as the recovery source.
+fn forget_process_keystore_copy(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysError> {
     if store::identity_file(keystore_dir, nick).is_some() {
         store::remove_all(keystore_dir, nick)?;
     }
-    forget_group_keystore_copies(keystore_dir, nick)
+    Ok(())
 }
 
 /// Drop `nick`'s key from every `<base>/arti-data/group-*/state/keystore`
@@ -452,6 +452,13 @@ fn forget_group_keystore_copies(keystore_dir: &Path, nick: &HsNickname) -> Resul
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(anyhow::anyhow!(
                         "refusing symlink in group keystore path {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(anyhow::anyhow!(
+                        "expected group keystore path component to be a directory: {}",
                         path.display()
                     )
                     .into());

@@ -138,6 +138,52 @@ fn force_replacement_clears_group_keystore_copies() {
 }
 
 #[test]
+fn failed_group_cleanup_keeps_service_and_process_key_for_remove_retry() {
+    let t = temp();
+    new_plain(&t.config, &t.keystore, "svc", false).expect("new");
+    let mut configured = service(&t, "svc");
+    configured.enabled = true;
+    identity::prepare_all(None, &t.keystore, &[configured]);
+    let nick = store::nickname("svc").expect("nickname");
+    let group_root = t.dir.path().join("arti-data/group-edge");
+    std::fs::create_dir_all(&group_root).expect("group root");
+    std::fs::write(group_root.join("state"), b"not a directory").expect("block cleanup");
+    let address = address_of(&t, "svc");
+
+    assert!(ops::remove_service(&t.config, &t.keystore, "svc").is_err());
+    assert_eq!(address_of(&t, "svc"), address);
+    assert!(store::identity_file(&t.keystore, &nick).is_some());
+
+    std::fs::remove_file(group_root.join("state")).expect("remove blocker");
+    ops::remove_service(&t.config, &t.keystore, "svc").expect("retry remove");
+    assert!(stored(&t).is_empty());
+    assert!(store::identity_file(&t.keystore, &nick).is_none());
+}
+
+#[test]
+fn failed_group_cleanup_keeps_old_identity_for_forced_replacement_retry() {
+    let t = temp();
+    new_plain(&t.config, &t.keystore, "svc", false).expect("new");
+    let mut configured = service(&t, "svc");
+    configured.enabled = true;
+    identity::prepare_all(None, &t.keystore, &[configured]);
+    let old_address = address_of(&t, "svc");
+    let nick = store::nickname("svc").expect("nickname");
+    let group_root = t.dir.path().join("arti-data/group-edge");
+    std::fs::create_dir_all(&group_root).expect("group root");
+    std::fs::write(group_root.join("state"), b"not a directory").expect("block cleanup");
+
+    assert!(new_plain(&t.config, &t.keystore, "svc", true).is_err());
+    assert_eq!(address_of(&t, "svc"), old_address);
+    assert!(store::identity_file(&t.keystore, &nick).is_some());
+
+    std::fs::remove_file(group_root.join("state")).expect("remove blocker");
+    let replacement = new_plain(&t.config, &t.keystore, "svc", true).expect("retry force");
+    assert_ne!(replacement.address, old_address);
+    assert_eq!(address_of(&t, "svc"), replacement.address);
+}
+
+#[test]
 fn remove_and_reimport_clear_group_keystore_copies() {
     let t = temp();
     new_plain(&t.config, &t.keystore, "svc", false).expect("new");
