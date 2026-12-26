@@ -1,5 +1,42 @@
 use super::*;
 
+/// One invalid UTF-8 row is skipped without affecting valid rows or saves.
+#[test]
+fn load_recovers_valid_rows_around_corrupted_bytes() {
+    let dir = tmp_dir();
+    let path = dir.join("corrupted.log");
+    let a = bridge(OBFS4_A);
+    let b = bridge(OBFS4_B);
+    let c = bridge(OBFS4_C);
+    let rows = format!("# fails=9\n{OBFS4_A}\n# fails=8\n{OBFS4_C}\n{OBFS4_B}\n");
+
+    // Prove the middle row and its metadata load before corrupting one cert byte.
+    std::fs::write(&path, &rows).unwrap();
+    let intact = BridgeStore::load(path.clone()).unwrap();
+    assert_eq!(intact.len(), 3);
+    assert_eq!(intact.fails_of(&c), 8);
+
+    let cert = rows.find("cert=YYY").expect("middle bridge cert");
+    let mut bytes = rows.into_bytes();
+    bytes[cert + "cert=".len()] = 0xff;
+    std::fs::write(&path, bytes).unwrap();
+
+    let assert_recovered = |store: &BridgeStore| {
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.fails_of(&a), 9);
+        assert!(store.health_snapshot(&c).is_none());
+        let after = store.health_snapshot(&b).expect("bridge after corrupt row");
+        assert_eq!(after.tcp_fails, 0, "pending metadata must not leak");
+    };
+    let loaded = BridgeStore::load(path.clone()).expect("skip invalid UTF-8 row");
+    assert_recovered(&loaded);
+    loaded.save().unwrap();
+    std::fs::read_to_string(&path).expect("save must rewrite the file as valid UTF-8");
+    let reloaded = BridgeStore::load(path).expect("reload after recovery save");
+    assert_recovered(&reloaded);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn resolve_path_uses_config_dir_and_stem() {
     let p = BridgeStore::resolve_path(Path::new("/etc/tor-socks5.ktav"));

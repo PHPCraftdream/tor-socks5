@@ -142,6 +142,15 @@ def unestablished_scope(target, rustc=None):
     return scope
 
 
+# Copies of the same upstream archive; the SHA-256 pin applies to every one.
+MUSL_SOURCE_MIRRORS = {
+    "musl-1.2.5.tar.gz": (
+        "https://deb.debian.org/debian/pool/main/m/musl/musl_1.2.5.orig.tar.gz",
+        "https://sources.buildroot.net/musl/musl-1.2.5.tar.gz",
+        "https://sources.voidlinux.org/musl-1.2.5/musl-1.2.5.tar.gz"),
+}
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, request, response, code, message, headers, new_url):
         return None
@@ -176,26 +185,34 @@ def _read_pinned_response(response, url, name, limit):
     return data
 
 
-def _fetch_musl_sources():
-    opener = urllib.request.build_opener(_NoRedirect())
-    payload = {}
-    for name, (url, expected) in MUSL_SOURCE_PINS.items():
-        if not url.startswith("https://"):
-            _fail("pinned musl source URL is not HTTPS: " + name)
-        limit = MUSL_SOURCE_MAX_BYTES
-        for attempt in range(MUSL_SOURCE_FETCH_ATTEMPTS):
+def _fetch_pinned_source(opener, name, urls, limit):
+    """Try the URLs in order; the caller checks the bytes against the pin."""
+    for attempt in range(MUSL_SOURCE_FETCH_ATTEMPTS):
+        failures, transient = [], False
+        for url in urls:
             try:
-                data = _read_pinned_response(opener.open(url, timeout=30),
+                return _read_pinned_response(opener.open(url, timeout=30),
                                              url, name, limit)
             except Invalid:
                 raise
             except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-                if (not _transient_fetch_error(exc) or
-                        attempt == MUSL_SOURCE_FETCH_ATTEMPTS - 1):
-                    _fail("cannot retrieve pinned musl source %s: %s" % (name, exc))
-                time.sleep(MUSL_SOURCE_FETCH_BACKOFF_SECONDS[attempt])
-                continue
+                failures.append("%s: %s" % (url, exc))
+                transient = transient or _transient_fetch_error(exc)
+        if not transient or attempt == MUSL_SOURCE_FETCH_ATTEMPTS - 1:
             break
+        time.sleep(MUSL_SOURCE_FETCH_BACKOFF_SECONDS[attempt])
+    _fail("cannot retrieve pinned musl source %s: %s" % (name, "; ".join(failures)))
+
+
+def _fetch_musl_sources():
+    opener = urllib.request.build_opener(_NoRedirect())
+    payload = {}
+    for name, (url, expected) in MUSL_SOURCE_PINS.items():
+        urls = (url,) + MUSL_SOURCE_MIRRORS.get(name, ())
+        if not all(candidate.startswith("https://") for candidate in urls):
+            _fail("pinned musl source URL is not HTTPS: " + name)
+        limit = MUSL_SOURCE_MAX_BYTES
+        data = _fetch_pinned_source(opener, name, urls, limit)
         if not data:
             _fail("pinned musl source is empty: " + name)
         if len(data) > limit:

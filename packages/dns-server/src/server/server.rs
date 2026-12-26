@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -42,6 +42,7 @@ fn shared_startup_error(error: anyhow::Error) -> (anyhow::Error, anyhow::Error) 
     )
 }
 
+use self::lifecycle::serve_owned_lifecycle;
 use crate::cache::DnsCache;
 use crate::doh_client::{resolve_pooled, ConnectionPool};
 use crate::error::DnsServerError;
@@ -59,6 +60,8 @@ mod coalesce;
 #[cfg(test)]
 #[path = "tests/server_coalesce_tests.rs"]
 mod coalesce_tests;
+#[path = "server_lifecycle.rs"]
+mod lifecycle;
 #[path = "server_listener.rs"]
 mod listener;
 #[path = "server_local.rs"]
@@ -74,7 +77,7 @@ mod tests;
 #[path = "server_wire.rs"]
 mod wire;
 
-#[path = "startup.rs"]
+#[path = "startup/wrappers.rs"]
 mod startup;
 pub use startup::{run_with_client_access_and_options, run_with_listener_updates, DnsOptions};
 
@@ -91,7 +94,7 @@ struct QueryCtx<T> {
     /// Actual UDP and TCP endpoints, never configured port-zero placeholders.
     endpoints: Arc<RwLock<Vec<SocketAddr>>>,
     route_probe: local::RouteProbe,
-    statistics: Option<QueryStatistics>,
+    statistics: Arc<OnceLock<QueryStatistics>>,
     coalescer: coalesce::MissCoalescer,
     pool: Arc<ConnectionPool>,
     // Политика доступа клиентов компилируется из конфига один раз (serde-
@@ -222,16 +225,14 @@ where
             let _ = ready.send(Ok(addresses));
         }
     }
-    let (statistics, worker) = if options.history_enabled {
-        match StatisticsWorker::open(StatisticsPaths::from_cache_path(&cache_path)).await {
-            Ok((handle, worker)) => (Some(handle), Some(worker)),
-            Err(error) => {
-                warn!(%error, "DNS query accounting degraded: statistics unavailable; prefetch disabled");
-                (None, None)
-            }
+    let opening = async {
+        if options.history_enabled {
+            StatisticsWorker::open(StatisticsPaths::from_cache_path(&cache_path))
+                .await
+                .map(Some)
+        } else {
+            Ok(None)
         }
-    } else {
-        (None, None)
     };
     let ctx = QueryCtx {
         tunnel,
@@ -240,7 +241,7 @@ where
         overrides: Arc::new(overrides),
         endpoints: Arc::new(RwLock::new(endpoints)),
         route_probe: local::route_probe(),
-        statistics,
+        statistics: Arc::default(),
         coalescer: coalesce::MissCoalescer::default(),
         pool: Arc::new(ConnectionPool::default()),
         client_access: Arc::new(client_access),
@@ -248,8 +249,8 @@ where
     serve_owned_lifecycle(
         (udp_sockets, tcp_listeners, retry, updates),
         ctx,
-        worker,
-        options.prefetch_enabled && options.history_enabled,
+        opening,
+        options.history_enabled && options.prefetch_enabled,
         shutdown,
         |worker| async move {
             if let Some(worker) = worker {
@@ -261,113 +262,6 @@ where
         || cache.save(&cache_path),
     )
     .await
-}
-
-type OwnedListeners = (
-    Vec<Arc<UdpSocket>>,
-    Vec<TcpListener>,
-    Vec<String>,
-    Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
-);
-
-/// Own the production listeners, scheduler, statistics drain and cache saves.
-/// The per-instance drain/observer seams expose shutdown IO, not an alternative
-/// ordering implementation. Neither the tunnel factory nor these closures need Sync.
-/// cancel-safe: NO — forced drop cannot await statistics or cache publication;
-/// explicit cancellation stops networking, joins prefetch, then awaits the drain.
-#[allow(clippy::too_many_arguments)]
-async fn serve_owned_lifecycle<T, F, Drain, Drained, Stopped, Make, Save>(
-    listeners: OwnedListeners,
-    ctx: QueryCtx<T>,
-    worker: Option<StatisticsWorker>,
-    prefetch_enabled: bool,
-    shutdown: CancellationToken,
-    drain: Drain,
-    networking_stopped: Stopped,
-    save: Make,
-) -> Result<()>
-where
-    T: Fn() -> F + Send + Clone + 'static,
-    F: Future<Output = Option<TorTunnel>> + Send + 'static,
-    Drain: FnOnce(Option<StatisticsWorker>) -> Drained,
-    Drained: Future<Output = Result<()>>,
-    Stopped: FnOnce(),
-    Make: FnMut() -> Save,
-    Save: Future<Output = Result<(), DnsServerError>>,
-{
-    let (udp_sockets, tcp_listeners, retry, updates) = listeners;
-    let backend = Arc::new(Semaphore::new(MAX_DNS_CONCURRENT_QUERIES));
-    let connections = Arc::new(Semaphore::new(listener::MAX_TCP_CONNECTIONS));
-    let pool = ctx.pool.clone();
-    let refresh_ctx = ctx.clone();
-    let refresh_backend = backend.clone();
-    let networking = run_networking(
-        udp_sockets,
-        tcp_listeners,
-        retry.into_iter().map(retry_listener_pair),
-        updates,
-        ctx,
-        backend,
-        connections,
-    );
-    serve_with_saves(
-        async move {
-            let mut networking = Box::pin(networking);
-            let stop_prefetch = CancellationToken::new();
-            let mut worker = worker;
-            {
-                let mut scheduler_done = worker.is_none();
-                let scheduler = async {
-                    if let Some(worker) = worker.as_mut() {
-                        if prefetch_enabled {
-                            crate::popular_prefetch::run(worker, move |question| {
-                                refresh_question(refresh_ctx.clone(), question, refresh_backend.clone())
-                            }, stop_prefetch.clone()).await
-                        } else {
-                            crate::popular_prefetch::maintain(worker, stop_prefetch.clone()).await
-                        }
-                    } else {
-                        std::future::pending::<Result<()>>().await
-                    }
-                };
-                let mut scheduler = Box::pin(scheduler);
-                let mut expiry = Box::pin(pool.expire_idle());
-                let result = loop {
-                    tokio::select! {
-                        biased;
-                        () = shutdown.cancelled() => break Ok(()),
-                        () = &mut expiry => unreachable!("pool expiry runs until cancelled"),
-                        result = &mut networking => break result,
-                        result = &mut scheduler, if !scheduler_done => {
-                            scheduler_done = true;
-                            if let Err(error) = result {
-                                warn!(%error, "DNS statistics/prefetch worker degraded; foreground continues");
-                            }
-                        }
-                    }
-                };
-                // Stop every producer before closing/draining the accepted statistics.
-                drop(networking);
-                networking_stopped();
-                stop_prefetch.cancel();
-                if !scheduler_done {
-                    if let Err(error) = scheduler.as_mut().await {
-                        warn!(%error, "DNS prefetch failed during cancellation");
-                    }
-                }
-                drop(scheduler);
-                drop(expiry);
-                drop(pool);
-                if let Err(error) = drain(worker.take()).await {
-                    warn!(%error, "DNS accounting degraded: final statistics drain/publication failed");
-                }
-                result
-            }
-        },
-        save,
-        // The lifecycle above owns cancellation and must drain before final save.
-        CancellationToken::new(),
-    ).await
 }
 
 /// Owns networking under the lifecycle's cancellation select.
@@ -839,7 +733,7 @@ fn record_question<T>(ctx: &QueryCtx<T>, question: &Query) {
     if crate::doh_client::is_onion(question) {
         return;
     }
-    if let Some(statistics) = &ctx.statistics {
+    if let Some(statistics) = ctx.statistics.get() {
         match statistics.record(question) {
             RecordOutcome::Accepted => {}
             RecordOutcome::DroppedFull => {

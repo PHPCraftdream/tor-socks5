@@ -559,7 +559,7 @@ async fn engine_async(
                 info!("received stop signal while probing bridges");
                 return Ok(());
             }
-            round = bridge_probe::probe_round_with_policy(active_probe_bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
+            round = probe_configured(active_probe_bridges.clone(), Duration::from_secs(5), &bridge_health) => round?,
         };
 
         if crate::jni_verify::cancel::cancellable(
@@ -589,7 +589,7 @@ async fn engine_async(
                     info!("received stop signal while probing bridge fallback pool");
                     return Ok(());
                 }
-                round = bridge_probe::probe_round_with_policy(settings.bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
+                round = probe_configured(settings.bridges.clone(), Duration::from_secs(5), &bridge_health) => round?,
             };
             if crate::jni_verify::cancel::cancellable(
                 stop_rx.clone(),
@@ -866,6 +866,10 @@ mod egress;
 mod handoff;
 #[path = "engine_source_filter.rs"]
 mod source_filter;
+
+#[path = "engine_origins.rs"]
+mod origins;
+pub(crate) use origins::{mark_downloads, probe_configured};
 
 use bootstrap::*;
 pub(crate) use bootstrap::{LIVE_PROBE_PORT, LIVE_PROBE_TARGET};

@@ -103,11 +103,27 @@ query collection and statistics maintenance/publication continue, while backgrou
 refresh exchanges are disabled. Neither setting disables ordinary foreground DNS
 resolution or the answer cache; the answer cache may still store names and packets.
 
-When history is enabled, the DNS listener opens a separate payload-free statistics
-store before receiving queries. `onion` and all descendants return local
-NXDOMAIN before overrides, cache lookup or statistics. No new onion questions
-are recorded; this policy does not purge existing history.
-Each other supported, parsed request with a question
+`onion` and all descendants return local NXDOMAIN before overrides, cache lookup
+or statistics, whether or not accounting is active. No new onion questions are
+recorded. Existing onion history is not purged by this policy, but is excluded
+from popularity publication and prefetch.
+
+When history is enabled, the separate payload-free statistics store opens before
+accounting starts. UDP and TCP keep serving while it opens, without accounting
+or prefetch; early requests are not counted or replayed. If opening fails, DNS
+continues without accounting or prefetch. Shutdown releases both sockets
+before waiting for a pending open and closing any returned worker, without
+starting prefetch.
+
+After forced cancellation, the next statistics open for the same database path
+in the same process waits for the previous writer to finish before starting a
+new one. It waits in repeated two-second intervals, logging a warning each time
+an interval expires. UDP and TCP keep serving without accounting or prefetch
+while the open is pending. If the previous writer returned an error, recovery
+logs it and proceeds with the new open. This in-process recovery is not
+guaranteed if the process exits.
+
+Once accounting starts, each other supported, parsed request with a question
 counts its **first** question once, before local policy, cache, backend admission
 or overload handling. Case and the DNS root spelling are normalized; name/type/
 class remain distinct observations. Malformed packets, response packets, missing
@@ -136,8 +152,7 @@ Between scans, when prefetch is enabled, the worker revisits up to **4,096 targe
 TTL, with at least **60 seconds** between revisits to a target. This limit
 applies only to revisit scheduling, not to popularity publication. Refresh
 skips entries with **more than 60 seconds** of TTL remaining. The scheduling
-floor never extends a TTL; stale answers are never served. No new settings
-are needed.
+floor never extends a TTL; stale answers are never served.
 
 Refresh repeats current local preflight. When an upstream lookup is needed,
 it uses the ordinary miss route: first matching override or the current Tor
@@ -155,9 +170,12 @@ classes, timestamps and counts), though no client address, full query/answer
 packet or answer data is stored. Protect the operator-owned cache directory;
 this is not encryption or protection against another user who can modify that
 directory. Ingress is bounded (4096 messages), nonblocking and drop-newest
-(queue-full), with 256-event SQL batches on one dedicated thread. Slow healthy
-maintenance/publication can also fill the queue; pressure drops do not necessarily
-mean a disk fault. Acceptance means queued, **not
+(queue-full). A dedicated thread flushes SQL batches at 256 events or 4 seconds
+after the first event, whichever comes first. Later events do not reset the timer.
+An explicit Refresh or shutdown flushes pending events immediately without
+waiting for the batch deadline. Slow healthy maintenance or publication can
+also fill the queue; pressure drops do not necessarily mean a disk fault.
+Acceptance means queued, **not
 already durable**. Accounting failures are logged; foreground service continues
 in an explicitly degraded mode. Inspect loss/unsaved counters rather than treating
 popular output as lossless traffic measurement. Explicit shutdown stops socket
