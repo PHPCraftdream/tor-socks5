@@ -68,11 +68,8 @@ struct EntryState {
 struct State {
     closed: bool,
     entries: Vec<Arc<Entry>>,
-    /// Revive retries are owned here until close joins them. At most one
-    /// unfinished retry is retained per owner endpoint.
-    revivals: Vec<(Socks5PreEndpoint, Option<JoinHandle<()>>)>,
-    /// Background start tasks; joined on close like the revivals.
-    backgrounds: Vec<Option<JoinHandle<()>>>,
+    /// Endpoints with a revival retry in flight; one per endpoint at a time.
+    revivals: Vec<Socks5PreEndpoint>,
     /// Endpoints with a retry loop for a failed background start in flight;
     /// one loop per endpoint at a time.
     start_retries: Vec<Socks5PreEndpoint>,
@@ -94,6 +91,16 @@ pub(super) struct OwnerRegistry {
     global: TorHandle,
     settings: Option<Settings>,
     state: Mutex<State>,
+    /// Dedicated close storage for background task handles (revival retries
+    /// and background starts), separate from `state`. The state lock guard is
+    /// never held across an await; the `joins` guard is (close joins by
+    /// awaiting `&mut` handles in place), which is deadlock-free because
+    /// close sets `state.closed` before acquiring `joins`, so every
+    /// registration that reaches `joins` observes `closed` and returns
+    /// without it. Handles stay stored while awaited, so a cancelled join is
+    /// retried by a later close attempt. Lock order: `state` before `joins`,
+    /// never the reverse.
+    joins: Mutex<Vec<JoinHandle<()>>>,
     cancel: CancellationToken,
     close_failed: std::sync::atomic::AtomicBool,
     /// Rotation state of the pre pools in use; owners are its members' clients.
@@ -135,9 +142,9 @@ impl OwnerRegistry {
                 closed: false,
                 entries: Vec::new(),
                 revivals: Vec::new(),
-                backgrounds: Vec::new(),
                 start_retries: Vec::new(),
             }),
+            joins: Mutex::new(Vec::new()),
             cancel: CancellationToken::new(),
             close_failed: std::sync::atomic::AtomicBool::new(false),
             pre_scopes: route_pool::ScopeMap::new(),
@@ -198,6 +205,8 @@ impl OwnerRegistry {
         self: &Arc<Self>,
         pres: Vec<Socks5PreEndpoint>,
     ) -> Option<JoinHandle<()>> {
+        // Keep repeated pool scans from accumulating finished handles.
+        self.reap_finished_joins().await;
         let mut fresh = Vec::new();
         let mut failed = Vec::new();
         for pre in pres {
@@ -254,7 +263,9 @@ impl OwnerRegistry {
                 self.schedule_start_retries(failed).await;
                 return None;
             }
-            state.backgrounds.push(Some(task));
+            // Stored under the state lock so a close that observes `closed`
+            // afterwards always finds this handle in `joins`.
+            self.joins.lock().await.push(task);
         }
         self.schedule_start_retries(failed).await;
         Some(handle)
@@ -268,8 +279,8 @@ impl OwnerRegistry {
     /// The loop retries through the regular revival path (at most one revival
     /// per endpoint at a time), stops once the member is ready, and observes
     /// the registry shutdown. The dedup marker is registered under the state
-    /// mutex and the spawned handle is stored in `backgrounds` while it is
-    /// still held, so close() always joins the loop.
+    /// mutex and the spawned handle is stored in `joins` while it is still
+    /// held, so close() always joins the loop.
     async fn schedule_start_retries(self: &Arc<Self>, pres: Vec<Socks5PreEndpoint>) {
         for pre in pres {
             let mut state = self.state.lock().await;
@@ -311,28 +322,24 @@ impl OwnerRegistry {
                     state.start_retries.retain(|kept| kept != &pre);
                 }
             });
-            state.backgrounds.push(Some(task));
+            self.joins.lock().await.push(task);
         }
     }
 
-    pub(crate) async fn revive(self: &Arc<Self>, pre: Socks5PreEndpoint) {
-        let mut state = self.state.lock().await;
-        if state.closed || self.cancel.is_cancelled() {
-            return;
-        }
+    /// Reaps already finished background handles: joins them through `&mut`
+    /// and removes them from `joins`. Called on registration so repeated
+    /// revivals (and repeated background starts) of the same owners cannot
+    /// grow `joins` without bound. Only finished handles are awaited and
+    /// their futures (including any state-lock tail) have already completed,
+    /// so this is safe to call while holding the state lock.
+    async fn reap_finished_joins(&self) {
+        let mut joins = self.joins.lock().await;
         let mut index = 0;
-        while index < state.revivals.len() {
-            if state.revivals[index]
-                .1
-                .as_ref()
-                .is_some_and(JoinHandle::is_finished)
-            {
-                let (_, task) = state.revivals.swap_remove(index);
-                if task
-                    .expect("finished retry handle remains stored")
-                    .await
-                    .is_err()
-                {
+        while index < joins.len() {
+            if joins[index].is_finished() {
+                let result = (&mut joins[index]).await;
+                joins.swap_remove(index);
+                if result.is_err() {
                     self.close_failed
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -340,9 +347,27 @@ impl OwnerRegistry {
                 index += 1;
             }
         }
-        if state.revivals.iter().any(|(endpoint, task)| {
-            endpoint == &pre && task.as_ref().is_some_and(|task| !task.is_finished())
-        }) {
+    }
+
+    /// Joins every stored background handle (revival retries and background
+    /// starts) from the dedicated `joins` storage. The state lock is not held
+    /// here, and each handle stays in `joins` while it is awaited: a
+    /// cancelled join leaves it stored for a later close attempt.
+    async fn join_backgrounds(&self) {
+        let mut joins = self.joins.lock().await;
+        while !joins.is_empty() {
+            let result = joins.last_mut().expect("joins is not empty").await;
+            joins.pop();
+            if result.is_err() {
+                self.close_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) async fn revive(self: &Arc<Self>, pre: Socks5PreEndpoint) {
+        let mut state = self.state.lock().await;
+        if state.closed || self.cancel.is_cancelled() || state.revivals.contains(&pre) {
             return;
         }
         let Some(entry) = state
@@ -353,9 +378,20 @@ impl OwnerRegistry {
         else {
             return;
         };
+        // The reap, the marker and the registration all happen while the
+        // state lock is held: close sets `closed` under the same lock before
+        // it acquires `joins`, so a registration can never race a close that
+        // would miss the handle. The reap keeps repeated revivals of the same
+        // owner from growing `joins` without bound.
+        self.reap_finished_joins().await;
+        state.revivals.push(pre.clone());
         let registry = Arc::clone(self);
-        let task = tokio::spawn(async move { registry.revive_entry_inner(entry).await });
-        state.revivals.push((pre, Some(task)));
+        let task = tokio::spawn(async move {
+            registry.revive_entry_inner(entry).await;
+            let mut state = registry.state.lock().await;
+            state.revivals.retain(|kept| kept != &pre);
+        });
+        self.joins.lock().await.push(task);
     }
 
     /// cancel-safe: YES — the entry keeps its tunnel; a cancelled retry leaves it failed.
@@ -632,37 +668,12 @@ impl OwnerRegistry {
         let entries = {
             let mut state = self.state.lock().await;
             state.closed = true;
-            // Keep handles in the registry while awaiting them: cancellation
-            // of close leaves them available for a later close attempt.
-            for (_, task) in &mut state.revivals {
-                if let Some(handle) = task.as_mut() {
-                    let result = handle.await;
-                    *task = None;
-                    if result.is_err() {
-                        self.close_failed
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-            state.revivals.clear();
-            // Same retention pattern as revivals: join finished background
-            // starts, keep the rest for a later close attempt.
-            for handle in &mut state.backgrounds {
-                if let Some(task) = handle.as_mut() {
-                    if task.is_finished() {
-                        let result = task.await;
-                        *handle = None;
-                        if result.is_err() {
-                            self.close_failed
-                                .store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-            state.backgrounds.retain(Option::is_some);
             state.start_retries.clear();
             state.entries.clone()
         };
+        // Join the stored revival and background-start handles without
+        // holding the state lock, and before tearing the entries down.
+        self.join_backgrounds().await;
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut pending = FuturesUnordered::new();
         for entry in entries {

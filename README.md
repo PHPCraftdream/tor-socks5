@@ -63,9 +63,9 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   [`docs/android/embedding.md`](docs/android/embedding.md).
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.
 - **Non-blocking logging** to stderr / stdout / file, configurable level and per-target filters.
-  Client and destination addresses (including `.onion` hosts) are privacy-sensitive and
-  appear only at `debug` level (connection established, upstream forwarding, per-listener
-  bind lines); default `info` logs stay address-free.
+  Only connection client and destination details (including `.onion` hosts) are
+  privacy-sensitive and appear only at `debug` level (connection established, upstream
+  forwarding, per-connection endpoints); listener bind addresses are logged at `info`.
 
 ## Pre/post proxy pools
 
@@ -74,6 +74,15 @@ account. Every member independently selects SOCKS5 or plain HTTP CONNECT, and a
 pool may mix both. No scheme means SOCKS5; `socks5://` makes it explicit and
 `http://` selects HTTP CONNECT. Each member is `IP:port|username:password`, with
 the credentials suffix optional. Existing credential length/delimiter rules apply.
+
+Each authenticated Tor client is isolated per account: accounts with distinct
+effective pool compositions get distinct Tor circuits for both **direct** and
+**post** Tor dials, so one account's traffic never shares a circuit with
+another's; unauthenticated (anonymous) clients share a common circuit set.
+
+`tor-socks5 --config <path> config check` validates the on-disk route pool
+settings (syntax, scheme and credential rules) only — it makes no network
+connections and does not exercise the live retained route scopes at runtime.
 
 > **Warning — the exit-to-post leg is plaintext.** The post proxy handshake is
 > negotiated inside the encrypted Tor circuit, but the leg from the Tor exit

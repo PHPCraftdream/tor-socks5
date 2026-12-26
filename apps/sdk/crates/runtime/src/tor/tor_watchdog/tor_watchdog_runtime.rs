@@ -525,6 +525,10 @@ pub fn spawn_tor_watchdog(
                 {
                     let mut snapshot = status_tx.borrow().clone();
                     snapshot.checks_started = checks_started;
+                    // Publish the counter on every tick too, so an
+                    // evidence-based reset (above) is visible without
+                    // waiting for the next heal.
+                    snapshot.consecutive_failures = consecutive_failures;
                     status_tx.send_replace(snapshot);
                 }
 
@@ -534,9 +538,23 @@ pub fn spawn_tor_watchdog(
                 // Any successful connect since the previous tick restarts the gate
                 // escalation — even if this tick exits early below, the outage was
                 // demonstrably interrupted.
-                gated_ticks =
-                    reset_gated_ticks_on_success(gated_ticks, last_success != prev_last_success);
+                let success_since_prev_tick = last_success != prev_last_success;
+                gated_ticks = reset_gated_ticks_on_success(gated_ticks, success_since_prev_tick);
                 prev_last_success = last_success;
+                // A fresh successful connect observed on the hot path is real
+                // evidence of recovery — the only thing besides a verified
+                // (canary-checked) heal that may clear the backoff counter.
+                // An Unverified heal below deliberately does NOT reset it:
+                // production retains no canary target, so a "reconnected"
+                // claim cannot be checked and must not read as recovery.
+                if success_since_prev_tick && consecutive_failures > 0 {
+                    info!(
+                        prior_consecutive_failures = consecutive_failures,
+                        "fresh successful connect observed — resetting heal \
+                         backoff on actual evidence"
+                    );
+                    consecutive_failures = 0;
+                }
                 let attempts = health.attempt_count();
                 let new_attempts = attempts.saturating_sub(prev_attempts);
                 prev_attempts = attempts;
@@ -717,6 +735,28 @@ pub fn spawn_tor_watchdog(
                          cooldown"
                         );
                     }
+                    HealResult::Unverified => {
+                        // Termination succeeded but recovery was not (and
+                        // could not be) verified: production retains no
+                        // canary target. Arm the cooldown so the next
+                        // qualifying tick does not immediately re-heal
+                        // (retry-storm guard), but keep the backoff
+                        // counter — there is no evidence of recovery to
+                        // justify resetting it, and `Healed` must not be
+                        // published without actual evidence. Real recovery
+                        // shows up as a fresh `last_success` on the hot
+                        // path, which resets the counter above.
+                        last_rebuild = Some(Instant::now());
+                        warn!(
+                            consecutive_failures,
+                            threshold = CONSECUTIVE_FAILURES_BEFORE_BACKOFF,
+                            next_cooldown_secs =
+                                next_cooldown(consecutive_failures, cooldown).as_secs(),
+                            "tor stale-channel watchdog: channels terminated but recovery could \
+                         not be verified (no canary target retained) — backoff kept, \
+                         will retry after cooldown"
+                        );
+                    }
                     HealResult::TerminateFailed(e) => {
                         // Count the failure and set the cooldown either way so a
                         // persistently unreachable channel manager does not
@@ -767,11 +807,24 @@ pub(super) enum HealResult {
     /// is not in a "running" state (see `arti_wrapper::TorTunnel::
     /// terminate_all_channels`'s doc comment). No channels were touched.
     TerminateFailed(anyhow::Error),
+    /// Channels were terminated, but recovery was **not verified**: the
+    /// caller passed no canary target (production always does — the handle
+    /// retains no last-success target), so no connect was attempted and
+    /// there is no evidence the client reconnected. The watchdog arms its
+    /// cooldown against a retry storm but does **not** reset
+    /// `consecutive_failures` — backoff clears only on evidence.
+    Unverified,
 }
 
 #[cfg(test)]
 pub(crate) async fn test_heal(tor: &TorTunnel) -> bool {
-    matches!(heal(tor, None).await, HealResult::Healed)
+    // With no canary target the heal cannot be verified, so "performed"
+    // means the termination stage completed (Healed or Unverified) —
+    // these call sites only assert that channels were actually reset.
+    matches!(
+        heal(tor, None).await,
+        HealResult::Healed | HealResult::Unverified
+    )
 }
 
 /// Terminate every channel the live `tor` client's `ChanMgr` currently
@@ -787,12 +840,17 @@ pub(crate) async fn test_heal(tor: &TorTunnel) -> bool {
 /// swap to. So the canary's role changes from "gatekeeper before a swap" to
 /// "signal for the backoff/cooldown machinery": did terminating the
 /// channels actually let the client reconnect, or is whatever was wrong
-/// with the network still wrong? Reusing [`verify_usable`] unchanged (retry
-/// the most recent successful `(host, port)` under [`VERIFY_TIMEOUT`]) for
-/// this keeps that judgment identical to the old design's, so a genuinely
-/// blocked network still triggers [`CONSECUTIVE_FAILURES_BEFORE_BACKOFF`]-
-/// driven backoff exactly as before, just without a client to construct and
-/// dispose of on every tick.
+/// with the network still wrong? Reusing [`verify_usable`] (retry the most
+/// recent successful `(host, port)` under [`VERIFY_TIMEOUT`]) keeps that
+/// judgment identical to the old design's *when a target exists*: a verified
+/// reconnect reports [`HealResult::Healed`], a failed one
+/// [`HealResult::StillUnhealthy`] with the backoff machinery engaged. In
+/// production no target is retained, so the verify stage reports
+/// [`HealResult::Unverified`] — the reset happened, but success is claimed
+/// on no evidence: the watchdog keeps its backoff counter, arms its cooldown
+/// against a retry storm, and publishes `HealOutcome::Unverified` (never
+/// `Healed`). Only a later verified heal or a fresh successful connect
+/// observed on the hot path clears the counter.
 pub(super) async fn heal(tor: &TorTunnel, canary_target: Option<(String, u16)>) -> HealResult {
     heal_with(
         || tor.terminate_all_channels().map_err(anyhow::Error::new),
@@ -805,31 +863,36 @@ pub(super) async fn heal_with<F, V, Fut>(terminate: F, verify: V) -> HealResult
 where
     F: FnOnce() -> anyhow::Result<()>,
     V: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = bool>,
+    Fut: std::future::Future<Output = Option<bool>>,
 {
     if let Err(error) = terminate() {
         return HealResult::TerminateFailed(error);
     }
-    if verify().await {
-        HealResult::Healed
-    } else {
-        HealResult::StillUnhealthy
+    match verify().await {
+        Some(true) => HealResult::Healed,
+        Some(false) => HealResult::StillUnhealthy,
+        // No canary target: the reset happened, but nobody looked at
+        // whether the client recovered. Never report Healed here.
+        None => HealResult::Unverified,
     }
 }
 
 /// Try to actually establish a connection through the client before
 /// declaring a heal attempt successful. `target` is a (host, port) pair to
 /// retry against; production always passes `None` (no target is retained),
-/// which short-circuits to `true` without any network I/O. The `Some` path
-/// remains for tests that arm a synthetic target via the `cfg(test)` setter.
-pub(super) async fn verify_usable(tor: &TorTunnel, target: Option<(String, u16)>) -> bool {
+/// which performs **no network I/O and returns `None`** — "unverified",
+/// not "verified". The `Some` path (tests that arm a synthetic target via
+/// the `cfg(test)` setter) returns `Some(connect succeeded)`.
+pub(super) async fn verify_usable(tor: &TorTunnel, target: Option<(String, u16)>) -> Option<bool> {
     let Some((host, port)) = target else {
-        return true;
+        return None;
     };
-    tokio::time::timeout(VERIFY_TIMEOUT, tor.connect(&host, port))
-        .await
-        .map(|r| r.is_ok())
-        .unwrap_or(false)
+    Some(
+        tokio::time::timeout(VERIFY_TIMEOUT, tor.connect(&host, port))
+            .await
+            .map(|r| r.is_ok())
+            .unwrap_or(false),
+    )
 }
 
 pub(crate) async fn route_bridge_count(

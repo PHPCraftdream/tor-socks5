@@ -244,7 +244,10 @@ pub struct TorTunnel {
 }
 
 mod bootstrap_event;
+mod isolation;
 use bootstrap_event::emit_bootstrap_event;
+use isolation::stream_prefs;
+pub use isolation::AccountIsolation;
 
 /// Render an error plus its whole `source()` chain into one line
 /// ("msg: cause: cause") — thiserror's `Display` stops at the top layer,
@@ -370,6 +373,33 @@ impl TorTunnel {
                 port,
                 source,
             })
+    }
+
+    /// [`connect`] with optional per-account stream isolation.
+    ///
+    /// `Some(iso)` pins the stream to `iso`'s isolation group, so streams of
+    /// one authenticated account share circuits only with each other; `None`
+    /// keeps the stock shared-circuit behavior used by anonymous traffic.
+    pub async fn connect_isolated(
+        &self,
+        host: &str,
+        port: u16,
+        iso: Option<&AccountIsolation>,
+    ) -> Result<DataStream> {
+        match iso {
+            Some(iso) => {
+                let prefs = stream_prefs(Some(iso));
+                self.inner
+                    .connect_with_prefs((host, port), &prefs)
+                    .await
+                    .map_err(|source| TorError::Connect {
+                        host: host.to_string(),
+                        port,
+                        source,
+                    })
+            }
+            None => self.connect(host, port).await,
+        }
     }
 
     /// Access the inner `TorClient` for features not exposed by the wrapper.
@@ -756,7 +786,10 @@ mod pre_endpoint;
 mod routed_stream;
 mod validate;
 pub use blame::{is_pre_path_failure, PostBlame, PostFailure};
-pub use post_endpoint::{connect_post_proxy, connect_post_proxy_blamed, connect_post_socks};
+pub use post_endpoint::{
+    connect_post_proxy, connect_post_proxy_blamed, connect_post_proxy_blamed_isolated,
+    connect_post_socks,
+};
 pub use post_pool::{spawn_post_prober, PostPools};
 pub use post_probe::{probe_post_proxy, probe_proxy_direct, ProxyProbe};
 pub use pre_endpoint::Socks5PreEndpoint;

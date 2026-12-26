@@ -222,6 +222,64 @@ async fn background_start_builds_only_clients_that_are_not_started() {
         .unwrap();
 }
 
+/// RT-01 regression: close joins the stored background handles from the
+/// dedicated `joins` storage and must never await one while holding the
+/// state lock. A background task that ignores cancellation parks close in
+/// the join; while it is parked there, the state lock has to stay free.
+#[tokio::test]
+async fn close_joins_backgrounds_without_holding_the_state_lock() {
+    use tokio::task::JoinHandle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let parked: JoinHandle<()> = tokio::spawn(async move {
+        // Ignores the registry cancellation on purpose: close has to join it
+        // without ever holding the state lock across the await.
+        let _ = release_rx.await;
+    });
+    registry.joins.lock().await.push(parked);
+
+    let closer = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.close().await }
+    });
+    // Wait until close has marked the registry closed and released the state
+    // lock, which is the point where it starts joining.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = registry.state.lock().await;
+            if state.closed {
+                break;
+            }
+            drop(state);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close never marked the registry closed");
+    // The parked handle is still unfinished, so close is (or will be) parked
+    // in the join. The state lock must be acquirable: joining must not hold
+    // it across the await.
+    let state = tokio::time::timeout(Duration::from_millis(100), registry.state.lock())
+        .await
+        .expect("close holds the state lock while joining backgrounds");
+    assert!(state.start_retries.is_empty());
+    drop(state);
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closer)
+        .await
+        .expect("close never finished after the background task ended")
+        .unwrap()
+        .unwrap();
+    assert!(registry.joins.lock().await.is_empty());
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_failed_background_start_is_retried_until_the_member_recovers() {
     let dir = tempfile::tempdir().unwrap();

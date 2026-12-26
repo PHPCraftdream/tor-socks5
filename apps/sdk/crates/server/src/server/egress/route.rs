@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use arti_wrapper::{PostPools, RoutedStream, Socks5PreEndpoint, TorTunnel};
+use arti_wrapper::{AccountIsolation, PostPools, RoutedStream, Socks5PreEndpoint, TorTunnel};
 use auth::UsersConfig;
 use proxy_config::{PoolOverride, ProxyPool, Socks5Endpoint};
 
@@ -208,6 +208,7 @@ pub(crate) async fn connect_tor_route(
     tor: &arti_wrapper::TorTunnel,
     post: Option<&ProxyPool>,
     pools: Option<&PostPools>,
+    iso: Option<&AccountIsolation>,
     host: &str,
     port: u16,
 ) -> Result<arti_wrapper::RoutedStream, arti_wrapper::TorError> {
@@ -222,17 +223,18 @@ pub(crate) async fn connect_tor_route(
         };
         let pools = require_post_pools(pools)?;
         pools
-            .connect(
+            .connect_isolated(
                 tor,
                 pool,
                 host,
                 port,
                 std::time::Instant::now() + crate::upstream::UPSTREAM_SETUP_DEADLINE,
+                iso,
             )
             .await
     };
     let direct_connect = async {
-        tor.connect(host, port)
+        tor.connect_isolated(host, port, iso)
             .await
             .map(arti_wrapper::RoutedStream::from)
     };
@@ -248,17 +250,21 @@ pub(crate) trait TorConnector {
         host: &'a str,
         port: u16,
     ) -> impl std::future::Future<Output = arti_wrapper::Result<RoutedStream>> + Send + 'a;
+    /// Set the account isolation applied to the next connects; `None` keeps
+    /// anonymous shared-circuit behavior. Default: no-op (no isolation).
+    fn set_account_isolation(&mut self, _iso: Option<arti_wrapper::AccountIsolation>) {}
 }
 
 /// The connector of the running server: Tor plus the shared post pools.
 /// Pools are `None` on egress paths that never dial Tor (upstream).
 pub(crate) struct RealTorConnector {
     pools: Option<Arc<PostPools>>,
+    iso: Option<AccountIsolation>,
 }
 
 impl RealTorConnector {
     pub(crate) fn new(pools: Option<Arc<PostPools>>) -> Self {
-        Self { pools }
+        Self { pools, iso: None }
     }
 }
 
@@ -270,7 +276,18 @@ impl TorConnector for RealTorConnector {
         host: &'a str,
         port: u16,
     ) -> impl std::future::Future<Output = arti_wrapper::Result<RoutedStream>> + Send + 'a {
-        connect_tor_route(tor, post, self.pools.as_deref(), host, port)
+        connect_tor_route(
+            tor,
+            post,
+            self.pools.as_deref(),
+            self.iso.as_ref(),
+            host,
+            port,
+        )
+    }
+
+    fn set_account_isolation(&mut self, iso: Option<arti_wrapper::AccountIsolation>) {
+        self.iso = iso;
     }
 }
 

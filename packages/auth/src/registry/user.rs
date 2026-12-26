@@ -55,6 +55,10 @@ impl fmt::Debug for User {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod debug_tests {
     use super::User;
@@ -90,8 +94,4 @@ mod debug_tests {
             assert!(!rendered.contains("post_proxies"));
         }
     }
-}
-
-fn default_true() -> bool {
-    true
 }

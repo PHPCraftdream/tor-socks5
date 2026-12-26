@@ -401,6 +401,14 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
 
     match &egress {
         Egress::Tor(tor) => {
+            // Per-account Tor isolation: one circuit group per account,
+            // anonymous clients share the unisolated circuit pool. The
+            // isolation does not extend past the post relay.
+            connector.set_account_isolation(
+                lease
+                    .as_ref()
+                    .map(|lease| arti_wrapper::AccountIsolation::for_account(lease.username())),
+            );
             let leg = tor_branch::TorLeg {
                 handle: &tor.handle,
                 registry: tor.registry.as_ref(),

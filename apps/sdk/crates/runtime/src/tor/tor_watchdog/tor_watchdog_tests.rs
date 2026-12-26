@@ -61,7 +61,10 @@ async fn heal_calls_real_channel_manager_termination() {
         tor.terminate_all_channels().unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         let result = heal(&tor, None).await;
-        assert!(matches!(result, HealResult::Healed));
+        // No canary target (production always passes None): the termination
+        // ran, but recovery was NOT verified — this is the PRIV-N6 fix. The
+        // old behavior reported Healed here without any evidence.
+        assert!(matches!(result, HealResult::Unverified));
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
         tor.terminate_all_channels().unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
@@ -106,7 +109,7 @@ async fn heal_orchestration_orders_fake_termination_and_relaunch() {
                 events.borrow_mut().push("verify");
                 assert_eq!(*channel.borrow(), Channel::Terminated(route.clone()));
                 *channel.borrow_mut() = Channel::Relaunched(route.clone());
-                true
+                Some(true)
             },
         )
         .await;
@@ -119,12 +122,22 @@ async fn heal_orchestration_orders_fake_termination_and_relaunch() {
         || Err(anyhow::anyhow!("termination failed")),
         || async {
             called.set(true);
-            true
+            Some(true)
         },
     )
     .await;
     assert!(matches!(result, HealResult::TerminateFailed(_)));
     assert!(!called.get());
+}
+
+/// The verifier IS polled; with a `None` target `verify_usable` performs no
+/// network I/O and returns `None`. Fully offline and deterministic.
+#[tokio::test]
+async fn heal_without_canary_target_reports_unverified_not_healed() {
+    let result = heal_with(|| Ok(()), || async { None }).await;
+    assert!(matches!(result, HealResult::Unverified));
+    // The truthful outcome must be distinguishable from a verified heal.
+    assert_ne!(HealOutcome::Unverified, HealOutcome::Healed);
 }
 
 #[test]
@@ -237,9 +250,11 @@ async fn verify_usable_skips_network_when_no_target() {
     ensure_crypto_provider();
     let tor = arti_wrapper::TorTunnel::create_unbootstrapped_with(settings)
         .expect("synchronous, no-I/O construction must succeed");
-    assert!(
+    assert_eq!(
         verify_usable(&tor, None).await,
-        "target: None must be treated as usable without a network round-trip"
+        None,
+        "target: None must be reported as UNVERIFIED without a network round-trip — \
+         never as verified usable"
     );
 }
 
@@ -271,6 +286,10 @@ async fn heal_reports_terminate_failed_on_a_client_that_is_not_running() {
         HealResult::StillUnhealthy => panic!(
             "chanmgr() must fail outright on a client that never bootstrapped, not just \
              fail the canary"
+        ),
+        HealResult::Unverified => panic!(
+            "termination failed outright — the outcome is TerminateFailed, not the \
+             (termination-succeeded-but-unverified) Unverified"
         ),
     }
 }

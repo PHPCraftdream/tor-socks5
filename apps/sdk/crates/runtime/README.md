@@ -43,7 +43,10 @@ is public now:
   `spawn_tor_watchdog` returns `None` when disabled or a `WatchdogRun`
   whose `join` is joined at shutdown and whose `status` is a
   `tokio::sync::watch::Receiver<WatchdogStatus>` (checks started,
-  consecutive heal failures, the last `HealOutcome`); 
+  consecutive heal failures, the last `HealOutcome` — `Healed` only after a
+  canary-verified reconnect; production retains no canary target, so an
+  unverifiable heal publishes `Unverified`, keeps the backoff counter, and
+  only a fresh successful connect observed on the hot path clears it);
   `spawn_bridge_failover_watchdog` for the soft-failover signals;
   `classify_and_record` for failure classification.
 - `TorHandle::new_with_settings(tunnel, &settings)` wraps the bootstrapped
