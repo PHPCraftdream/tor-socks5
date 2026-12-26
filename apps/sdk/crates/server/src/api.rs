@@ -11,10 +11,9 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::server::ServerArgs;
-
 /// Configuration accepted by the embedded server API.
 pub use crate::config::Config;
+use crate::server::ServerArgs;
 /// Observation sink accepted by the embedded server API.
 pub use tor_socks5_runtime::arti_observability::ObservationSink;
 pub use tor_socks5_runtime::pt::PtBinary;
@@ -64,6 +63,15 @@ pub enum DnsStartupPolicy {
     /// Start DNS in the background; DNS bind failures remain non-fatal.
     Background,
 }
+
+pub(crate) enum Ready {
+    Metrics(ServerMetrics),
+    Listening(Vec<SocketAddr>),
+}
+
+#[path = "metrics.rs"]
+mod metrics;
+pub use metrics::ServerMetrics;
 
 /// Latest server lifecycle snapshot. This is a watch value, not an event log:
 /// intermediate updates may be coalesced. Listener addresses are the actual
@@ -216,6 +224,7 @@ impl Server {
             test_hooks: None,
             status,
             status_rx,
+            metrics: Default::default(),
         }
     }
 }
@@ -236,6 +245,7 @@ pub struct ServerBuilder {
     test_hooks: Option<std::sync::Arc<crate::server::TestRunHooks>>,
     status: watch::Sender<ServerStatus>,
     status_rx: watch::Receiver<ServerStatus>,
+    metrics: std::sync::OnceLock<watch::Sender<Option<ServerMetrics>>>,
 }
 
 impl ServerBuilder {
@@ -321,6 +331,15 @@ impl ServerBuilder {
     /// coalesced by Tokio's watch channel.
     pub fn subscribe(&self) -> watch::Receiver<ServerStatus> {
         self.status_rx.clone()
+    }
+
+    /// Subscribe before starting. Initially `None`, then a live reader published
+    /// once before `Running`. Samples do not notify; consult lifecycle status
+    /// separately, as the last reader is retained after shutdown.
+    pub fn subscribe_metrics(&self) -> watch::Receiver<Option<ServerMetrics>> {
+        self.metrics
+            .get_or_init(|| watch::channel(None).0)
+            .subscribe()
     }
 
     /// Drives startup and the running server until `shutdown` resolves or the
@@ -460,6 +479,7 @@ impl ServerBuilder {
 
         let worker_status = self.status.clone();
         let status_rx = self.status_rx;
+        let metrics_tx = self.metrics.into_inner();
         let panic_test_hooks = self.test_hooks.clone();
         let worker_result = result.clone();
         let worker_ready = ready_once.clone();
@@ -483,7 +503,16 @@ impl ServerBuilder {
             let ready_status = worker_status.clone();
             let mut ready_tx = Some(ready_tx);
             let ready_addrs = worker_addrs.clone();
-            let ready_callback = move |addresses: Vec<SocketAddr>| {
+            let ready_callback = move |event| {
+                let addresses = match event {
+                    Ready::Metrics(metrics) => {
+                        if let Some(tx) = &metrics_tx {
+                            let _ = tx.send(Some(metrics));
+                        }
+                        return;
+                    }
+                    Ready::Listening(addresses) => addresses,
+                };
                 *ready_addrs
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = addresses.clone();

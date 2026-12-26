@@ -350,6 +350,8 @@ curl --socks5-hostname 127.0.0.1:1080 https://check.torproject.org/
 > A working bridge is required to bootstrap. Once Tor is up, `tor-socks5 bridges fetch` can
 > discover more bridges for you.
 
+For optional authenticated monitoring, see [MCP setup](docs/mcp.md).
+
 ## Configuration
 
 Config is a [Ktav](https://github.com/ktav-lang/rust) file. Resolution order:

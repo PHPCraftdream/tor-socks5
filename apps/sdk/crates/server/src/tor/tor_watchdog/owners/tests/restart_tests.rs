@@ -64,13 +64,25 @@ async fn sdk11_server_dns_bind_failure_is_required_and_releases_slots() {
     assert!(error.to_string().contains("DNS listener"));
     assert_slots_free().await;
 
-    let background = builder(config.clone(), config_path.clone(), false)
+    let background_builder = builder(config.clone(), config_path.clone(), false)
         .dns_startup_policy(crate::DnsStartupPolicy::Background)
-        .test_hooks(shutdown_hook(test_settings(dir.path()), None))
+        .test_hooks(shutdown_hook(test_settings(dir.path()), None));
+    let metrics = background_builder.subscribe_metrics();
+    let background = background_builder
         .start()
         .await
         .expect("background DNS bind failure must remain non-fatal");
-    assert!(matches!(background.status(), ServerStatus::Running { .. }));
+    let reader = metrics.borrow().clone().unwrap();
+    let mut dns = reader.dns_for_test();
+    assert!(tokio::time::timeout(Duration::from_secs(10), dns.changed())
+        .await
+        .unwrap()
+        .is_err());
+    assert!(reader.dns_exited());
+    assert_eq!(reader.dns_listeners(), Some(vec![]));
+    assert!(
+        matches!(background.status(), ServerStatus::Running { listen_addrs } if listen_addrs.len() == 1)
+    );
     background.shutdown().await.unwrap();
     assert_slots_free().await;
     drop(occupied);
@@ -115,6 +127,42 @@ async fn sdk11_server_required_dns_readiness_reports_udp_tcp_addresses() {
     assert_slots_free().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_dns_publishes_bound_pair_without_requiring_event_order() {
+    let _serial = TEST_LIFECYCLE.lock().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut config) = test_config(dir.path(), 0);
+    config.dns_server.enabled = true;
+    config.dns_server.listen = vec!["127.0.0.1:0".into()];
+    let builder = builder(config, path, false)
+        .dns_startup_policy(crate::DnsStartupPolicy::Background)
+        .test_hooks(shutdown_hook(test_settings(dir.path()), None));
+    let metrics = builder.subscribe_metrics();
+    let mut status = builder.subscribe();
+    let handle = builder.start().await.unwrap();
+    let running = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_status(
+            &mut status,
+            |s| matches!(s, ServerStatus::Running {listen_addrs} if listen_addrs.len() == 3),
+        ),
+    )
+    .await
+    .unwrap();
+    let ServerStatus::Running { listen_addrs } = running else {
+        unreachable!()
+    };
+    assert_ne!(listen_addrs[1].port(), 0);
+    assert_eq!(listen_addrs[1], listen_addrs[2]);
+    let reader = metrics.borrow().clone().unwrap();
+    assert_eq!(reader.dns_listeners(), Some(listen_addrs[1..].to_vec()));
+    assert!(reader.bootstrap().is_some());
+    handle.shutdown().await.unwrap();
+    assert!(reader.dns_exited());
+    assert_slots_free().await;
+}
+
 /// One full run through the SDK API: ready, in-cycle slot ownership, and a
 /// bounded stop. A parked registry worker spawned via the free wrappers during
 /// the run is foreign to the run's worker group, so neither start nor shutdown
@@ -127,10 +175,18 @@ async fn run_once(
 ) -> (Slots, anyhow::Result<()>, u16) {
     let (config_path, config) = test_config(dir, port);
     let settings = test_settings(dir);
-    let handle = match start_server(config, config_path, settings, upstream).await {
+    let builder = builder(config, config_path, upstream).test_hooks(shutdown_hook(settings, None));
+    let metrics = builder.subscribe_metrics();
+    assert!(metrics.borrow().is_none());
+    let handle = match builder.start().await {
         Ok(handle) => handle,
         Err(error) => return (slots().await, Err(error.into_anyhow()), 0),
     };
+    let reader = metrics.borrow().clone().expect("metrics at readiness");
+    assert_eq!(reader.uses_tor(), !upstream);
+    if upstream {
+        assert_eq!(reader.bootstrap(), None);
+    }
     let actual_port = match handle.status() {
         ServerStatus::Running { listen_addrs } => listen_addrs[0].port(),
         other => panic!("server did not publish Running: {other:?}"),
@@ -307,9 +363,10 @@ async fn sdk11_server_ready_address_completes_socks5_greeting() {
     let dir = tempfile::tempdir().unwrap();
     let (config_path, config) = test_config(dir.path(), 0);
     let settings = test_settings(dir.path());
-    let handle = start_server(config, config_path, settings, true)
-        .await
-        .unwrap();
+    let builder = builder(config, config_path, true).test_hooks(shutdown_hook(settings, None));
+    let metrics_rx = builder.subscribe_metrics();
+    let handle = builder.start().await.unwrap();
+    let metrics = metrics_rx.borrow().clone().expect("metrics at readiness");
     let ServerStatus::Running { listen_addrs } = handle.status() else {
         panic!("server did not publish Running");
     };
@@ -323,6 +380,8 @@ async fn sdk11_server_ready_address_completes_socks5_greeting() {
         .expect("listener did not accept SOCKS5 greeting")
         .unwrap();
     assert_eq!(reply, [5, 0]);
+    // The greeting completed but no CONNECT request has been sent.
+    assert_eq!(metrics.connections().pending, 1);
     drop(client);
     handle.shutdown().await.unwrap();
     assert_slots_free().await;

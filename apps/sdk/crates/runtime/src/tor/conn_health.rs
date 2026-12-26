@@ -199,6 +199,22 @@ pub struct ConnHealthCounters {
 }
 
 impl ConnHealthCounters {
+    /// Live in-flight gauge and current logger-window events. Independent
+    /// atomic reads; a concurrent logger tick can split the sample.
+    pub fn snapshot(&self) -> ConnHealthSnapshot {
+        ConnHealthSnapshot {
+            started: self.started.load(Ordering::Relaxed),
+            connect_ok: self.connect_ok.load(Ordering::Relaxed),
+            connect_failed: self.connect_failed.load(Ordering::Relaxed),
+            relay_closed: self.relay_closed.load(Ordering::Relaxed),
+            relay_errors: self.relay_errors.load(Ordering::Relaxed),
+            client_errors: self.client_errors.load(Ordering::Relaxed),
+            tor_errors: self.tor_errors.load(Ordering::Relaxed),
+            other_errors: self.other_errors.load(Ordering::Relaxed),
+            pending: self.pending.load(Ordering::Relaxed),
+        }
+    }
+
     /// Record an accepted connection: bumps the `started` event counter,
     /// bumps the `pending` gauge, and returns an RAII guard whose drop
     /// decrements `pending`. The guard must be moved into the
@@ -417,6 +433,22 @@ mod tests {
         assert_eq!(snap.client_errors, 2);
         assert_eq!(snap.tor_errors, 1);
         assert_eq!(snap.other_errors, 1);
+    }
+
+    #[test]
+    fn reading_does_not_consume_the_logger_window() {
+        let counters = ConnHealthCounters::default();
+        let guard = counters.record_started();
+        counters.record_connect_ok();
+        let sample = counters.snapshot();
+        assert_eq!(
+            (sample.started, sample.pending, sample.connect_ok),
+            (1, 1, 1)
+        );
+        assert_eq!(counters.snapshot(), sample);
+        assert_eq!(counters.snapshot_and_reset(), sample);
+        drop(guard);
+        assert_eq!(counters.snapshot(), ConnHealthSnapshot::default());
     }
 
     #[test]

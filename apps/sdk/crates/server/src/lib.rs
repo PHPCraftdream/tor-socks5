@@ -27,7 +27,7 @@ mod startup;
 mod upstream;
 
 pub use api::{
-    DnsStartupPolicy, PtBinary, Server, ServerBuilder, ServerError, ServerHandle, ServerStage,
-    ServerStatus,
+    DnsStartupPolicy, PtBinary, Server, ServerBuilder, ServerError, ServerHandle, ServerMetrics,
+    ServerStage, ServerStatus,
 };
 pub use config::Config;

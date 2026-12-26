@@ -173,6 +173,37 @@ async fn retry(
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn mcp_bind_error(error: anyhow::Error) -> ServerError {
+    // bind also validates configuration and loads credentials.
+    if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+        )
+    }) {
+        ServerError::Bind(error.context("binding MCP listener"))
+    } else {
+        ServerError::Config(error.context("initializing MCP endpoint"))
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn finish_mcp_attempt(
+    result: Result<(), ServerError>,
+    failure: Option<anyhow::Error>,
+) -> Result<(), ServerError> {
+    let Some(endpoint) = failure else {
+        return result;
+    };
+    // Endpoint termination is fatal even if startup concurrently failed.
+    // Keep the server chain without copying private details into the log message.
+    Err(ServerError::Runtime(match result {
+        Ok(()) => endpoint,
+        Err(server) => server.into_anyhow().context(endpoint),
+    }))
+}
+
 /// Load the configuration, initialise the process and run the server until
 /// `shutdown` resolves. Startup failures in the bind/startup phases are
 /// retried with backoff (see [`retry`]). The log guard is dropped on return,
@@ -203,7 +234,7 @@ pub(crate) async fn run_server_process(
     let process = init_server_process(&config);
 
     let result = retry(shutdown, async |stop: Pin<&mut dyn Future<Output = ()>>| {
-        Server::builder(config.clone())
+        let builder = Server::builder(config.clone())
             .config_path(config_path.clone())
             .observation_sink(process.obs_sink.clone())
             .upstream(
@@ -214,9 +245,37 @@ pub(crate) async fn run_server_process(
             .no_upstream(no_upstream)
             // Keep the CLI's legacy non-fatal DNS listener behavior. Embedded SDK
             // callers default to requiring DNS bind readiness.
-            .dns_startup_policy(DnsStartupPolicy::Background)
-            .run_until(stop)
+            .dns_startup_policy(DnsStartupPolicy::Background);
+
+        #[cfg(not(target_os = "android"))]
+        if config.mcp.enabled {
+            // Each attempt owns a new listener and the matching SDK watches.
+            let endpoint = crate::mcp::bind(
+                config.clone(),
+                builder.subscribe(),
+                builder.subscribe_metrics(),
+            )
             .await
+            .map_err(mcp_bind_error)?;
+            let mut failure = None;
+            // Race only the stop signals: run_until must finish worker cleanup.
+            let shutdown = async {
+                tokio::select! {
+                    biased;
+                    () = stop => {}
+                    result = endpoint.serve() => {
+                        failure = Some(match result {
+                            Ok(()) => anyhow::anyhow!("MCP endpoint stopped unexpectedly"),
+                            Err(error) => error.context("MCP endpoint failed"),
+                        });
+                    }
+                }
+            };
+            let result = builder.run_until(shutdown).await;
+            return finish_mcp_attempt(result, failure);
+        }
+
+        builder.run_until(stop).await
     })
     .await;
 
@@ -245,6 +304,34 @@ mod tests {
 
     fn bind_err(msg: &'static str) -> ServerError {
         ServerError::Bind(anyhow!(msg))
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_address_conflict_is_retryable_but_invalid_credentials_are_not() {
+        let busy = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(matches!(mcp_bind_error(busy.into()), ServerError::Bind(_)));
+        let invalid = mcp_bind_error(anyhow!("private credential detail"));
+        assert!(matches!(invalid, ServerError::Config(_)));
+        assert_eq!(server_detail(&invalid), "initializing MCP endpoint");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_failure_overrides_retry_without_exposing_inner_details() {
+        let endpoint = anyhow!("private detail").context("MCP endpoint failed");
+        let error =
+            finish_mcp_attempt(Err(bind_err("server failure")), Some(endpoint)).unwrap_err();
+        assert!(matches!(error, ServerError::Runtime(_)));
+        assert_eq!(server_detail(&error), "MCP endpoint failed");
+        assert_eq!(
+            error.into_anyhow().root_cause().to_string(),
+            "server failure"
+        );
+        assert!(matches!(
+            finish_mcp_attempt(Err(bind_err("busy")), None),
+            Err(ServerError::Bind(_))
+        ));
     }
 
     // Paused-time tests: `#[tokio::test(start_paused = true)]` auto-advances
