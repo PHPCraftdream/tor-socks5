@@ -1,6 +1,10 @@
 use super::*;
 use anyhow::bail;
+use std::collections::HashMap;
+use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use tokio::task::JoinSet;
 use tracing::{debug, error};
 
@@ -71,7 +75,55 @@ pub(super) struct ConnectionTracking {
     pub(super) next_conn_id: Arc<AtomicU64>,
 }
 
+// Leave 64 of the 256 global slots for other IPs. Local applications
+// commonly multiplex all their connections through one loopback address.
+const MAX_PER_IP: usize = 192;
+const SATURATION_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+fn accept_backoff(kind: ErrorKind) -> Option<Duration> {
+    match kind {
+        ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::Interrupted => None,
+        // Includes descriptor and memory exhaustion, which can persist.
+        _ => Some(ACCEPT_ERROR_BACKOFF),
+    }
+}
+
+fn configure_client(client: &TcpStream) {
+    if let Err(e) = client.set_nodelay(true) {
+        debug!(kind = ?e.kind(), "could not enable TCP_NODELAY");
+    }
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60));
+    if let Err(e) = socket2::SockRef::from(client).set_tcp_keepalive(&keepalive) {
+        debug!(kind = ?e.kind(), "could not configure TCP keepalive");
+    }
+}
+
+// No reference back to HandlerTasks: its JoinSet owns the guard. Only live
+// handlers and at most one waiting socket per listener can hold entries.
+type PeerCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+
+struct PeerSlot {
+    counts: PeerCounts,
+    ip: IpAddr,
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
 pub(super) struct HandlerTasks {
+    peers: PeerCounts,
+    last_warning: Mutex<Option<tokio::time::Instant>>,
+    #[cfg(test)]
+    waiting: tokio::sync::Notify,
     closed: AtomicBool,
     tasks: tokio::sync::Mutex<JoinSet<()>>,
 }
@@ -79,9 +131,39 @@ pub(super) struct HandlerTasks {
 impl HandlerTasks {
     pub(super) fn new() -> Self {
         Self {
+            peers: PeerCounts::default(),
+            last_warning: Mutex::new(None),
+            #[cfg(test)]
+            waiting: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
             tasks: tokio::sync::Mutex::new(JoinSet::new()),
         }
+    }
+
+    fn reserve_peer(&self, ip: IpAddr) -> std::result::Result<Option<PeerSlot>, ()> {
+        let ip = ip.to_canonical();
+        if ip.is_loopback() {
+            return Ok(None);
+        }
+        let mut counts = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(ip).or_default();
+        if *count >= MAX_PER_IP {
+            return Err(());
+        }
+        *count += 1;
+        Ok(Some(PeerSlot {
+            counts: self.peers.clone(),
+            ip,
+        }))
+    }
+
+    fn warning_due(&self, now: tokio::time::Instant) -> bool {
+        let mut last = self.last_warning.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| now.saturating_duration_since(t) < SATURATION_WARN_INTERVAL) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 
     fn report(result: std::result::Result<(), tokio::task::JoinError>) {
@@ -182,8 +264,8 @@ impl HandlerTasks {
     }
 
     /// Accept connections on `listener` forever, spawning one task per
-    /// connection. Accept errors are logged and retried with a backoff, so the
-    /// loop only ends by being dropped (shutdown).
+    /// connection. Retry peer disconnects and interruptions immediately;
+    /// back off on persistent failures until shutdown drops the loop.
     ///
     /// `next_conn_id` is the shared, monotonic per-connection identifier for
     /// log correlation — shared across every listener's accept loop, since
@@ -209,8 +291,10 @@ impl HandlerTasks {
                 let (client, peer) = match listener.accept().await {
                     Ok(v) => v,
                     Err(e) => {
-                        error!(?e, "accept failed; retrying in {ACCEPT_ERROR_BACKOFF:?}");
-                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        if let Some(delay) = accept_backoff(e.kind()) {
+                            error!(?e, "accept failed; retrying in {delay:?}");
+                            tokio::time::sleep(delay).await;
+                        }
                         continue;
                     }
                 };
@@ -220,19 +304,40 @@ impl HandlerTasks {
                     drop(client);
                     continue;
                 }
+                // Reject over-quota peers before they can queue for a global slot.
+                let Ok(peer_slot) = self.reserve_peer(peer.ip()) else {
+                    if self.warning_due(tokio::time::Instant::now()) {
+                        warn!(
+                            limit = MAX_PER_IP,
+                            "per-IP connection limit reached; rejecting client"
+                        );
+                    }
+                    continue;
+                };
                 let conn_id = next_conn_id.fetch_add(1, Ordering::Relaxed);
                 // Captured at accept so every final error record below can
                 // report the connection elapsed duration, even when the
                 // failure happens before Tor/upstream is established.
                 let accepted_at = std::time::Instant::now();
+                configure_client(&client);
+                let permit = match permits.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(tokio::sync::TryAcquireError::Closed) => return,
+                    Err(tokio::sync::TryAcquireError::NoPermits) => {
+                        if self.warning_due(tokio::time::Instant::now()) {
+                            warn!("connection admission saturated; waiting for a permit");
+                        }
+                        #[cfg(test)]
+                        self.waiting.notify_one();
+                        let Ok(permit) = permits.clone().acquire_owned().await else {
+                            return;
+                        };
+                        permit
+                    }
+                };
                 let egress = egress.clone();
                 let auth = auth.clone();
                 let conn_health = conn_health.clone();
-                let permit = permits
-                    .clone()
-                    .acquire_owned()
-                    .await
-                    .expect("semaphore not closed");
                 self.spawn(async move {
                     debug!(conn_id, %peer, "new connection");
                     // RAII gauge: moved into the task so `pending` is decremented
@@ -255,6 +360,7 @@ impl HandlerTasks {
                         conn_health.record_failure(stage, kind);
                         log_connection_error(conn_id, peer, accepted_at, &e, stage, kind);
                     }
+                    drop(peer_slot);
                     drop(permit);
                     drop(pending_guard);
                 })
@@ -292,6 +398,85 @@ pub(super) async fn accept_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_transient_accept_errors_skip_backoff() {
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::Interrupted,
+        ] {
+            assert_eq!(accept_backoff(kind), None);
+        }
+        for kind in [
+            ErrorKind::OutOfMemory,
+            ErrorKind::Other,
+            ErrorKind::PermissionDenied,
+        ] {
+            assert_eq!(accept_backoff(kind), Some(Duration::from_millis(500)));
+        }
+    }
+
+    #[test]
+    fn peer_slots_are_shared_by_listeners_and_reclaimed_on_drop() {
+        let handlers = Arc::new(HandlerTasks::new());
+        let other_listener = handlers.clone();
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let mut slots: Vec<_> = (0..192)
+            .map(|_| handlers.reserve_peer(ip).unwrap().unwrap())
+            .collect();
+        assert!(other_listener.reserve_peer(ip).is_err());
+        assert!(other_listener
+            .reserve_peer("::ffff:192.0.2.1".parse().unwrap())
+            .is_err());
+        for other in ["192.0.2.2", "2001:db8::1"] {
+            let slot = other_listener
+                .reserve_peer(other.parse().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(handlers.peers.lock().unwrap().len(), 2);
+            drop(slot);
+        }
+        for local in ["127.0.0.2", "::1", "::ffff:127.0.0.1"] {
+            assert!(handlers
+                .reserve_peer(local.parse().unwrap())
+                .unwrap()
+                .is_none());
+        }
+        drop(slots.pop().unwrap());
+        slots.push(other_listener.reserve_peer(ip).unwrap().unwrap());
+        assert!(handlers.reserve_peer(ip).is_err());
+        drop(slots);
+        assert!(handlers.peers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn saturation_warning_is_shared_and_suppression_does_not_extend_the_window() {
+        let handlers = Arc::new(HandlerTasks::new());
+        let other_listener = handlers.clone();
+        let start = tokio::time::Instant::now();
+        assert!(handlers.warning_due(start));
+        assert!(!other_listener.warning_due(start));
+        let next = start + SATURATION_WARN_INTERVAL;
+        assert!(!handlers.warning_due(next - Duration::from_millis(1)));
+        assert!(other_listener.warning_due(next));
+        assert!(!handlers.warning_due(next));
+    }
+
+    #[tokio::test]
+    async fn accepted_socket_enables_nodelay_and_keepalive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        socket.set_nodelay(false).unwrap();
+        let options = socket2::SockRef::from(&socket);
+        options.set_keepalive(false).unwrap();
+        configure_client(&socket);
+        assert!(socket.nodelay().unwrap());
+        assert!(options.keepalive().unwrap());
+    }
 
     #[tokio::test]
     async fn accept_loop_future_is_small_and_dropping_it_releases_listener() {
@@ -389,10 +574,15 @@ mod tests {
             let handlers = HandlerTasks::new();
             let permits = Arc::new(tokio::sync::Semaphore::new(1));
             let permit = permits.clone().acquire_owned().await.unwrap();
+            let peer_slot = handlers
+                .reserve_peer(IpAddr::from([192, 0, 2, 1]))
+                .unwrap()
+                .unwrap();
             let (started_tx, started_rx) = tokio::sync::oneshot::channel();
             let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
             handlers
                 .spawn(async move {
+                    let _peer_slot = peer_slot;
                     let _permit = permit;
                     let _ = started_tx.send(());
                     let _ = release_rx.await;
@@ -400,7 +590,9 @@ mod tests {
                 .await;
             started_rx.await.unwrap();
             assert_eq!(permits.available_permits(), 0);
+            assert_eq!(handlers.peers.lock().unwrap().len(), 1);
             handlers.shutdown().await.unwrap();
+            assert!(handlers.peers.lock().unwrap().is_empty());
             assert_eq!(permits.available_permits(), 1);
             let (late_tx, late_rx) = tokio::sync::oneshot::channel();
             handlers
@@ -464,39 +656,22 @@ mod tests {
                 ])
                 .await
                 .unwrap();
-            while permits.available_permits() != 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            // Take over the upstream socket the handler connected to, so its
-            // reset can end the hung handshake later.
+            // Keep the upstream silent until the second greeting has succeeded.
             let (hang_conn, _) = hang.accept().await.unwrap();
             assert_eq!(handlers.tasks.lock().await.len(), 1);
             // Second client arrives while saturated: its greeting must NOT be
             // answered yet (the accept loop is parked in permit acquisition).
             let mut second = TcpStream::connect(address).await.unwrap();
             second.write_all(&[5, 1, 0]).await.unwrap();
-            let mut probe = [0u8; 1];
-            assert!(tokio::time::timeout(
-                Duration::from_millis(200),
-                second.read_exact(&mut probe)
-            )
-            .await
-            .is_err());
-            // Free the slot: closing the client alone is not enough because
-            // the handler is parked on the upstream read — resetting the
-            // upstream socket makes the handler finish and release its
-            // permit; the waiting connection must then be served and get a
-            // SOCKS greeting reply (the old code closed it silently instead).
+            handlers.waiting.notified().await;
+            assert_eq!(permits.available_permits(), 0);
+            assert_eq!(
+                second.try_read(&mut [0; 1]).unwrap_err().kind(),
+                ErrorKind::WouldBlock
+            );
+            // Only client disconnect can cancel the hung handshake. The next
+            // handler may consume the permit immediately, so observe its reply.
             drop(first);
-            drop(hang_conn);
-            drop(hang);
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            while permits.available_permits() != 1 {
-                if tokio::time::Instant::now() > deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
             let reply = tokio::time::timeout(Duration::from_secs(5), async {
                 let mut reply = [0u8; 2];
                 second.read_exact(&mut reply).await.unwrap();
@@ -505,7 +680,10 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(reply, [5, 0]);
+            drop(hang_conn);
+            drop(hang);
             driver.abort();
+            assert!(driver.await.unwrap_err().is_cancelled());
             handlers.shutdown().await.unwrap();
             drop(second);
         })

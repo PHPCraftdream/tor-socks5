@@ -241,7 +241,7 @@ fn tofu_provision_survives_concurrent_cli_disable_across_processes() {
 /// Lock-ordering contract: the Argon2id hash is computed BEFORE the
 /// registry transaction lock is taken, and the authoritative re-read
 /// happens UNDER it. The `lock_hook` seam fires after hashing and
-/// immediately before `PathLock::acquire`; at that moment the lock must
+/// immediately before `PathLock::acquire_unbounded`; at that moment the lock must
 /// still be free (the bounded acquire below succeeds — a regression to
 /// lock-before-hash fails this assertion with the busy error instead of
 /// hanging the test), and an edit published in that window must be
