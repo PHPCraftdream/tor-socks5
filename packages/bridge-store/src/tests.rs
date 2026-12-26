@@ -34,6 +34,7 @@ fn empty() -> BridgeStore {
     BridgeStore {
         path: PathBuf::from("mem.log"),
         entries: BTreeMap::new(),
+        confirmation_history: BTreeMap::new(),
     }
 }
 

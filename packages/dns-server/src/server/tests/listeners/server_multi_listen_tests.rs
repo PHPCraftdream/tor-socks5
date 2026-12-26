@@ -8,7 +8,7 @@ async fn answers_on_pairs(bound: BoundListeners, expected: &[SocketAddr]) {
     let serving = serve_owned_lifecycle(
         (bound.udp, bound.tcp, vec![], None),
         context,
-        None,
+        std::future::ready(Err(anyhow::anyhow!("statistics unavailable"))),
         shutdown.clone(),
         |_| std::future::ready(Ok(())),
         || {},
