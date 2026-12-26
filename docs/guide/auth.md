@@ -25,14 +25,19 @@ Each record:
 
 ```ktav
 users: [
-    { name: alice, hash: $argon2id$v=19$m=5120,t=2,p=1$...$..., is_enabled: true, allowed_onion: false }
+    { name: alice, hash: $argon2id$v=19$m=19456,t=2,p=1$...$..., is_enabled: true, allowed_onion: false }
     { name: bob,   hash: init,                                  is_enabled: true, allowed_onion: true }
 ]
 ```
 
 - `hash` — an Argon2id PHC string, or the literal `init` sentinel (see TOFU below).
-- `is_enabled` — a disabled account fails authentication **indistinguishably** from a missing
-  one (no account-existence leak).
+- `is_enabled` — a disabled account fails authentication like a missing one: the
+  request is rejected, and a dummy Argon2id verification at the **current cost**
+  (`m=19456`) runs first so the rejection timing does not reveal whether the name
+  is unknown or merely disabled. This timing parity holds only for accounts whose
+  stored hash is at the current cost: a legacy `m=5120` hash still verifies
+  measurably faster until its next `users set-password` rotation, so do not rely
+  on indistinguishability for such accounts.
 - `allowed_onion` — whether the account may open connections to `.onion` hidden services.
   **Defaults to `false`**; registry files written before this field existed load as `false`
   (see *Onion access* below).
@@ -47,6 +52,26 @@ users: [
 Passwords are hashed with **Argon2id** (per-user random salt). The file is written atomically
 (temp file + rename), and concurrent writers serialise on a per-file lock (see *Cross-process
 serialisation of the registry* below).
+
+At load time the registry is **validated**; a file that fails is not loaded at all:
+
+- names must be 1–255 UTF-8 bytes with no colon and no control characters;
+- `hash` must be either a canonical Argon2id PHC string (`v=19`, `t=2,p=1`, 16-byte
+  salt, 32-byte output) at the current memory cost `m=19456`, or a legacy
+  `m=5120` hash written before the raise — legacy hashes stay verifiable and are
+  upgraded to the new parameters by the next `users set-password`, which hashes
+  with a fresh salt;
+- two accounts may not share a name;
+- `init` is accepted as-is.
+
+A file that contains an invalid PHC string (or any other malformed record) must be
+repaired **offline**: stop the proxy, fix or regenerate the hash in the file by hand
+(e.g. via `users set-password` once the file loads), then start again.
+
+Passwords are 1–255 bytes; the same bounds apply to the password chosen through a
+TOFU `init` login. Rotating a password (`users set-password`) always produces a
+fresh salt and re-hashes at the current parameters; the rotation is acknowledged
+only after it succeeds.
 
 ## CLI pre/post routing
 
@@ -310,12 +335,21 @@ A successful `(name, password)` is remembered in a process-local **HMAC-SHA256 c
 username, so repeated logins skip the expensive Argon2id verify. Failures are never cached, so a
 brute-force attempt gains no speed-up. The Argon2id verify runs on a blocking thread pool, so it
 never stalls the async runtime under a connection flood. The cache key is drawn from the OS RNG
-once per process and is never persisted.
+once per process and is never persisted. An in-memory index maps each name to its record in the
+loaded snapshot; when a registry reload publishes a new snapshot, cache entries whose account was
+removed, disabled or re-hashed are pruned, while unchanged entries stay warm.
 
 Both hosts supply one absolute 30-second handshake deadline covering SDK detection,
-framing, and waiting for verification; progress never renews it. The adapter admits
-at most 256 queued/running blocking verifications process-wide, matching the host
-connection cap and rejecting the newest attempt immediately when full. The owned
+framing, and waiting for verification; progress never renews it. The protocol side admits up to **256 queued or running blocking verifications**
+process-wide — a verification-admission gate matching the hosts' 256-connection
+caps, shared across listeners and verifier instances, not a per-listener
+connection limit — but the authentication
+process separately caps concurrent Argon2 work at **four active login jobs**
+(≈ 19 MiB each, ≈ 76 MiB total). Unknown and disabled accounts are rejected
+after a **dummy Argon2id verification at the current cost** (`m=19456`) against
+a fixed dummy hash, so their rejection timing matches a real failed login at the
+current parameters; a legacy `m=5120` hash still verifies faster until rotation,
+so rejection timing can differ for such accounts. The owned
 admission slot remains in the blocking closure across cancellation or timeout until
 it exits. A deadline stops waiting,
 not verification or TOFU persistence. Discard the socket and any buffered wrapper
