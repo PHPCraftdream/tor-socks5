@@ -43,7 +43,7 @@ fn shared_startup_error(error: anyhow::Error) -> (anyhow::Error, anyhow::Error) 
 }
 
 use crate::cache::DnsCache;
-use crate::doh_client::resolve_with_pool;
+use crate::doh_client::{resolve_pooled, ConnectionPool};
 use crate::error::DnsServerError;
 use crate::overrides::{
     find_override, resolve_via_dns_server, resolve_via_system, DnsOverride, OverrideResolver,
@@ -54,6 +54,11 @@ use crate::types::{DohProvider, ResolvedAnswer};
 #[cfg(test)]
 #[path = "tests/listeners/server_acl_tests.rs"]
 mod acl_tests;
+#[path = "server_coalesce.rs"]
+mod coalesce;
+#[cfg(test)]
+#[path = "tests/server_coalesce_tests.rs"]
+mod coalesce_tests;
 #[path = "server_listener.rs"]
 mod listener;
 #[path = "server_local.rs"]
@@ -83,6 +88,8 @@ struct QueryCtx<T> {
     endpoints: Arc<RwLock<Vec<SocketAddr>>>,
     route_probe: local::RouteProbe,
     statistics: Option<QueryStatistics>,
+    coalescer: coalesce::MissCoalescer,
+    pool: Arc<ConnectionPool>,
     // Политика доступа клиентов компилируется из конфига один раз (serde-
     // валидация до старта); в hot path разбора пакета её нет — только проверка
     // скомпилированных правил.
@@ -99,6 +106,8 @@ impl<T: Clone> Clone for QueryCtx<T> {
             endpoints: self.endpoints.clone(),
             route_probe: self.route_probe.clone(),
             statistics: self.statistics.clone(),
+            coalescer: self.coalescer.clone(),
+            pool: self.pool.clone(),
             client_access: self.client_access.clone(),
         }
     }
@@ -276,6 +285,8 @@ where
         endpoints: Arc::new(RwLock::new(endpoints)),
         route_probe: local::route_probe(),
         statistics,
+        coalescer: coalesce::MissCoalescer::default(),
+        pool: Arc::new(ConnectionPool::default()),
         client_access: Arc::new(client_access),
     };
     serve_owned_lifecycle(
@@ -321,6 +332,7 @@ where
     let (udp_sockets, tcp_listeners, retry) = listeners;
     let backend = Arc::new(Semaphore::new(MAX_DNS_CONCURRENT_QUERIES));
     let connections = Arc::new(Semaphore::new(listener::MAX_TCP_CONNECTIONS));
+    let pool = ctx.pool.clone();
     let refresh_ctx = ctx.clone();
     let refresh_backend = backend.clone();
     let networking = run_networking(
@@ -348,10 +360,12 @@ where
                     }
                 };
                 let mut scheduler = Box::pin(scheduler);
+                let mut expiry = Box::pin(pool.expire_idle());
                 let result = loop {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break Ok(()),
+                        () = &mut expiry => unreachable!("pool expiry runs until cancelled"),
                         result = &mut networking => break result,
                         result = &mut scheduler, if !scheduler_done => {
                             scheduler_done = true;
@@ -371,6 +385,8 @@ where
                     }
                 }
                 drop(scheduler);
+                drop(expiry);
+                drop(pool);
                 if let Err(error) = drain(worker.take()).await {
                     warn!(%error, "DNS accounting degraded: final statistics drain/publication failed");
                 }
@@ -749,7 +765,7 @@ where
             }
         } else {
             let Some(answer) = acquire_then_resolve(ctx.tunnel, |tor| {
-                pool_exchange(&question, tor, &ctx.providers)
+                pool_exchange(&question, tor, &ctx.providers, &ctx.pool)
             })
             .await?
             else {
@@ -769,8 +785,44 @@ fn pool_exchange<'a>(
     question: &'a Query,
     tor: TorTunnel,
     providers: &'a [DohProvider],
+    pool: &'a ConnectionPool,
 ) -> futures::future::BoxFuture<'a, Result<ResolvedAnswer, DnsServerError>> {
-    Box::pin(async move { resolve_with_pool(question, &tor, providers).await })
+    Box::pin(async move { resolve_pooled(question, &tor, providers, pool).await })
+}
+
+/// cancel-safe: yes — dropping this future drops only this caller's guard and
+/// deadline-wait on the shared handle.
+fn coalesced_miss<T, F>(
+    ctx: &QueryCtx<T>,
+    question: Query,
+    deadline: Instant,
+    backend: &Arc<Semaphore>,
+) -> Option<impl Future<Output = Option<ResolvedAnswer>> + Send + 'static + use<T, F>>
+where
+    T: Fn() -> F + Send + Clone + 'static,
+    F: Future<Output = Option<TorTunnel>> + Send + 'static,
+{
+    use coalesce::Registration;
+
+    let registration = ctx.coalescer.register(&question, backend, |permit| {
+        let ctx = ctx.clone();
+        let question = question.clone();
+        async move {
+            let answer = resolve_miss(ctx, question, deadline).await;
+            drop(permit);
+            answer
+        }
+    });
+    let (shared, guard) = match registration {
+        Registration::Leader(shared, guard) | Registration::Follower(shared, guard) => {
+            (shared, guard)
+        }
+        Registration::Saturated | Registration::NoPermit => return None,
+    };
+    Some(async move {
+        let _guard = guard;
+        coalesce::await_shared(shared, deadline).await
+    })
 }
 
 /// cancel-safe: yes — acquisition and exchange are owned child futures, with no
@@ -808,6 +860,9 @@ where
 }
 
 fn record_question<T>(ctx: &QueryCtx<T>, question: &Query) {
+    if crate::doh_client::is_onion(question) {
+        return;
+    }
     if let Some(statistics) = &ctx.statistics {
         match statistics.record(question) {
             RecordOutcome::Accepted => {}
@@ -829,7 +884,8 @@ fn record_question<T>(ctx: &QueryCtx<T>, question: &Query) {
 }
 
 /// Refresh uses the same local policy and miss routes as foreground, but never
-/// reads a fresh cached answer or records a client observation.
+/// records a client observation. Fresh cached answers (>60 seconds remaining)
+/// are returned after local policy; near-expiry or absent entries are refreshed.
 /// cancel-safe: yes — local probe, admission retry and exchange are scoped under
 /// one deadline; dropping the future releases the owned backend permit.
 async fn refresh_question<T, F>(
@@ -875,6 +931,13 @@ where
         .await
         {
             return Some(answer);
+        }
+        if ctx
+            .cache
+            .remaining_ttl(&question)
+            .is_some_and(|remaining| remaining > Duration::from_secs(60))
+        {
+            return ctx.cache.get(&question);
         }
         // Atomically require two available slots, then immediately return one:
         // background owns one and never consumes the last foreground slot.

@@ -1,6 +1,36 @@
 //! Production refresh seam with real plain-DNS upstreams and scoped barriers.
 use super::*;
 
+#[tokio::test]
+async fn refresh_returns_fresh_cache_after_local_policy_without_tunnel() {
+    let req = request("cache.example.", RecordType::A, 1);
+    let context = ctx(vec![], vec![]);
+    let mut answer = upstream_reply(&req);
+    for record in answer.answers.iter_mut().chain(&mut answer.authorities) {
+        record.ttl = 120;
+    }
+    context.cache.insert(
+        &req.queries[0],
+        &ResolvedAnswer {
+            message: answer.clone(),
+            ttl: Duration::from_secs(120),
+            resolved_at: time::OffsetDateTime::now_utc(),
+        },
+    );
+    let refreshed = refresh_question_until(
+        context,
+        req.queries[0].clone(),
+        Arc::new(Semaphore::new(1)),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .await
+    .expect("fresh cache answer should be returned");
+    assert_eq!(refreshed.message.answers.len(), answer.answers.len());
+    for (actual, expected) in refreshed.message.answers.iter().zip(&answer.answers) {
+        assert_eq!(actual.data, expected.data);
+    }
+}
+
 #[test]
 fn run_and_refresh_remain_send_with_non_sync_factory() {
     fn send<T: Send>(_: T) {}
@@ -17,6 +47,8 @@ fn run_and_refresh_remain_send_with_non_sync_factory() {
         endpoints: Arc::new(RwLock::new(vec![])),
         route_probe: local::route_probe(),
         statistics: None,
+        coalescer: Default::default(),
+        pool: Default::default(),
         client_access: Arc::new(AllowedClients::default()),
     };
     send(refresh_question(
@@ -224,6 +256,8 @@ async fn gated_background_leaves_foreground_responsive_and_cancel_releases_permi
             endpoints: Arc::new(RwLock::new(vec![addr])),
             route_probe: local::route_probe(),
             statistics: None,
+            coalescer: Default::default(),
+            pool: Default::default(),
             client_access: Arc::new(AllowedClients::default()),
         };
         let warm = request("cached.example.", RecordType::TXT, 5);
@@ -281,6 +315,8 @@ async fn expired_refresh_deadline_drops_pending_acquisition_and_preserves_cache(
             endpoints: Arc::new(RwLock::new(vec![])),
             route_probe: local::route_probe(),
             statistics: None,
+            coalescer: Default::default(),
+            pool: Default::default(),
             client_access: Arc::new(AllowedClients::default()),
         };
         let req = request("deadline.example.", RecordType::A, 1);
@@ -325,6 +361,8 @@ async fn unavailable_tor_and_expired_admission_keep_cache_then_next_refresh_reco
             endpoints: Arc::new(RwLock::new(vec![])),
             route_probe: local::route_probe(),
             statistics: None,
+            coalescer: Default::default(),
+            pool: Default::default(),
             client_access: Arc::new(AllowedClients::default()),
         };
         context.cache.insert(

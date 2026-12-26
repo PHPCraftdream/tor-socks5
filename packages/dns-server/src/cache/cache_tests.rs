@@ -9,6 +9,91 @@ use hickory_proto::rr::{
 #[path = "cache_disk_tests.rs"]
 mod persistence;
 
+fn assert_indexes(state: &Entries) {
+    assert_eq!(state.len(), state.ids.len());
+    assert_eq!(state.len(), state.wall_expiry.len());
+    assert_eq!(state.len(), state.mono_expiry.len());
+    let mut bytes = 0;
+    for (key, entry) in &state.entries {
+        let id = state.ids[key];
+        assert_eq!(
+            state.wall_expiry.get(&(wall_deadline(entry), id)),
+            Some(key)
+        );
+        assert_eq!(
+            state.mono_expiry.get(&(mono_deadline(entry), id)),
+            Some(key)
+        );
+        bytes += entry.packet.len();
+    }
+    assert_eq!(state.payload_bytes, bytes);
+}
+
+#[test]
+fn indexed_hits_and_expiry_follow_both_clocks() {
+    let start = Instant::now();
+    let cache = DnsCache::new();
+    let peer = query("peer.example.", RecordType::A, DNSClass::IN);
+    for key in [q(), peer.clone()] {
+        cache.insert_at(&key, &answer(&key, 60), epoch(), start);
+    }
+    let mut state = lock_entries(&cache.entries);
+    assert_indexes(&state);
+    let ids = state.ids.clone();
+    let wall = state.wall_expiry.clone();
+    let mono = state.mono_expiry.clone();
+    let tick = start + Duration::from_secs(1);
+    state.hit(&q(), epoch(), tick).unwrap();
+    assert_eq!(state.mono_expiry, mono);
+    state
+        .hit(&q(), epoch() + time::Duration::seconds(51), tick)
+        .unwrap();
+    assert_eq!(state.ids, ids);
+    assert_eq!(state.wall_expiry, wall);
+    assert_indexes(&state);
+    let end = start + Duration::from_secs(10);
+    assert_eq!(state.mono_expiry.get(&(end, ids[&q()])), Some(&q()));
+    state.expire(epoch(), end);
+    assert_eq!(state.len(), 1);
+    assert!(state.entries.contains_key(&peer));
+    assert_indexes(&state);
+    state.expire(epoch() + time::Duration::seconds(60), end);
+    assert!(state.is_empty());
+    assert_indexes(&state);
+}
+
+#[test]
+fn pressure_compares_remaining_lifetimes_not_absolute_clock_order() {
+    let start = Instant::now();
+    let cache = DnsCache::new();
+    let peer = query("peer.example.", RecordType::A, DNSClass::IN);
+    cache.insert_at(&q(), &answer(&q(), 60), epoch(), start);
+    cache.insert_at(&peer, &answer(&peer, 30), epoch(), start);
+    let mut state = lock_entries(&cache.entries);
+    state
+        .hit(&q(), epoch() + time::Duration::seconds(50), start)
+        .unwrap();
+    let later = epoch() + time::Duration::seconds(25);
+    assert_eq!(state.earliest(later, start), Some(&peer));
+    assert_eq!(state.earliest(epoch(), start), Some(&q()));
+    let mut large = state.entries[&q()].clone();
+    large.packet = vec![0; MAX_PACKET].into();
+    large.ttl = Duration::from_secs(600);
+    large.initial_age = Duration::ZERO;
+    let free = MAX_PAYLOAD - state.payload_bytes;
+    for i in 0..free / MAX_PACKET {
+        let key = query(&format!("p{i}.example."), RecordType::A, DNSClass::IN);
+        admit(&mut state, key, large.clone(), epoch(), start);
+    }
+    large.packet = vec![0; free % MAX_PACKET + 1].into();
+    let last = query("last.example.", RecordType::A, DNSClass::IN);
+    admit(&mut state, last, large, epoch(), start);
+    assert!(!state.entries.contains_key(&q()));
+    assert!(state.entries.contains_key(&peer));
+    assert!(state.payload_bytes <= MAX_PAYLOAD);
+    assert_indexes(&state);
+}
+
 fn query(name: &str, kind: RecordType, class: DNSClass) -> Query {
     let mut query = Query::query(Name::from_ascii(name).unwrap(), kind);
     query.set_query_class(class);

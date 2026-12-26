@@ -90,7 +90,10 @@ not monitored or rebound.
 ## Query popularity and background refresh
 
 When the DNS listener is enabled, it opens a separate payload-free statistics
-store before receiving queries. Each supported, parsed request with a question
+store before receiving queries. `onion` and all descendants return local
+NXDOMAIN before overrides, cache lookup or statistics. No new onion questions
+are recorded; this policy does not purge existing history.
+Each other supported, parsed request with a question
 counts its **first** question once, before local policy, cache, backend admission
 or overload handling. Case and the DNS root spelling are normalized; name/type/
 class remain distinct observations. Malformed packets, response packets, missing
@@ -108,14 +111,22 @@ On reopen, a persisted
 high-water mark ahead of current UTC causes restore to fail without pruning
 history. Genuine rollback and plausible future tampering cannot be distinguished;
 correct the clock before reopening rather than resetting the high-water mark.
-Each qualifying domain's observed type/class tuples are refreshed,
+
+Scans consider each qualifying domain's observed type/class tuples,
 not an invented A/AAAA-only set. Startup evaluates stored observations before
 prefetch; evaluation repeats every two hours independently of a running cycle.
 One sequential cycle is active at a time, paging immutable generations in groups
 of at most 128 tuples rather than collecting the entire history in memory.
 
-Refresh repeats current local preflight, then bypasses even a fresh cache entry
-and uses the ordinary miss route: first matching override or the current Tor
+Between scans, the worker revisits up to **4,096 targets** serially based on
+TTL, with at least **60 seconds** between revisits to a target. This limit
+applies only to revisit scheduling, not to popularity publication. Refresh
+skips entries with **more than 60 seconds** of TTL remaining. The scheduling
+floor never extends a TTL; stale answers are never served. No new settings
+are needed.
+
+Refresh repeats current local preflight. When an upstream lookup is needed,
+it uses the ordinary miss route: first matching override or the current Tor
 provider pool, with actual listener endpoints in recursion guards. It copies no
 provider configuration, override table or packet history into statistics. One
 background exchange uses the same 64 backend slots, only admitting when more than
@@ -268,6 +279,7 @@ entry left with no usable mask.
 
 ## Caching
 
+The cache uses an index without changing its limits.
 Answers are cached on disk in a sibling file of the main config: same directory, same file
 stem, fixed `.dns-cache` suffix (`/etc/tor-socks5.ktav` → `/etc/tor-socks5.dns-cache`;
 `./tor-socks5.dns-cache` when the config has no path on disk). The cache is TTL-aware —
@@ -308,6 +320,14 @@ exact-bound-IP fast paths do
 not probe. A failed/expired probe retains normal routing; unrelated private and
 external reverse names are not suppressed. Policy uses actual bound UDP/TCP
 addresses, including ports chosen by port-zero binds.
+
+Foreground UDP and TCP misses for the same normalized name/type/class share
+one in-flight lookup. Up to **16 additional requests** can join the first;
+further requests for that lookup receive SERVFAIL.
+
+DoH uses bounded HTTP/1.1 connection reuse only for the same live Tor client
+identity and the same provider. The provider can link queries sent over a
+shared connection.
 
 Misses share **64 backend resolution slots** across UDP and TCP. UDP never waits
 for a slot: local/cache replies remain inline while overload receives bounded,

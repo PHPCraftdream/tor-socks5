@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{timeout, Instant};
 use tracing::debug;
 
-use super::{inline_answer, resolve_miss, response, wire, QueryCtx, RESOLUTION_TIMEOUT};
+use super::{coalesced_miss, inline_answer, response, wire, QueryCtx, RESOLUTION_TIMEOUT};
 
 pub(super) const MAX_TCP_CONNECTIONS: usize = 64;
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -78,16 +78,13 @@ pub(super) async fn udp_loop_observed<T, F, Observe>(
                     wire::send_udp_response(&socket, peer, response(&request, None)).await;
                     continue;
                 }
-                let Ok(permit) = backend.clone().try_acquire_owned() else {
+                let Some(miss) = coalesced_miss(&ctx, question, deadline, &backend) else {
                     wire::send_udp_response(&socket, peer, response(&request, None)).await;
                     continue;
                 };
                 let socket = socket.clone();
-                let ctx = ctx.clone();
                 work.push(Box::pin(async move {
-                    let answer = resolve_miss(ctx, question, deadline).await;
-                    // Release backend capacity before client output.
-                    drop(permit);
+                    let answer = miss.await;
                     wire::send_udp_response(&socket, peer, response(&request, answer)).await;
                 }));
             }
@@ -296,13 +293,9 @@ async fn handle_tcp_gated<T, F, Gate, G>(
                 Some(answer)
             } else {
                 let deadline = Instant::now() + RESOLUTION_TIMEOUT;
-                match backend.clone().try_acquire_owned() {
-                    Ok(permit) => {
-                        let answer = resolve_miss(ctx.clone(), question, deadline).await;
-                        drop(permit);
-                        answer
-                    }
-                    Err(_) => None,
+                match coalesced_miss(&ctx, question, deadline, &backend) {
+                    Some(miss) => miss.await,
+                    None => None,
                 }
             };
             response(&request, answer)

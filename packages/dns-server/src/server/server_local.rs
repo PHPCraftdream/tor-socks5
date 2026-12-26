@@ -57,6 +57,9 @@ where
     P: FnOnce(IpAddr) -> F,
     F: std::future::Future<Output = Option<IpAddr>>,
 {
+    if crate::doh_client::is_onion(question) {
+        return nxdomain(question);
+    }
     if let Some(answer) = answer(question, host, endpoints, explicit_override) {
         return Some(answer);
     }
@@ -82,6 +85,17 @@ where
         return None;
     }
     nodata(question)
+}
+
+fn nxdomain(question: &Query) -> Option<ResolvedAnswer> {
+    let mut message = Message::new(0, MessageType::Response, OpCode::Query);
+    message.add_query(question.clone());
+    message.metadata.response_code = hickory_proto::op::ResponseCode::NXDomain;
+    Some(ResolvedAnswer {
+        message,
+        ttl: Duration::from_secs(60),
+        resolved_at: OffsetDateTime::now_utc(),
+    })
 }
 
 fn nodata(question: &Query) -> Option<ResolvedAnswer> {
@@ -235,6 +249,21 @@ mod tests {
                 assert!(answer.message.answers.is_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn onion_is_local_nxdomain_even_with_override() {
+        let q = Query::query(Name::from_ascii("privacy.onion.").unwrap(), RecordType::A);
+        let answer = preflight_with_probe(&q, "privacy.onion", &[], true, |_| async {
+            panic!("onion policy must not probe")
+        })
+        .await
+        .expect("onion must be rejected locally");
+        assert_eq!(
+            answer.message.metadata.response_code,
+            hickory_proto::op::ResponseCode::NXDomain
+        );
+        assert!(answer.message.answers.is_empty());
     }
 
     #[tokio::test]

@@ -141,6 +141,43 @@ fn strict_100_101_aggregates_all_types_and_classes_per_domain() {
     );
 }
 
+#[test]
+fn historical_onion_names_stay_in_history_but_not_popularity() {
+    let fixture = Fixture::new();
+    let health = Health::default();
+    let mut store = fixture.store();
+    for name in ["OnIoN", "a.b.ONION.", "notonion", "onion.test"] {
+        let query = question(name, RecordType::A, DNSClass::IN);
+        save(&mut store, &health, &query, 101, NOW, NOW);
+    }
+    drop(store);
+    let mut store = fixture.store();
+    let snapshot = refresh(&mut store, NOW, &health);
+    assert_eq!(
+        tuple_rows(&store, snapshot.generation),
+        vec![
+            ("notonion.".into(), 1, 1, 101),
+            ("onion.test.".into(), 1, 1, 101)
+        ]
+    );
+    let text = fs::read_to_string(&fixture.paths.snapshot).unwrap();
+    let names: Vec<_> = text
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').next().unwrap())
+        .collect();
+    assert_eq!(names, ["notonion.", "onion.test."]);
+    let retained: i64 = store
+        .connection
+        .query_row(
+            "SELECT SUM(count) FROM query_seconds WHERE domain IN ('onion.', 'a.b.onion.')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 202);
+}
+
 /// Would fail with day buckets or a closed lower bound. Tests both entering
 /// and leaving, retaining an older generation to detect mutable snapshot rows.
 #[test]

@@ -1,16 +1,6 @@
-//! DNS-over-HTTPS (RFC 8484) client whose every exchange runs through the
-//! live Tor tunnel ([`arti_wrapper::TorTunnel::connect`]) instead of the
-//! direct network.
-//!
-//! Queries are encoded with `hickory-proto` (exactly one QUESTION per
-//! message), POSTed as `application/dns-message` to a [`crate::DohProvider`]
-//! over rustls+Tor, and the wire-format replies are decoded into a
-//! [`crate::ResolvedAnswer`].
-//!
-//! The TCP connection is dialled by the provider's IP, so the provider's
-//! hostname is never resolved -- locally or through the tunnel. The hostname
-//! is used only for TLS SNI and the HTTP `Host` header.
+//! DNS-over-HTTPS over Tor. Dial by IP; use the hostname only for SNI and Host.
 
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,145 +9,267 @@ use arti_wrapper::TorTunnel;
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tracing::debug;
 
 use crate::error::DnsServerError;
 use crate::{DohProvider, ResolvedAnswer};
 
-/// Per-provider bound on the WHOLE lookup: Tor connect + TLS handshake + the
-/// original-question exchange. Through a live Tor circuit a fresh stream and a TLS
-/// handshake can each take several seconds, so this is far more generous
-/// than the 4s `DOH_PROVIDER_TIMEOUT` the DIRECT path uses
-/// (bridge-probe/src/dns.rs).
+/// Per-provider budget, including any stale-stream reconnect.
 pub const DOH_PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Upper bound for a DNS response body. A DNS message cannot exceed 64 KiB
-/// per its own u16 length fields, so anything larger is a malicious or
-/// broken server and is rejected instead of being read into memory.
+/// Absolute budget for the ordered provider traversal.
+pub const DOH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_DNS_RESPONSE_BYTES: usize = 64 * 1024;
-
-/// Upper bound for the HTTP header block before the response is abandoned.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
-
-/// Number of HTTP header lines httparse will decode for us. DoH responses
-/// carry a handful; hitting the cap yields a parse error, not a panic.
 const MAX_HTTP_HEADERS: usize = 32;
-
-/// Incremental read granularity, matching bridge-fetcher.
 const READ_BUF_SIZE: usize = 8192;
-
-/// Port every configured DoH provider listens on (HTTPS).
 const DOH_PORT: u16 = 443;
+const IDLE_LIMIT: Duration = Duration::from_secs(5);
+const CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
 
-/// A connected-and-encrypted byte stream, boxed so the exchange helpers stay
-/// non-generic over how the TLS session was produced (same pattern as
-/// bridge-fetcher).
 type BoxedIo = Pin<Box<dyn AsyncStream>>;
-
 trait AsyncStream: AsyncRead + AsyncWrite + Send {}
 impl<T: AsyncRead + AsyncWrite + Send> AsyncStream for T {}
 
-/// A DNS query ready for the wire: its transaction id and encoded bytes.
+#[derive(Default)]
+pub(crate) struct ConnectionPool {
+    idle: Idle<tokio_rustls::client::TlsStream<BoxedIo>, TorTunnel>,
+}
+
+impl ConnectionPool {
+    pub(crate) async fn expire_idle(&self) {
+        self.idle.expire().await;
+    }
+}
+
+struct Idle<S, T> {
+    slot: Mutex<Option<PooledConnection<S, T>>>,
+    inserted: tokio::sync::Notify,
+}
+
+impl<S, T> Default for Idle<S, T> {
+    fn default() -> Self {
+        Self {
+            slot: Mutex::new(None),
+            inserted: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl<S, T> Idle<S, T> {
+    // Single waiter: notify_one retains a permit across the gap between
+    // inspecting the slot and polling notified(). Recheck after every wake.
+    async fn expire(&self) {
+        loop {
+            let deadline = {
+                let mut slot = self.slot.lock().await;
+                let deadline = slot.as_ref().map(PooledConnection::deadline);
+                if deadline.is_some_and(|end| end <= Instant::now()) {
+                    let expired = slot.take();
+                    drop(slot);
+                    drop(expired);
+                    continue;
+                }
+                deadline
+            };
+            if let Some(end) = deadline {
+                tokio::select! {
+                    () = tokio::time::sleep_until(end) => {},
+                    () = self.inserted.notified() => {},
+                }
+            } else {
+                self.inserted.notified().await;
+            }
+        }
+    }
+}
+
+impl<S, T> PooledConnection<S, T> {
+    fn deadline(&self) -> Instant {
+        (self.idle_since + IDLE_LIMIT).min(self.created_at + CONNECTION_LIFETIME)
+    }
+}
+
+struct PooledConnection<S, T> {
+    io: S,
+    provider: DohProvider,
+    tunnel: T,
+    idle_since: Instant,
+    created_at: Instant,
+}
+
 pub(crate) struct DnsQuery {
     pub(crate) id: u16,
     pub(crate) bytes: Vec<u8>,
     pub(crate) question: Query,
 }
 
-/// Build and cache the rustls client config (same pattern as
-/// bridge-fetcher/src/http.rs: webpki roots, no client certificate).
 fn tls_config() -> Arc<rustls::ClientConfig> {
     static CFG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     CFG.get_or_init(|| {
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         Arc::new(
             rustls::ClientConfig::builder()
-                .with_root_certificates(root_store)
+                .with_root_certificates(roots)
                 .with_no_client_auth(),
         )
     })
     .clone()
 }
 
-/// Absolute budget for the entire ordered provider traversal.
-pub const DOH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Resolve exactly the client's question through one provider.
-/// cancel-safe: yes — connect/TLS/write/read state belongs to this attempt;
-/// cancellation closes the stream, never resumes partially consumed framing.
+/// Resolve one question without retaining an idle connection.
 pub async fn resolve(
     question: &Query,
     tor: &TorTunnel,
     provider: &DohProvider,
 ) -> Result<ResolvedAnswer, DnsServerError> {
+    let pool = ConnectionPool::default();
     tokio::time::timeout(
         DOH_PROVIDER_TIMEOUT,
-        resolve_with_provider(question, tor, provider),
+        resolve_with_provider_pooled(question, tor, provider, &pool),
     )
     .await
     .map_err(|_| DnsServerError::Timeout(DOH_PROVIDER_TIMEOUT))?
 }
 
-/// Ordered fallback for transport failures and temporary DNS failures only.
-/// NXDOMAIN and NOERROR (including NODATA) are terminal answers.
-/// cancel-safe: yes — all attempts own disposable streams; no detached work.
+/// Try providers in order until a valid non-SERVFAIL response arrives.
 pub async fn resolve_with_pool(
     question: &Query,
     tor: &TorTunnel,
     providers: &[DohProvider],
 ) -> Result<ResolvedAnswer, DnsServerError> {
-    ordered_pool(providers.len(), |index| {
-        resolve(question, tor, &providers[index])
+    resolve_pooled(question, tor, providers, &ConnectionPool::default()).await
+}
+
+pub(crate) async fn resolve_pooled(
+    question: &Query,
+    tor: &TorTunnel,
+    providers: &[DohProvider],
+    pool: &ConnectionPool,
+) -> Result<ResolvedAnswer, DnsServerError> {
+    ordered_pool(providers.len(), |i| {
+        resolve_with_provider_pooled(question, tor, &providers[i], pool)
     })
     .await
 }
 
-/// Shared production traversal seam: tests can supply exchanges without Tor.
-/// cancel-safe: yes — exchange futures must own disposable transport state.
 async fn ordered_pool<F, Fut>(
     count: usize,
     mut attempt: F,
 ) -> Result<ResolvedAnswer, DnsServerError>
 where
     F: FnMut(usize) -> Fut,
-    Fut: std::future::Future<Output = Result<ResolvedAnswer, DnsServerError>>,
+    Fut: Future<Output = Result<ResolvedAnswer, DnsServerError>>,
 {
-    let deadline = tokio::time::Instant::now() + DOH_TOTAL_TIMEOUT;
+    let deadline = Instant::now() + DOH_TOTAL_TIMEOUT;
     for index in 0..count {
-        let provider_deadline = (tokio::time::Instant::now() + DOH_PROVIDER_TIMEOUT).min(deadline);
-        match tokio::time::timeout_at(provider_deadline, attempt(index)).await {
+        let end = (Instant::now() + DOH_PROVIDER_TIMEOUT).min(deadline);
+        match tokio::time::timeout_at(end, attempt(index)).await {
             Ok(Ok(answer)) if !temporary_response(&answer.message) => return Ok(answer),
             Ok(Ok(_)) => debug!(index, "temporary DNS failure; trying next provider"),
             Ok(Err(error)) => debug!(index, %error, "provider failed; trying next"),
             Err(_) => debug!(index, "provider deadline expired"),
         }
-        if tokio::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             return Err(DnsServerError::Timeout(DOH_TOTAL_TIMEOUT));
         }
     }
     Err(DnsServerError::AllProvidersFailed)
 }
 
-/// Only SERVFAIL is temporary; every other valid rcode is forwarded intact.
 pub(crate) fn temporary_response(message: &Message) -> bool {
     message.metadata.response_code == ResponseCode::ServFail
 }
 
-/// cancel-safe: yes — the sole exchange owns its stream and is discarded on cancellation.
-async fn resolve_with_provider(
+pub(crate) fn is_onion(question: &Query) -> bool {
+    matches!(question.name().iter().next_back(), Some(label) if label.eq_ignore_ascii_case(b"onion"))
+}
+
+async fn resolve_with_provider_pooled(
     question: &Query,
     tor: &TorTunnel,
     provider: &DohProvider,
+    pool: &ConnectionPool,
 ) -> Result<ResolvedAnswer, DnsServerError> {
     let query = build_query(question).map_err(DnsServerError::Wire)?;
-    let body = exchange(tor, provider, &query).await?;
-    parse_response(&query, &body)
+    // The retained clone pins the inner Arc, preventing address reuse.
+    pooled_exchange(
+        &pool.idle,
+        tor,
+        provider,
+        &query,
+        |a, b| std::ptr::eq(a.raw(), b.raw()),
+        || connect_through_tor(tor, provider),
+    )
+    .await
 }
 
-/// RFC 1035 §4.1.2: preserve QNAME, QTYPE and QCLASS, including unknown codes.
+/// Checkout transfers ownership: cancellation or any validation failure drops
+/// the stream. Only a stale idle transport gets one fresh attempt, within the
+/// same provider deadline. No lock is held during network I/O.
+async fn pooled_exchange<S, T, F, Fut>(
+    idle: &Idle<S, T>,
+    tunnel: &T,
+    provider: &DohProvider,
+    query: &DnsQuery,
+    same_tunnel: impl FnOnce(&T, &T) -> bool,
+    connect: F,
+) -> Result<ResolvedAnswer, DnsServerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    T: Clone,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<S, DnsServerError>>,
+{
+    let cached = idle.slot.lock().await.take();
+    let now = Instant::now();
+    let cached = cached.filter(|c| {
+        c.provider == *provider && same_tunnel(tunnel, &c.tunnel) && now < c.deadline()
+    });
+    let mut result = None;
+    if let Some(mut conn) = cached {
+        match exchange_on(&mut conn.io, provider, query).await {
+            Ok(reply) => result = Some((conn, reply)),
+            Err(ExchangeError::Transport(_)) => debug!("stale DoH stream; reconnecting"),
+            Err(ExchangeError::Protocol(error)) => return Err(error),
+        }
+    }
+    let (mut conn, reply) = match result {
+        Some(pair) => pair,
+        None => {
+            let created_at = Instant::now();
+            let mut io = connect().await?;
+            let reply = exchange_on(&mut io, provider, query)
+                .await
+                .map_err(|e| match e {
+                    ExchangeError::Transport(error) | ExchangeError::Protocol(error) => error,
+                })?;
+            let conn = PooledConnection {
+                io,
+                provider: provider.clone(),
+                tunnel: tunnel.clone(),
+                created_at,
+                idle_since: created_at,
+            };
+            (conn, reply)
+        }
+    };
+    let answer = parse_response(query, &reply.body)?;
+    if reply.reusable && conn.created_at.elapsed() < CONNECTION_LIFETIME {
+        conn.idle_since = Instant::now();
+        idle.slot.lock().await.get_or_insert(conn);
+        idle.inserted.notify_one();
+    }
+    Ok(answer)
+}
+
 pub(crate) fn build_query(question: &Query) -> Result<DnsQuery, String> {
+    if is_onion(question) {
+        return Err(".onion names must not be resolved through DoH".into());
+    }
     let mut message = Message::query();
     message.metadata.recursion_desired = true;
     message.add_query(question.clone());
@@ -171,238 +283,171 @@ pub(crate) fn build_query(question: &Query) -> Result<DnsQuery, String> {
     })
 }
 
-/// Dial the provider through the Tor tunnel BY IP and wrap the stream in TLS.
-///
-/// `tor.connect` receives the provider's IP as a string, so nothing is ever
-/// resolved on the way (the tunnel would otherwise leak a plaintext DNS
-/// lookup); the hostname feeds TLS SNI only. Tor errors map to
-/// [`DnsServerError::TorConnect`], TLS errors to [`DnsServerError::Tls`].
 async fn connect_through_tor(
     tor: &TorTunnel,
     provider: &DohProvider,
 ) -> Result<tokio_rustls::client::TlsStream<BoxedIo>, DnsServerError> {
-    let dial_ip = provider.ip.to_string();
-    let raw_stream = tor
-        .connect(&dial_ip, DOH_PORT)
+    let stream = tor
+        .connect(&provider.ip.to_string(), DOH_PORT)
         .await
         .map_err(|e| DnsServerError::TorConnect(e.to_string()))?;
-    let raw_io: BoxedIo = Box::pin(raw_stream.compat());
-
-    let server_name =
-        rustls::pki_types::ServerName::try_from(provider.hostname.clone()).map_err(|e| {
-            DnsServerError::Tls(format!("invalid SNI hostname {:?}: {e}", provider.hostname))
-        })?;
+    let raw: BoxedIo = Box::pin(stream.compat());
+    let name = rustls::pki_types::ServerName::try_from(provider.hostname.clone()).map_err(|e| {
+        DnsServerError::Tls(format!("invalid SNI hostname {:?}: {e}", provider.hostname))
+    })?;
     tokio_rustls::TlsConnector::from(tls_config())
-        .connect(server_name, raw_io)
+        .connect(name, raw)
         .await
         .map_err(|e| DnsServerError::Tls(e.to_string()))
 }
 
-/// One full DoH exchange: POST the encoded query, read the reply body.
-/// Transport failures (write/read/HTTP-level) map to
-/// [`DnsServerError::DohExchange`].
-async fn exchange(
-    tor: &TorTunnel,
-    provider: &DohProvider,
-    query: &DnsQuery,
-) -> Result<Vec<u8>, DnsServerError> {
-    let mut tls = connect_through_tor(tor, provider).await?;
-    let request = build_post_request(&provider.hostname, &provider.path, &query.bytes);
-    tls.write_all(&request)
-        .await
-        .map_err(|e| DnsServerError::DohExchange(format!("write DoH request: {e}")))?;
-    tls.flush()
-        .await
-        .map_err(|e| DnsServerError::DohExchange(format!("flush DoH request: {e}")))?;
-    read_dns_body(&mut tls).await
+#[derive(Debug)]
+enum ExchangeError {
+    Transport(DnsServerError),
+    Protocol(DnsServerError),
 }
 
-/// Build the RFC 8484 HTTP/1.1 POST: the raw DNS message is the body, both
-/// `Accept` and `Content-Type` are `application/dns-message`. The provider's
-/// hostname appears ONLY in `Host` (the TCP connection went to its IP).
+impl From<std::io::Error> for ExchangeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Transport(DnsServerError::DohExchange(error.to_string()))
+    }
+}
+
+fn protocol(reason: &str) -> ExchangeError {
+    ExchangeError::Protocol(DnsServerError::DohExchange(reason.into()))
+}
+
+async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+    provider: &DohProvider,
+    query: &DnsQuery,
+) -> Result<HttpReply, ExchangeError> {
+    let request = build_post_request(&provider.hostname, &provider.path, &query.bytes);
+    io.write_all(&request).await?;
+    io.flush().await?;
+    read_dns_body(io).await
+}
+
 fn build_post_request(hostname: &str, path: &str, dns_body: &[u8]) -> Vec<u8> {
-    format!(
+    let mut request = format!(
         "POST {path} HTTP/1.1\r\n\
          Host: {hostname}\r\n\
          Accept: application/dns-message\r\n\
          Content-Type: application/dns-message\r\n\
          Content-Length: {}\r\n\
          User-Agent: tor-socks5/0.1\r\n\
-         Connection: close\r\n\
-         \r\n",
+         Connection: keep-alive\r\n\r\n",
         dns_body.len()
     )
-    .into_bytes()
-    .into_iter()
-    .chain(dns_body.iter().copied())
-    .collect()
+    .into_bytes();
+    request.extend_from_slice(dns_body);
+    request
 }
 
-/// Read one HTTP response off the stream and return its body (the raw DNS
-/// message).
-///
-/// Headers are parsed with httparse on the accumulating buffer; the body
-/// starts EXACTLY at httparse's `header_len` (hand-slicing after a CRLFCRLF
-/// search is what caused the off-by-4 bug this replaced). With
-/// `Content-Length` the body is read to exactly that many bytes; without it,
-/// `Connection: close` makes EOF the body terminator. Chunked framing is
-/// rejected outright: DoH providers send small binary answers with
-/// `Content-Length`, and ignoring the chunk framing would corrupt the DNS
-/// message.
-async fn read_dns_body<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Vec<u8>, DnsServerError> {
-    let mut buf = vec![0u8; READ_BUF_SIZE];
-    let mut filled = 0usize;
+#[derive(Debug)]
+struct HttpReply {
+    body: Vec<u8>,
+    reusable: bool,
+}
 
+struct HttpHead {
+    content_length: Option<usize>,
+    close: bool,
+    header_len: usize,
+}
+
+async fn read_dns_body<S: AsyncRead + Unpin>(stream: &mut S) -> Result<HttpReply, ExchangeError> {
+    let mut buf = vec![0u8; READ_BUF_SIZE];
+    let mut filled = 0;
     let head = loop {
         if let Some(head) = parse_head(&buf[..filled])? {
             break head;
         }
         if filled == buf.len() {
-            if buf.len() >= MAX_HEADER_BYTES {
-                return Err(DnsServerError::DohExchange(format!(
-                    "HTTP headers exceed the {MAX_HEADER_BYTES} byte limit"
-                )));
+            if filled >= MAX_HEADER_BYTES {
+                return Err(protocol("HTTP headers too large"));
             }
-            buf.resize(buf.len() * 2, 0);
+            buf.resize((filled * 2).min(MAX_HEADER_BYTES), 0);
         }
-        let n = stream
-            .read(&mut buf[filled..])
-            .await
-            .map_err(|e| DnsServerError::DohExchange(format!("read HTTP headers: {e}")))?;
+        let n = stream.read(&mut buf[filled..]).await?;
         if n == 0 {
-            return Err(DnsServerError::DohExchange(
-                "connection closed before HTTP headers completed".to_string(),
-            ));
+            return Err(ExchangeError::Transport(DnsServerError::DohExchange(
+                "connection closed before HTTP headers completed".into(),
+            )));
         }
         filled += n;
     };
-
-    if head.status != 200 {
-        return Err(DnsServerError::DohExchange(format!("HTTP {}", head.status)));
-    }
-    if head.chunked {
-        return Err(DnsServerError::DohExchange(
-            "chunked transfer-encoding is not supported for DoH".to_string(),
-        ));
-    }
-
-    // The bytes that arrived together with the headers count against the cap
-    // before any further read, so an over-limit body delivered whole with
-    // EOF cannot slip through.
     let mut body = buf[head.header_len..filled].to_vec();
-    if body.len() > MAX_DNS_RESPONSE_BYTES {
-        return Err(DnsServerError::DohExchange(format!(
-            "DNS response exceeds the {MAX_DNS_RESPONSE_BYTES} byte limit"
-        )));
+    let limit = head.content_length.unwrap_or(MAX_DNS_RESPONSE_BYTES);
+    if limit > MAX_DNS_RESPONSE_BYTES || body.len() > limit {
+        return Err(protocol("oversized or surplus HTTP body"));
     }
-
-    match head.content_length {
-        Some(length) => {
-            if length > MAX_DNS_RESPONSE_BYTES {
-                return Err(DnsServerError::DohExchange(format!(
-                    "DNS response of {length} bytes exceeds the {MAX_DNS_RESPONSE_BYTES} byte limit"
+    // No pipelining: reject surplus in any read, including the final split
+    // body read. An absent length is EOF-delimited and never reusable.
+    while head.content_length != Some(body.len()) {
+        let n = stream.read(&mut buf).await?;
+        if n == 0 {
+            if head.content_length.is_some() {
+                return Err(ExchangeError::Transport(DnsServerError::DohExchange(
+                    "connection closed before HTTP body completed".into(),
                 )));
             }
-            if body.len() > length {
-                body.truncate(length);
-            }
-            while body.len() < length {
-                let want = READ_BUF_SIZE.min(length - body.len());
-                let mut chunk = vec![0u8; want];
-                let n = stream
-                    .read(&mut chunk)
-                    .await
-                    .map_err(|e| DnsServerError::DohExchange(format!("read HTTP body: {e}")))?;
-                if n == 0 {
-                    return Err(DnsServerError::DohExchange(format!(
-                        "connection closed after {} of {length} body bytes",
-                        body.len()
-                    )));
-                }
-                body.extend_from_slice(&chunk[..n]);
-            }
+            break;
         }
-        None => loop {
-            let mut chunk = vec![0u8; READ_BUF_SIZE];
-            let n = stream
-                .read(&mut chunk)
-                .await
-                .map_err(|e| DnsServerError::DohExchange(format!("read HTTP body: {e}")))?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&chunk[..n]);
-            if body.len() > MAX_DNS_RESPONSE_BYTES {
-                return Err(DnsServerError::DohExchange(format!(
-                    "DNS response exceeds the {MAX_DNS_RESPONSE_BYTES} byte limit"
-                )));
-            }
-        },
+        if n > limit - body.len() {
+            return Err(protocol("oversized or surplus HTTP body"));
+        }
+        body.extend_from_slice(&buf[..n]);
     }
-    Ok(body)
+    Ok(HttpReply {
+        body,
+        reusable: !head.close && head.content_length.is_some(),
+    })
 }
 
-/// HTTP response header block, decoded by httparse.
-struct HttpHead {
-    status: u16,
-    content_length: Option<usize>,
-    chunked: bool,
-    /// Exact length of the header block INCLUDING the final CRLFCRLF -- the
-    /// body begins at this offset, no magic offsets added.
-    header_len: usize,
-}
-
-/// Try to parse a complete header block out of `buf`; `Ok(None)` means "need
-/// more bytes". All HTTP framing problems are [`DnsServerError::DohExchange`].
-fn parse_head(buf: &[u8]) -> Result<Option<HttpHead>, DnsServerError> {
+fn parse_head(buf: &[u8]) -> Result<Option<HttpHead>, ExchangeError> {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
     let mut response = httparse::Response::new(&mut headers);
-    match response.parse(buf) {
-        Ok(httparse::Status::Complete(header_len)) => {
-            let status = response.code.ok_or_else(|| {
-                DnsServerError::DohExchange("HTTP response without status code".to_string())
-            })?;
-            let mut content_length = None;
-            let mut chunked = false;
-            for header in response.headers {
-                if header.name.eq_ignore_ascii_case("content-length") {
-                    if let Ok(value) = std::str::from_utf8(header.value) {
-                        // An unparsable Content-Length falls back to the
-                        // read-to-EOF path rather than inventing a length.
-                        content_length = value.trim().parse::<usize>().ok();
-                    }
-                }
-                if header.name.eq_ignore_ascii_case("transfer-encoding") {
-                    if let Ok(value) = std::str::from_utf8(header.value) {
-                        if value.split(',').any(|coding| {
-                            coding
-                                .split(';')
-                                .next()
-                                .unwrap_or("")
-                                .trim()
-                                .eq_ignore_ascii_case("chunked")
-                        }) {
-                            chunked = true;
-                        }
-                    }
-                }
-            }
-            Ok(Some(HttpHead {
-                status,
-                content_length,
-                chunked,
-                header_len,
-            }))
-        }
-        Ok(httparse::Status::Partial) => Ok(None),
-        Err(e) => Err(DnsServerError::DohExchange(format!(
-            "malformed HTTP response: {e}"
-        ))),
+    let header_len = match response.parse(buf) {
+        Ok(httparse::Status::Partial) => return Ok(None),
+        Err(e) => return Err(protocol(&format!("malformed HTTP response: {e}"))),
+        Ok(httparse::Status::Complete(len)) => len,
+    };
+    let status = response
+        .code
+        .ok_or_else(|| protocol("missing HTTP status"))?;
+    if status != 200 {
+        return Err(protocol(&format!("HTTP {status}")));
     }
+    let mut content_length = None;
+    let mut close = response.version != Some(1);
+    for h in response.headers {
+        if h.name.eq_ignore_ascii_case("content-length") {
+            if content_length.is_some() || !h.value.iter().all(u8::is_ascii_digit) {
+                return Err(protocol("duplicate or invalid Content-Length"));
+            }
+            content_length = Some(
+                std::str::from_utf8(h.value)
+                    .ok()
+                    .and_then(|value| value.parse::<usize>().ok())
+                    .ok_or_else(|| protocol("invalid Content-Length"))?,
+            );
+        } else if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(protocol("unsupported HTTP Transfer-Encoding"));
+        } else if h.name.eq_ignore_ascii_case("connection") {
+            close |= h
+                .value
+                .split(|&byte| byte == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"));
+        }
+    }
+    Ok(Some(HttpHead {
+        content_length,
+        close,
+        header_len,
+    }))
 }
 
-/// RFC 5452 §9.1: validate the echoed question and transaction before using
-/// any flags (especially TC) or records. Name comparison ignores ASCII case.
 pub(crate) fn validate_response(query: &DnsQuery, body: &[u8]) -> Result<Message, DnsServerError> {
     let message = Message::from_vec(body)
         .map_err(|e| DnsServerError::Wire(format!("decode DNS response: {e}")))?;

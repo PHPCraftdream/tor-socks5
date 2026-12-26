@@ -43,7 +43,7 @@ pub(super) fn save(path: &Path, entries: &[Entry]) -> io::Result<()> {
 pub(super) fn load(path: &Path, now: OffsetDateTime, instant: Instant) -> Entries {
     persist_lock::cleanup_temp_files(path);
     let Ok(file) = File::open(path) else {
-        return HashMap::new();
+        return Entries::default();
     };
     let mut data = Vec::new();
     // Cap the actual read, not only metadata (file can grow concurrently).
@@ -53,7 +53,7 @@ pub(super) fn load(path: &Path, now: OffsetDateTime, instant: Instant) -> Entrie
         .is_err()
         || data.len() > MAX_FILE
     {
-        return HashMap::new();
+        return Entries::default();
     }
     decode(&data, now, instant)
 }
@@ -65,7 +65,7 @@ fn take<const N: usize>(data: &mut &[u8]) -> Option<[u8; N]> {
 }
 
 pub(super) fn decode(data: &[u8], now: OffsetDateTime, instant: Instant) -> Entries {
-    let mut entries = HashMap::new();
+    let mut entries = Entries::default();
     if data.len() > MAX_FILE || !data.starts_with(MAGIC) {
         return entries;
     }
@@ -113,6 +113,9 @@ pub(super) fn decode(data: &[u8], now: OffsetDateTime, instant: Instant) -> Entr
         let Some(query) = message.queries.first() else {
             continue;
         };
+        if crate::doh_client::is_onion(query) {
+            continue;
+        }
         let Some(policy_ttl) = cache_ttl(query, &message) else {
             continue;
         };
