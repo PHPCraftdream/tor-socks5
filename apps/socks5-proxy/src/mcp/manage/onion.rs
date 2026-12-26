@@ -406,13 +406,15 @@ mod tests {
     fn add_rejected_when_global_pre_proxies_configured() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.ktav");
-        let mut cfg = Config::default();
-        cfg.pre_proxies = Some(
-            "127.0.0.1:1080"
-                .parse::<tor_socks5::config::Socks5Endpoint>()
-                .unwrap()
-                .into(),
-        );
+        let cfg = Config {
+            pre_proxies: Some(
+                "127.0.0.1:1080"
+                    .parse::<tor_socks5::config::Socks5Endpoint>()
+                    .unwrap()
+                    .into(),
+            ),
+            ..Default::default()
+        };
         cfg.write(&path).unwrap();
         std::fs::write(Config::onion_path(&path), "services: []\n").unwrap();
         // An enabled service is incompatible with global pre_proxies: the
