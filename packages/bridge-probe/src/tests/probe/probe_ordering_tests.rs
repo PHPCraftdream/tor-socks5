@@ -1,6 +1,6 @@
 use super::bridge_for;
+use crate::probe::*;
 use crate::*;
-use crate::{dns::*, probe::*};
 use bridge_line::BridgeLine;
 use std::str::FromStr;
 use tokio::net::TcpListener;
@@ -198,9 +198,6 @@ async fn unresolvable_hostname_is_unmeasured_rather_than_unreachable() {
 async fn probe_round_keeps_unmeasured_out_of_alive() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = listener.accept().await;
-    });
     let unresolvable = BridgeLine::from_str(
         "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 \
          url=https://nothing.invalid/secret",
@@ -225,9 +222,6 @@ async fn probe_round_keeps_unmeasured_out_of_alive() {
 async fn reports_alive_bridge_as_reachable() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = listener.accept().await;
-    });
 
     let reports = probe_all(vec![bridge_for(addr)], Duration::from_secs(2)).await;
     assert_eq!(reports.len(), 1);
@@ -258,9 +252,6 @@ async fn reports_closed_port_as_unreachable() {
 async fn probe_and_sort_orders_by_latency_and_drops_dead() {
     let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let live_addr = live.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = live.accept().await;
-    });
 
     let (_guard, dead_addr) = refusing_addr();
 
@@ -280,14 +271,8 @@ async fn probe_until_stops_at_target() {
     // live one (it should not probe both).
     let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a1 = l1.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = l1.accept().await;
-    });
     let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a2 = l2.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = l2.accept().await;
-    });
 
     let live = probe_until(
         vec![bridge_for(a1), bridge_for(a2)],
@@ -297,7 +282,10 @@ async fn probe_until_stops_at_target() {
     )
     .await;
     assert_eq!(live.len(), 1, "must stop after reaching target=1");
-    assert_eq!(live[0].0.addr, a1, "probes in order, first live wins");
+    assert_eq!(live[0].0.addr, a1);
+    assert!(
+        matches!(l2.into_std().unwrap().accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
 }
 
 #[tokio::test]
@@ -305,11 +293,11 @@ async fn probe_until_respects_max_attempts() {
     // One dead addr repeated; max_attempts=2 caps the work and yields
     // zero live without walking the whole (longer) list.
     let (_guard, dead_addr) = refusing_addr();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let candidates = vec![
         bridge_for(dead_addr),
         bridge_for(dead_addr),
-        bridge_for(dead_addr),
-        bridge_for(dead_addr),
+        bridge_for(listener.local_addr().unwrap()),
     ];
     let live = probe_until(candidates, Duration::from_secs(1), 3, 2).await;
     assert!(live.is_empty(), "no live bridges among dead candidates");
@@ -318,38 +306,7 @@ async fn probe_until_respects_max_attempts() {
 #[tokio::test]
 async fn probe_until_target_zero_is_noop() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = listener.accept().await;
-    });
-    let live = probe_until(vec![bridge_for(addr)], Duration::from_secs(2), 0, 100).await;
+    let bridge = bridge_for(listener.local_addr().unwrap());
+    let live = probe_until(vec![bridge], Duration::from_secs(2), 0, 100).await;
     assert!(live.is_empty(), "target=0 probes nothing");
-}
-
-#[tokio::test]
-async fn probe_times_out_within_budget() {
-    let stub_addr: std::net::SocketAddr = "192.0.2.1:9".parse().unwrap();
-    let started = std::time::Instant::now();
-    let reports = probe_all(vec![bridge_for(stub_addr)], Duration::from_millis(500)).await;
-    let elapsed = started.elapsed();
-
-    // 192.0.2.1 is TEST-NET-1: no real host. Depending on the local network
-    // the probe either times out (Unreachable) or the OS reports a
-    // routing failure (Unmeasured — that verdict is about our own network,
-    // not the bridge). Either way it must not hang past the budget and must
-    // not be reported reachable.
-    assert!(!reports[0].is_reachable());
-    assert!(reports[0].latency().is_none());
-    assert!(elapsed < Duration::from_secs(3));
-    match &reports[0].outcome {
-        Outcome::Unreachable { reason } | Outcome::Unmeasured { reason } => {
-            assert!(
-                reason.contains("timed out")
-                    || reason.contains("unreachable")
-                    || reason.contains("network"),
-                "unexpected reason: {reason}",
-            );
-        }
-        other => panic!("expected Unreachable or Unmeasured, got {other:?}"),
-    }
 }

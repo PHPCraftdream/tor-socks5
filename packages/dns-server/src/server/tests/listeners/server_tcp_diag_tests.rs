@@ -26,7 +26,7 @@ fn diag_ctx(
         overrides: Arc::new(vec![]),
         endpoints: Arc::new(RwLock::new(endpoints)),
         route_probe: local::route_probe(),
-        statistics: None,
+        statistics: Arc::default(),
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Arc::new(client_access),

@@ -158,7 +158,7 @@ impl Queue {
         temp.finish()
     }
 }
-fn stopped(stop: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
+pub(super) fn stopped(stop: Option<&tokio::sync::watch::Receiver<bool>>) -> bool {
     stop.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err())
 }
 
@@ -182,7 +182,7 @@ fn lock_for_write_poll(
         if stopped(stop) {
             anyhow::bail!("bridge handoff write cancelled");
         }
-        match PathLock::acquire_bounded(path, Duration::ZERO) {
+        let busy = match PathLock::acquire_bounded(path, Duration::ZERO) {
             Ok(lock) => {
                 if stopped(stop) {
                     drop(lock);
@@ -193,16 +193,19 @@ fn lock_for_write_poll(
             Err(err)
                 if err
                     .downcast_ref::<io::Error>()
-                    .is_none_or(|e| e.kind() == io::ErrorKind::WouldBlock) => {}
+                    .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock) =>
+            {
+                err
+            }
             Err(err) => return Err(err),
-        }
+        };
         attempt += 1;
         poll(attempt);
         if stopped(stop) {
             anyhow::bail!("bridge handoff write cancelled");
         }
         if start.elapsed() >= LOCK_TOTAL {
-            anyhow::bail!("timed out waiting for bridge handoff lock");
+            return Err(busy.context("timed out waiting for bridge handoff lock"));
         }
         std::thread::sleep(LOCK_POLL.min(LOCK_TOTAL.saturating_sub(start.elapsed())));
     }

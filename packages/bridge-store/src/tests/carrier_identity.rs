@@ -75,8 +75,7 @@ fn carrier_separation_survives_save_load() {
     let t0 = OffsetDateTime::from_unix_timestamp(4_000_000).unwrap();
 
     // Both carriers answered the same round; only /old then warmed a
-    // channel, and only /new later failed. /old is retired last, after the
-    // final probe round — prune would remove a retired entry.
+    // channel, and only /new later failed.
     let alive = vec![
         (old.clone(), Duration::from_millis(50)),
         (new.clone(), Duration::from_millis(50)),
@@ -91,8 +90,8 @@ fn carrier_separation_survives_save_load() {
     );
     s.note_channel_success_at(&old, t0);
     s.note_probe_round(
-        std::slice::from_ref(&new),
-        &[],
+        &[old.clone(), new.clone()],
+        &alive[..1],
         t0 + 2 * HOUR,
         HOUR,
         MAX_FAILS,

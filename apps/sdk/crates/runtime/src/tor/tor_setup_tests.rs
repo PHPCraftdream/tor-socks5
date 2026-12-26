@@ -240,6 +240,44 @@ fn prune_removes_only_dead_full_identity_and_preserves_neighbors() {
 }
 
 #[test]
+fn prune_floor_counts_handwritten_loopback_private_and_cgnat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tor.ktav");
+    let dead = webtunnel_variant("/dead");
+    let mut cfg = Config::default();
+    cfg.bridges.lines = vec![
+        dead.to_string(),
+        obfs4_line("127.0.0.1:443").to_string(),
+        obfs4_line("10.0.0.1:443").to_string(),
+        obfs4_line("100.64.0.1:443").to_string(),
+    ];
+    cfg.write(&path).unwrap();
+    assert_eq!(prune_bridges_from_config(&path, &[dead]).unwrap(), 1);
+}
+
+#[test]
+fn prune_floor_counts_distinct_usable_survivors_not_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tor.ktav");
+    let dead = webtunnel_variant("/dead");
+    let mut cfg = Config::default();
+    cfg.bridges.lines = vec![
+        dead.to_string(),
+        dead.to_string(),
+        webtunnel_variant("/one").to_string(),
+        webtunnel_variant("/one").to_string(),
+        webtunnel_variant("/two").to_string(),
+        "invalid".into(),
+    ];
+    cfg.write(&path).unwrap();
+    assert_eq!(prune_bridges_from_config(&path, &[dead]).unwrap(), 0);
+    let loaded = Config::load_with_override(Some(&path))
+        .unwrap()
+        .into_config();
+    assert_eq!(loaded.bridges.lines, cfg.bridges.lines);
+}
+
+#[test]
 fn prune_waits_for_config_transaction_and_preserves_its_concurrent_addition() {
     let dir = tempfile::tempdir().expect("create config directory");
     let path = dir.path().join("config.ktav");
@@ -247,7 +285,11 @@ fn prune_waits_for_config_transaction_and_preserves_its_concurrent_addition() {
     let survivor = webtunnel_variant("/survivor");
     let newcomer = obfs4_variant(CERT_NEW);
     let mut cfg = Config::default();
-    cfg.bridges.lines = vec![dead.to_string(), survivor.to_string()];
+    cfg.bridges.lines = vec![
+        dead.to_string(),
+        survivor.to_string(),
+        obfs4_variant(CERT_OLD).to_string(),
+    ];
     cfg.write(&path).expect("save config");
 
     // Hold the same path lock that a promotion/migration writer uses.
@@ -502,54 +544,80 @@ async fn cold_start_builder_retries_empty_first_round_then_yields_settings() {
     );
 }
 
-// R1 review #2: a measured-dead round that prunes the bridge must not let a
-// retry reuse the stale precomputed list. Round 2 would only ever be
-// consumed by a stale-list retry (which must not happen). Once the last
-// bridge is pruned there is nothing left to probe: that is a config problem,
-// not a network outage, so the cold start ends with the familiar error
-// instead of waiting for bridges nobody will add.
+#[tokio::test]
+async fn zero_circuit_limit_keeps_failing_but_not_retired_bridges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tor.ktav");
+    let failed = obfs4_line("203.0.113.24:443");
+    let retired = obfs4_line("203.0.113.25:443");
+    let mut cfg = builder_test_config(&failed);
+    cfg.bridges.lines.push(retired.to_string());
+    let mut store = BridgeStore::load(BridgeStore::resolve_path(&path)).unwrap();
+    let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
+    store.note_circuit_failure_at(&failed, now, Duration::ZERO);
+    store.note_permanent_failure_at(&retired, now);
+    store.save().unwrap();
+    cfg.bridges.max_circuit_fails = 1;
+    assert!(fresh_parsed_bridges(&cfg, &path)
+        .await
+        .unwrap()
+        .0
+        .is_empty());
+    cfg.bridges.max_circuit_fails = 0;
+    assert_eq!(
+        fresh_parsed_bridges(&cfg, &path).await.unwrap().0,
+        vec![failed]
+    );
+}
+
+#[tokio::test]
+async fn empty_inputs_report_sources_not_a_failed_handshake() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tor.ktav");
+    let mut cfg = Config::default();
+    cfg.bridges.lines.clear();
+    for enabled in [false, true] {
+        cfg.bridges.use_seeds = enabled;
+        let error = with_startup_probe_script(vec![], build_tor_settings(&cfg, &path))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no eligible bridges to probe"), "{error}");
+        assert_eq!(error.contains(".seeds"), enabled);
+        assert!(!error.contains("built-in"));
+        assert!(!error.contains("handshake"));
+    }
+}
+
 #[tokio::test(start_paused = true)]
-async fn pruned_bridge_retry_returns_no_reachable_error_instead_of_stale_settings() {
+async fn all_dead_round_does_not_exclude_a_first_seen_bridge() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("tor.ktav");
     let bridge = obfs4_line("203.0.113.24:443");
     let mut cfg = builder_test_config(&bridge);
-    // One measured dead round reaches max_fails=1; a zero fail window means
-    // the failure is never rate-limited.
+    // Even the most aggressive threshold must allow an outage retry.
     cfg.bridges.fail_window_mins = 0;
     cfg.bridges.max_fails = 1;
     cfg.write(&config_path).expect("write config");
     let store_path = BridgeStore::resolve_path(&config_path);
 
-    // Round 1 measures the bridge dead (nothing alive, nothing unmeasured).
-    // Round 2 would only be consumed if a retry probed the stale list again;
-    // the fresh config has no bridge, so it must stay unused.
-    let error = with_startup_probe_script(
-        vec![dead_round(), dead_round()],
+    let mut recovered = dead_round();
+    recovered
+        .alive
+        .push((bridge.clone(), Duration::from_millis(1)));
+    let settings = with_startup_probe_script(
+        vec![dead_round(), recovered],
         build_tor_settings(&cfg, &config_path),
     )
     .await
-    .expect_err("a fully pruned pool must fail, not resurrect a dead bridge");
-    assert!(
-        error.to_string().contains("no reachable bridge"),
-        "the builder reports no reachable bridge: {error}"
-    );
-
+    .unwrap();
+    assert_eq!(settings.bridges, vec![bridge.clone()]);
     let reloaded = Config::load_with_override(Some(&config_path))
-        .expect("reload pruned config")
+        .unwrap()
         .into_config();
-    let parsed = reloaded.bridges.parsed().expect("parse final bridges");
-    assert!(
-        !parsed.bridges.contains(&bridge),
-        "the measured-dead bridge was pruned from the on-disk config"
-    );
-    assert!(
-        BridgeStore::load(store_path)
-            .expect("reload store")
-            .health_snapshot(&bridge)
-            .is_none(),
-        "the pruned bridge's health record was removed"
-    );
+    assert_eq!(reloaded.bridges.lines, cfg.bridges.lines);
+    let store = BridgeStore::load(store_path).unwrap();
+    assert_eq!(store.health_snapshot(&bridge).unwrap().tcp_fails, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -631,15 +699,11 @@ async fn cancellation_during_retry_wait_stops_the_builder_chain() {
         1,
         "no scripted probe round is consumed after cancellation"
     );
-    // Counterfactual: a retry that survived cancellation would consume the
-    // second scripted round and bump the failure counter again.
-    tokio::time::advance(Duration::from_secs(120)).await;
-    let after = BridgeStore::load(store_path)
-        .expect("reload store")
-        .health_snapshot(&bridge)
-        .expect("health record")
-        .tcp_fails;
-    assert_eq!(after, 1, "no further probe round runs after cancellation");
+    let after = BridgeStore::load(store_path).expect("reload store");
+    assert!(
+        after.health_snapshot(&bridge).is_none(),
+        "outage wrote health"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -758,16 +822,15 @@ async fn preserving_live_with_empty_live_still_probes_seeds_in_its_single_round(
             build_tor_settings_preserving_live(&cfg, &config_path, &live),
         )
         .await;
-        assert!(result.is_err(), "a round with no alive bridge is an error");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("no reachable bridge"), "{error}");
+        assert!(!error.contains("built-in"), "{error}");
         assert_eq!(*inputs.lock().unwrap(), expected_inputs, "live={live:?}");
     }
 }
 
-// A seed that was `Unmeasured` this round (so not in `probed`) but is removed
-// by the store's prune pass (failures accumulated earlier) must stay excluded
-// from the next round's seed probe.
 #[tokio::test(start_paused = true)]
-async fn unmeasured_seed_removed_by_the_prune_pass_is_not_reprobed() {
+async fn unmeasured_seed_can_recover_after_an_outage() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("tor.ktav");
     let bridge_b = obfs4_line("203.0.113.41:443");
@@ -779,20 +842,6 @@ async fn unmeasured_seed_removed_by_the_prune_pass_is_not_reprobed() {
     cfg.write(&config_path).expect("write config");
     std::fs::write(dir.path().join("tor.seeds"), format!("{bridge_d}\n")).expect("write seeds");
 
-    // D already carries `max_fails` failures (kept by a looser threshold).
-    let mut store = BridgeStore::load(BridgeStore::resolve_path(&config_path)).expect("load store");
-    for _ in 0..3 {
-        store.note_probe_round(
-            std::slice::from_ref(&bridge_d),
-            &[],
-            OffsetDateTime::now_utc(),
-            Duration::ZERO,
-            u32::MAX,
-            u32::MAX,
-        );
-    }
-    store.save().expect("seed failures for D");
-
     let (settings, inputs) = with_startup_probe_script_and_input_log(
         vec![
             // Round 1: configured [B] dead, then seeds [D] unmeasured.
@@ -801,48 +850,30 @@ async fn unmeasured_seed_removed_by_the_prune_pass_is_not_reprobed() {
                 alive: Vec::new(),
                 unmeasured: vec![bridge_d.clone()],
             },
-            // Round 2: [B] dead again; D must not come back from the seeds.
+            // Round 2: B still dead, D now responds.
             dead_round(),
-            // Round 3: [B] answers.
             bridge_probe::ProbeRound {
-                alive: vec![(bridge_b.clone(), Duration::from_millis(2))],
+                alive: vec![(bridge_d.clone(), Duration::from_millis(2))],
                 unmeasured: Vec::new(),
             },
         ],
         build_tor_settings(&cfg, &config_path),
     )
     .await;
-    let settings = settings.expect("the configured bridge answers on the third round");
-    assert_eq!(settings.bridges, vec![bridge_b.clone()]);
+    assert_eq!(settings.unwrap().bridges, vec![bridge_d.clone()]);
     assert_eq!(
         *inputs.lock().unwrap(),
         vec![
             vec![bridge_b.clone()],
-            vec![bridge_d],
-            vec![bridge_b.clone()],
+            vec![bridge_d.clone()],
             vec![bridge_b],
-        ],
-        "D, pruned in round 1 while unmeasured, is not probed again in round 2"
+            vec![bridge_d],
+        ]
     );
 }
 
-// R2 review #2: a pruned identity must stay excluded across retries even
-// when the `.seeds` file still lists it. B is BOTH a config row and a seed;
-// D is a distinct seed-only survivor. The store is pre-seeded with ONE dead
-// failure for B, so the round-1 configured probe (dead) reaches
-// `max_fails=2` and prunes B from store+config immediately, while D has
-// only one dead failure after its first probe and stays inside its window.
-// Because alive is empty and `use_seeds=true`, the same round 1 also loads
-// and probes the seeds `[B, D]` (the seed branch does not filter the
-// current round's `probed_keys`); that second dead round prunes B from the
-// seed path too. The retry (round 3, the one that survives because D is
-// distinct) then probes only `[D]` — proving B is not re-probed from the
-// seeds cross-round — and returns Settings backed by D, never failing.
-// (Note: round 1's seed branch probes B as well; this test does NOT assert
-// same-round exclusion of the just-probed B — that is not production
-// behavior.)
 #[tokio::test(start_paused = true)]
-async fn pruned_bridge_is_not_reprobed_from_seeds_and_retry_survives_on_distinct_seed() {
+async fn prune_floor_preserves_retirement_across_reload_and_seed_retries() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("tor.ktav");
     let bridge_b = obfs4_line("203.0.113.31:443");
@@ -851,12 +882,7 @@ async fn pruned_bridge_is_not_reprobed_from_seeds_and_retry_survives_on_distinct
     cfg.bridges.lines = vec![bridge_b.to_string()];
     cfg.bridges.use_seeds = true;
     cfg.bridges.auto_fetch = false;
-    // The pre-seeded failure below means the FIRST actual dead probe of the
-    // configured bridge reaches max_fails and prunes it; one dead probe
-    // alone must NOT count as pruned (D must stay eligible for later rounds
-    // after one failure).
-    cfg.bridges.fail_window_mins = 0;
-    cfg.bridges.max_fails = 2;
+    cfg.bridges.max_circuit_fails = 0;
     cfg.write(&config_path).expect("write config");
     std::fs::write(
         dir.path().join("tor.seeds"),
@@ -864,24 +890,29 @@ async fn pruned_bridge_is_not_reprobed_from_seeds_and_retry_survives_on_distinct
     )
     .expect("write seed file");
 
-    // Pre-seed the store with one dead failure for the configured bridge B:
-    // a high threshold keeps it unpruned here, so the round-1 dead probe
-    // bumps it to max_fails and prunes it. A zero fail window means the
-    // seeded failure is never rate-limited.
     let mut store = BridgeStore::load(BridgeStore::resolve_path(&config_path)).expect("load store");
-    store.note_probe_round(
-        std::slice::from_ref(&bridge_b),
-        &[],
-        OffsetDateTime::now_utc(),
-        Duration::ZERO,
-        u32::MAX,
-        u32::MAX,
-    );
-    store.save().expect("seed one dead failure for B");
+    let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
+    store.note_permanent_failure_at(&bridge_b, now);
+    store.save().expect("retire B");
+
+    // A responding seed triggers store pruning, but removing B would leave
+    // no configured bridges. Reload both files before retrying with limits off.
+    cfg.bridges.max_circuit_fails = 1;
+    let probed = std::slice::from_ref(&bridge_d);
+    let alive = [(bridge_d.clone(), Duration::from_millis(2))];
+    update_health_and_prune(&config_path, probed, &alive, &cfg, None, probed)
+        .await
+        .expect("persist probe round");
+    let cfg = Config::load_with_override(Some(&config_path))
+        .unwrap()
+        .into_config();
+    assert_eq!(cfg.bridges.lines, vec![bridge_b.to_string()]);
+    let (parsed, reloaded) = fresh_parsed_bridges(&cfg, &config_path).await.unwrap();
+    assert!(reloaded.unwrap().is_retired(&bridge_b));
+    assert!(parsed.is_empty());
 
     let (settings, inputs) = with_startup_probe_script_and_input_log(
         vec![
-            dead_round(),
             dead_round(),
             bridge_probe::ProbeRound {
                 alive: vec![(bridge_d.clone(), Duration::from_millis(2))],
@@ -898,45 +929,9 @@ async fn pruned_bridge_is_not_reprobed_from_seeds_and_retry_survives_on_distinct
         "the surviving seed bridge backs the returned Settings"
     );
 
-    // Exact probe-measured inputs per call, matching real production
-    // behavior: (1) the configured pool only `[B]` — B's seeded failure
-    // makes this dead round prune it; (2) the SAME round's seed branch
-    // `[B, D]` — alive was empty and `use_seeds` is true, and the seed
-    // branch does not filter the current round's `probed_keys`, so B is
-    // probed again from seeds here (this dead round prunes B from the
-    // seed path too); (3) the retry `[D]` — B is now excluded cross-round
-    // (the pruned identity is not re-probed from the seeds; without that
-    // fix this third input would be `[B, D]`).
     assert_eq!(
         *inputs.lock().unwrap(),
-        vec![
-            vec![bridge_b.clone()],
-            vec![bridge_b.clone(), bridge_d.clone()],
-            vec![bridge_d.clone()],
-        ],
-        "inputs must be [B], [B,D] (same-round seed branch probes the \
-         current round's probed keys), then [D] on the retry: the pruned \
-         B must not be re-probed from the seeds in a later round \
-         (counterfactual: without the cross-round exclusion, input 3 \
-         would be [B, D])"
-    );
-
-    let reloaded = Config::load_with_override(Some(&config_path))
-        .expect("reload pruned config")
-        .into_config();
-    let parsed = reloaded.bridges.parsed().expect("parse final bridges");
-    assert!(
-        !parsed.bridges.contains(&bridge_b),
-        "the pruned bridge was removed from the config"
-    );
-    let store = BridgeStore::load(BridgeStore::resolve_path(&config_path)).expect("reload store");
-    assert!(
-        store.health_snapshot(&bridge_b).is_none(),
-        "the pruned bridge's store entry was removed"
-    );
-    assert!(
-        store.health_snapshot(&bridge_d).is_some(),
-        "the survivor keeps its store entry (one dead round is not a prune)"
+        vec![vec![bridge_d.clone()], vec![bridge_d]]
     );
 }
 
