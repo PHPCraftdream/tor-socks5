@@ -257,6 +257,39 @@ async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
     let rendered = denied.to_string();
     assert!(!rendered.contains(secret));
     assert_eq!(std::fs::read(&audit_path).unwrap(), audited);
+
+    // Regression for #744: when the audit sink is not writable, the mutation
+    // must be refused and the configuration file left byte-for-byte intact.
+    let second_dir = tempfile::tempdir().unwrap();
+    let second_config = second_dir.path().join("config.ktav");
+    let original_bytes = b"mcp.enabled: true\n".to_vec();
+    std::fs::write(&second_config, &original_bytes).unwrap();
+    let read_only = std::fs::File::open(&audit_path).unwrap();
+    let (second, signer) = signed_fixture_with(
+        true,
+        second_config.clone(),
+        Arc::new(manage::Audit::new(read_only)),
+    );
+    let refused = send(
+        &second,
+        request(
+            call_with("mcp_settings_set", json!({"enabled": false})),
+            &signer,
+            1,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert_eq!(
+        refused["result"]["content"][0]["text"],
+        "Audit unavailable; configuration was not changed"
+    );
+    assert_eq!(
+        refused["result"]["structuredContent"]["restart_required"],
+        Value::Null
+    );
+    assert_eq!(std::fs::read(&second_config).unwrap(), original_bytes);
 }
 
 #[tokio::test]

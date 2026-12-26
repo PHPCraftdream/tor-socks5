@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result};
-use ktav::edit::edit_value_segments;
+use ktav::edit::{edit_value_segments, insert_value_segments};
 use serde::Serialize;
 
 use crate::bridges_file::write_atomic;
@@ -28,17 +28,40 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
                 | "tor.circuit_hops"
                 | "warm_pool.enabled"
                 | "log.default"
+                | "log.ansi"
                 | "dns_server.overrides"
                 | "mcp.enabled"
         ),
         "unsupported setting"
     );
-    let body = edit_value_segments(&old, &segments, &replacement).context("targeted Ktav edit")?;
+    let [section, leaf] = segments.as_slice() else {
+        anyhow::bail!("unsupported setting path depth: {key}")
+    };
+    let mut expected = ktav::parse(&old).context("parse original AST")?;
+    let ktav::Value::Object(root) = &mut expected else {
+        anyhow::bail!("config root is not a Ktav object")
+    };
+    let body = if let Some(ktav::Value::Object(map)) = root.get_mut(section.as_str()) {
+        let present = map
+            .insert(leaf.as_str().into(), replacement.clone())
+            .is_some();
+        if present {
+            edit_value_segments(&old, &segments, &replacement)
+        } else {
+            insert_value_segments(&old, &segments, &replacement)
+        }
+        .context("targeted Ktav edit")?
+    } else {
+        let mut map = ktav::ObjectMap::default();
+        map.insert(leaf.as_str().into(), replacement);
+        let object = ktav::Value::Object(map);
+        root.insert(section.as_str().into(), object.clone());
+        insert_value_segments(&old, &[section.as_str()], &object).context("targeted Ktav insert")?
+    };
     let _: crate::Config = ktav::from_str(&body).context("verify edited config")?;
-    let before = ktav::parse(&old).context("parse original AST")?;
     let after = ktav::parse(&body).context("parse updated AST")?;
     anyhow::ensure!(
-        without_path(before, &segments) == without_path(after, &segments),
+        expected == after,
         "targeted edit changed unrelated Ktav values"
     );
     write_atomic(path, &body)
@@ -49,21 +72,4 @@ impl crate::Config {
     pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<()> {
         write_setting(path, key, value)
     }
-}
-
-fn without_path(mut root: ktav::Value, path: &[String]) -> ktav::Value {
-    fn remove(value: &mut ktav::Value, path: &[String]) {
-        if path.is_empty() {
-            return;
-        }
-        if let ktav::Value::Object(map) = value {
-            if path.len() == 1 {
-                map.shift_remove(path[0].as_str());
-            } else if let Some(child) = map.get_mut(path[0].as_str()) {
-                remove(child, &path[1..]);
-            }
-        }
-    }
-    remove(&mut root, path);
-    root
 }

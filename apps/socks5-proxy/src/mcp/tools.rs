@@ -143,14 +143,14 @@ impl Tool {
             Self::UserSetPool => "Replace a hop pool for a proxy user.",
             Self::OnionList => "List onion services.",
             Self::OnionAdd => "Add an onion service.",
-            Self::OnionRemove => "Remove an onion service.",
+            Self::OnionRemove => "Request removal of an onion service; verify the result with the local CLI before relying on it.",
             Self::OnionChange => "Modify an onion service.",
-            Self::BridgeList => "List configured bridges.",
+            Self::BridgeList => "List configured bridge identifiers.",
             Self::BridgeAdd => "Add a bridge line.",
-            Self::BridgeRemove => "Remove a bridge line.",
+            Self::BridgeRemove => "Remove a configured bridge by its opaque id.",
             Self::ConfigSet => "Set a proxy configuration key.",
             Self::DnsOverridesSet => "Replace the DNS overrides.",
-            Self::McpSettingsSet => "Enable or disable the MCP management endpoint.",
+            Self::McpSettingsSet => "Disable the MCP management endpoint; accepts only enabled=false.",
         };
         let required: &[&str] = match self {
             Self::UserAdd | Self::UserSetPassword => &["name", "password"],
@@ -160,7 +160,8 @@ impl Tool {
             Self::UserSetPool => &["name", "hop", "values"],
             Self::OnionAdd | Self::OnionChange | Self::OnionRemove => &["nickname"],
             Self::BridgeList => &[],
-            Self::BridgeAdd | Self::BridgeRemove => &["line"],
+            Self::BridgeAdd => &["line"],
+            Self::BridgeRemove => &["id"],
             Self::ConfigSet => &["key", "value"],
             Self::DnsOverridesSet => &["overrides"],
             Self::McpSettingsSet => &["enabled"],
@@ -188,10 +189,11 @@ impl Tool {
             Self::OnionAdd | Self::OnionChange => {
                 json!({"nickname":{"type":"string"},"enabled":{"type":"boolean"},"ports":{"type":"array","items":{"type":"string"}},"circuit_hops":{"type":"integer"},"bridge_group":{"type":["string","null"]},"bridges":{"type":["integer","null"]}})
             }
-            Self::BridgeAdd | Self::BridgeRemove => json!({"line":{"type":"string"}}),
+            Self::BridgeAdd => json!({"line":{"type":"string"}}),
+            Self::BridgeRemove => json!({"id":{"type":"string"}}),
             Self::ConfigSet => json!({"key":{"type":"string"},"value":{}}),
             Self::DnsOverridesSet => json!({"overrides":{"type":"array"}}),
-            Self::McpSettingsSet => json!({"enabled":{"type":"boolean"}}),
+            Self::McpSettingsSet => json!({"enabled":{"enum":[false]}}),
             Self::LogTail | Self::LogSearch => {
                 return json!({"name":self.name(),"description":description,"inputSchema":logs::schema(matches!(self, Self::LogTail))})
             }
@@ -299,6 +301,7 @@ impl Tools {
         static MANAGE: Semaphore = Semaphore::const_new(1);
         let permit = MANAGE.try_acquire().map_err(|_| "Management worker busy")?;
         let path = self.config_path.clone();
+        let active_mcp = self.cfg.mcp.listen;
         let audit = Arc::clone(&self.audit);
         let actor = identity.kid().to_owned();
         let mut jobs = JoinSet::new();
@@ -310,7 +313,7 @@ impl Tools {
                     .record(&actor, tool.name(), "intent", "pending")
                     .map_err(|_| "Audit unavailable; configuration was not changed")?;
             }
-            let result = manage::run(&path, action, args);
+            let result = manage::run(&path, action, args, active_mcp);
             if mutation {
                 audit
                     .record(

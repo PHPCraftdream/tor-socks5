@@ -57,7 +57,7 @@ fn validate_setting(key: &str, v: &Value) -> Result<(), &'static str> {
             Ok(())
         }
         "dns.doh_enabled" | "dns.system_fallback" if v.is_boolean() => Ok(()),
-        "tor.circuit_hops" if v.as_u64().is_some_and(|n| (2..=4).contains(&n)) => Ok(()),
+        "tor.circuit_hops" if v.as_u64().is_some_and(|n| (2..=3).contains(&n)) => Ok(()),
         "warm_pool.enabled" if v == &Value::Bool(false) => Ok(()),
         "log.default"
             if v.as_str()
@@ -65,6 +65,7 @@ fn validate_setting(key: &str, v: &Value) -> Result<(), &'static str> {
         {
             Ok(())
         }
+        "log.ansi" if v.is_boolean() => Ok(()),
         _ => Err("Setting or value is not allowlisted"),
     }
 }
@@ -139,6 +140,13 @@ mod tests {
         assert!(validate_setting("log.default", &json!("debug")).is_err());
         assert!(validate_setting("log.default", &json!("off")).is_err());
         assert!(validate_setting("mcp.listen", &json!("0.0.0.0:1")).is_err());
+        assert!(validate_setting("tor.circuit_hops", &json!(2)).is_ok());
+        assert!(validate_setting("tor.circuit_hops", &json!(3)).is_ok());
+        assert!(validate_setting("tor.circuit_hops", &json!(4)).is_err());
+        assert!(validate_setting("tor.circuit_hops", &json!(1)).is_err());
+        assert!(validate_setting("log.ansi", &json!(false)).is_ok());
+        assert!(validate_setting("log.ansi", &json!(true)).is_ok());
+        assert!(validate_setting("log.ansi", &json!("yes")).is_err());
     }
     #[test]
     fn file_backed_actions_apply_and_invalid_attempt_leaves_file_unchanged() {

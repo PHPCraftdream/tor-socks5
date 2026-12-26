@@ -86,6 +86,10 @@ Every enrolled user can call `server_status`. Only admins can call `config_read`
 
 Authenticated admins can call the following mutation tools. These tools make **persisted changes that take effect after a restart**; they make no live/runtime claim about the running proxy. `config_read` and the startup-derived portions of `server_status` continue to describe startup settings, not these changes. A restart loads configuration from disk, so check the on-disk file and any required restart implications before relying on a change across restart. A bridge refresh may still occur naturally through the existing bridge-management path.
 
+Bridge identifiers are process-local strings; they are not stable across restarts, so list the pool again after a restart before removing. `bridge_remove` requires an encrypted connection, as before.
+
+User mutations (`user_add`, `user_remove`, `user_set_*`) are persisted and take effect after a restart, like the other tools in this lane. Onion *target* ports are checked against the active MCP listen port and any configured MCP port across address families (IPv4 and IPv6); matching target ports are refused.
+
 | Tool | Effect |
 |---|---|
 | `config_set` | Set a supported configuration value (persisted) |
@@ -99,17 +103,17 @@ Authenticated admins can call the following mutation tools. These tools make **p
 | `user_set_onion` | Set a user's onion-service access |
 | `user_set_clients` | Set a user's client limits |
 | `user_set_pool` | Set a user's pre/post proxy pool (encrypted connection required) |
-| `bridge_list` | Report only the count of configured bridges |
+| `bridge_list` | Report the count of configured bridges and their bridge-ID strings |
 | `bridge_add` | Add a bridge to the persisted pool (encrypted connection required) |
-| `bridge_remove` | Remove a bridge from the persisted pool (encrypted connection required) |
+| `bridge_remove` | Remove the bridge with the given `{id}` from the persisted pool (encrypted connection required) |
 | `onion_list` | List onion services |
 | `onion_add` | Add an onion service (persisted) |
-| `onion_remove` | Remove an onion service (persisted) |
+| `onion_remove` | Refused remotely. Stop the proxy, then run `tor-socks5 onion remove <nickname> --yes` locally |
 | `onion_change` | Change an onion service (persisted) |
 
-`config_set` accepts an exact `{"key": ..., "value": ...}` pair, and the key's existing leaf must already be present in the on-disk configuration. Supported keys: `security.block_onion` (only `true`), `conn_health.enabled` (boolean), `conn_health.interval_secs` (integer 5–86400), `dns.doh_enabled` (boolean), `dns.system_fallback` (boolean), `tor.circuit_hops` (integer 2–4), `warm_pool.enabled` (only `false`), and `log.default` (`info`, `warn` or `error`).
+`config_set` accepts an exact `{"key": ..., "value": ...}` pair. If the key's leaf or its containing section is absent from the on-disk configuration, it is inserted. Supported keys: `security.block_onion` (only `true`), `conn_health.enabled` (boolean), `conn_health.interval_secs` (integer 5–86400), `dns.doh_enabled` (boolean), `dns.system_fallback` (boolean), `tor.circuit_hops` (integer 2–3), `warm_pool.enabled` (only `false`), `log.default` (`info`, `warn` or `error`), and `log.ansi` (boolean).
 
-Onion-service targets added through the admin interface are literal loopback addresses, so a trusted admin can publish services pointing back into the local machine; the corresponding keys remain local. Other MCP fields, including `mcp.allow_non_loopback`, are also local-only.
+Onion-service targets added through the admin interface are literal loopback addresses, so a trusted admin can publish services pointing back into the local machine; the corresponding keys remain local. Onion *target* ports are checked against the active MCP listen port and any configured MCP port — including a wildcard port — and refused on match; other proxy bind ports are not considered. Other MCP fields, including `mcp.allow_non_loopback`, are also local-only.
 
 This is distinct from the existing, separately authenticated native credential-administration workflow; that workflow is unchanged.
 

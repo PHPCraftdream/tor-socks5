@@ -109,6 +109,7 @@ pub(super) fn run(
     path: &std::path::Path,
     action: Action,
     args: serde_json::Value,
+    active_mcp: std::net::SocketAddr,
 ) -> Result<serde_json::Value, &'static str> {
     match action {
         Action::UserList
@@ -120,7 +121,7 @@ pub(super) fn run(
         | Action::UserSetClients
         | Action::UserSetPool => users::run(path, action, args),
         Action::OnionList | Action::OnionAdd | Action::OnionRemove | Action::OnionChange => {
-            onion::run(path, action, args)
+            onion::run(path, action, args, active_mcp)
         }
         Action::BridgeList | Action::BridgeAdd | Action::BridgeRemove => {
             bridges::run(path, action, args)

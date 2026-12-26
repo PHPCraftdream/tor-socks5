@@ -11,7 +11,12 @@ use serde_json::{json, Map, Value};
 use super::Action;
 use crate::config::{Config, OnionServiceEntry, OnionServicePort};
 
-pub(super) fn run(path: &Path, action: Action, args: Value) -> Result<Value, &'static str> {
+pub(super) fn run(
+    path: &Path,
+    action: Action,
+    args: Value,
+    active_mcp: SocketAddr,
+) -> Result<Value, &'static str> {
     let fields = args.as_object().ok_or("Expected object arguments")?;
     match action {
         Action::OnionList => {
@@ -30,17 +35,11 @@ pub(super) fn run(path: &Path, action: Action, args: Value) -> Result<Value, &'s
         }
         Action::OnionRemove => {
             exact(fields, &["nickname"])?;
-            let nickname = nickname(fields)?;
-            Config::update_onion_services(path, |services| {
-                let index = services
-                    .iter()
-                    .position(|s| s.nickname == nickname)
-                    .ok_or_else(|| anyhow::anyhow!("not found"))?;
-                services.remove(index);
-                Ok(())
-            })
-            .map_err(|_| "Unable to remove onion service")?;
-            Ok(json!({"restart_required": true}))
+            // MCP-initiated deletion is refused: a live runtime can recreate
+            // the identity key, so removal must be performed by the local CLI
+            // (`onion remove <nickname> --yes`) while the service is stopped,
+            // which is the authoritative cleanup path.
+            Err("refused: stop the service, then run onion remove with --yes locally")
         }
         Action::OnionAdd => {
             exact(
@@ -56,7 +55,8 @@ pub(super) fn run(path: &Path, action: Action, args: Value) -> Result<Value, &'s
             )?;
             let nickname = nickname(fields)?;
             let enabled = optional_bool(fields, "enabled")?.unwrap_or(true);
-            let ports = parse_ports(fields.get("ports"))?.unwrap_or_default();
+            let forbidden = forbidden_ports(path, active_mcp)?;
+            let ports = parse_ports(fields.get("ports"), &forbidden)?.unwrap_or_default();
             let circuit_hops = optional_hops(fields)?.unwrap_or(4);
             let (bridge_group, bridges) = parse_group(fields)?;
             Config::update_onion_services(path, |services| {
@@ -97,7 +97,8 @@ pub(super) fn run(path: &Path, action: Action, args: Value) -> Result<Value, &'s
                 return Err("Empty patch");
             }
             let enabled = optional_bool(fields, "enabled")?;
-            let ports = parse_ports(fields.get("ports"))?;
+            let forbidden = forbidden_ports(path, active_mcp)?;
+            let ports = parse_ports(fields.get("ports"), &forbidden)?;
             let hops = optional_hops(fields)?;
             let group = if fields.contains_key("bridge_group") {
                 Some(optional_group(fields.get("bridge_group"))?)
@@ -113,8 +114,22 @@ pub(super) fn run(path: &Path, action: Action, args: Value) -> Result<Value, &'s
                 let service = services.iter_mut().find(|s| s.nickname == nickname).ok_or_else(|| anyhow::anyhow!("not found"))?;
                 // Enabling an existing legacy/configured target must not bypass
                 // loopback validation. A supplied ports patch replaces it first.
-                if enabled == Some(true) && ports.is_none() && service.ports.iter().any(|port| !is_loopback_target(&port.target)) {
+                // Disabling a misconfigured service must stay possible: only
+                // enforce the collision check when we are not purely disabling.
+                let purely_disabling = enabled == Some(false) && ports.is_none();
+                let effective_ports = ports.as_deref().unwrap_or(&service.ports);
+                if enabled == Some(true)
+                    && ports.is_none()
+                    && service
+                        .ports
+                        .iter()
+                        .any(|port| !is_loopback_target(&port.target))
+                {
                     anyhow::bail!("replace non-loopback ports before enabling");
+                }
+                if !purely_disabling {
+                    validate_active_collision(effective_ports, &forbidden)
+                        .map_err(anyhow::Error::msg)?;
                 }
                 if let Some(value) = enabled { service.enabled = value; }
                 if let Some(value) = ports { service.ports = value; }
@@ -200,7 +215,10 @@ fn is_loopback_target(raw: &str) -> bool {
     raw.parse::<SocketAddr>()
         .is_ok_and(|target| target.ip().is_loopback())
 }
-fn parse_ports(value: Option<&Value>) -> Result<Option<Vec<OnionServicePort>>, &'static str> {
+fn parse_ports(
+    value: Option<&Value>,
+    forbidden: &[u16],
+) -> Result<Option<Vec<OnionServicePort>>, &'static str> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -221,7 +239,42 @@ fn parse_ports(value: Option<&Value>) -> Result<Option<Vec<OnionServicePort>>, &
             target: target.to_string(),
         });
     }
+    validate_active_collision(&ports, forbidden)?;
     Ok(Some(ports))
+}
+/// Ports a published onion target must never forward onto: the active MCP
+/// listener plus the MCP listener configured on disk. The disk config is read
+/// before the onion lock; a locally managed (loopback) configured port stays
+/// under local management and is protected from onion forwarding loops.
+fn forbidden_ports(path: &Path, active_mcp: SocketAddr) -> Result<Vec<u16>, &'static str> {
+    let mut forbidden = vec![active_mcp.port()];
+    if path.exists() {
+        let loaded = Config::load_with_override(Some(path))
+            .map_err(|_| "Unable to read MCP config for port validation")?;
+        forbidden.push(loaded.into_config().mcp.listen.port());
+    }
+    Ok(forbidden)
+}
+fn validate_active_collision(
+    ports: &[OnionServicePort],
+    forbidden: &[u16],
+) -> Result<(), &'static str> {
+    for port in ports {
+        // Literal IP sockets use their parsed port; hostname targets still
+        // carry a port after the final colon, which is extracted rather than
+        // silently skipped so a hostname cannot smuggle a forbidden port.
+        let target_port = match port.target.parse::<SocketAddr>() {
+            Ok(target) => Some(target.port()),
+            Err(_) => match port.target.rsplit_once(':') {
+                Some((_, raw)) => raw.parse::<u16>().ok(),
+                None => None,
+            },
+        };
+        if target_port.is_some_and(|target_port| forbidden.contains(&target_port)) {
+            return Err("Port target must not collide with the active MCP port");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -231,7 +284,7 @@ mod tests {
     use tempfile::tempdir;
 
     fn invoke(path: &Path, action: Action, args: Value) -> Result<Value, &'static str> {
-        run(path, action, args)
+        run(path, action, args, "127.0.0.1:8765".parse().unwrap())
     }
     fn assert_unchanged(path: &Path, action: Action, args: Value) {
         let before = std::fs::read(Config::onion_path(path)).unwrap();
@@ -325,7 +378,7 @@ mod tests {
         );
     }
     #[test]
-    fn remove_reloads_and_preserves_surviving_comment() {
+    fn remove_is_refused_without_touching_file() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.ktav");
         std::fs::write(
@@ -339,18 +392,98 @@ mod tests {
              ]\n",
         )
         .unwrap();
+        // Removal over MCP is a static refusal; the file must not change
+        // whether or not the nickname exists. Sparse-comment preservation is
+        // covered by the config-layer tests for the local CLI path.
+        let before = std::fs::read(Config::onion_path(&path)).unwrap();
+        let refused = invoke(&path, Action::OnionRemove, json!({"nickname":"two"})).unwrap_err();
+        assert!(refused.contains("--yes"), "{refused}");
+        assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
+        assert!(invoke(&path, Action::OnionRemove, json!({"nickname":"missing"})).is_err());
+        assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
+    }
+    #[test]
+    fn add_rejects_ports_colliding_with_active_listener() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        assert_unchanged(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web", "ports":["80=127.0.0.1:8765"]}),
+        );
+        assert_unchanged(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web", "ports":["80=[::1]:8765"]}),
+        );
+        assert_unchanged(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web", "ports":["80=0.0.0.0:8765"]}),
+        );
+    }
+    #[test]
+    fn add_rejects_targets_colliding_with_disk_configured_mcp_port() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        std::fs::write(
+            &path,
+            "mcp.listen: 0.0.0.0:9876\nmcp.allow_non_loopback: true\nmcp.encryption: true\n",
+        )
+        .unwrap();
+        // Seed the onion file through a legitimate add whose target does not
+        // collide with the configured MCP port.
         invoke(
             &path,
             Action::OnionAdd,
-            json!({"nickname":"one", "ports":["80=127.0.0.1:8080"]}),
+            json!({"nickname":"seed", "ports":["80=127.0.0.1:8080"]}),
         )
         .unwrap();
-        invoke(&path, Action::OnionRemove, json!({"nickname":"one"})).unwrap();
-        let stored = Config::read_onion_services(&path).unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].nickname, "two");
-        let saved = std::fs::read_to_string(Config::onion_path(&path)).unwrap();
-        assert!(saved.contains("## survivor note"), "{saved}");
-        assert_unchanged(&path, Action::OnionRemove, json!({"nickname":"missing"}));
+        let before = std::fs::read(Config::onion_path(&path)).unwrap();
+        // The configured MCP listen port is forbidden in addition to the
+        // active listener port.
+        let err = invoke(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web", "ports":["80=127.0.0.1:9876"]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("collide"), "{err}");
+        assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
+        // IPv4-mapped loopback carries the same port and must also be
+        // rejected, leaving the file untouched.
+        assert!(invoke(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web2", "ports":["80=[::ffff:127.0.0.1]:9876"]}),
+        )
+        .is_err());
+        assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
+    }
+    #[test]
+    fn active_mcp_port_collision_rejects_exact_and_wildcard() {
+        let forbidden = [8765u16];
+        let mk = |target: &str| OnionServicePort {
+            onion_port: 80,
+            target: target.to_string(),
+        };
+        // Exact active address on the active port is rejected.
+        assert!(validate_active_collision(&[mk("127.0.0.1:8765")], &forbidden).is_err());
+        // Cross-family loopback on the same port is rejected.
+        assert!(validate_active_collision(&[mk("[::1]:8765")], &forbidden).is_err());
+        // Wildcard/all-addresses on the same port is rejected.
+        assert!(validate_active_collision(&[mk("0.0.0.0:8765")], &forbidden).is_err());
+        // Hostname targets are not silently skipped: the trailing port is
+        // extracted and checked.
+        assert!(validate_active_collision(&[mk("example.invalid:8765")], &forbidden).is_err());
+        // Any other port, IP or hostname, is fine.
+        assert!(validate_active_collision(&[mk("[::1]:8080")], &forbidden).is_ok());
+        // A hostname target without any port component carries no forbidden
+        // socket and is left alone.
+        let legacy = OnionServicePort {
+            onion_port: 80,
+            target: "example.invalid".to_string(),
+        };
+        assert!(validate_active_collision(&[legacy], &forbidden).is_ok());
     }
 }
