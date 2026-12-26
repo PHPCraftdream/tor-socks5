@@ -110,6 +110,39 @@ fn disabled_tcp_threshold_preserves_saturated_count_but_allows_circuit_pruning()
 }
 
 #[test]
+fn proven_threshold_crossings_still_report_dead_and_require_fresh_health() {
+    let mut s = empty();
+    let now = OffsetDateTime::from_unix_timestamp(2_000_000).unwrap();
+    let tcp = bridge(OBFS4_A);
+    let circuit = bridge(OBFS4_B);
+    let plain = bridge(OBFS4_C);
+    let probed = [tcp.clone(), circuit.clone(), plain.clone()];
+    for b in &probed {
+        s.record_at(b.clone(), Duration::ZERO, now);
+    }
+    s.note_channel_success_at(&tcp, now);
+    s.note_circuit_verified_at(&circuit, now);
+    assert!(s.note_circuit_failure_at(&circuit, now, Duration::ZERO));
+    let alive = [(circuit.clone(), Duration::ZERO)];
+    let dead = s.note_probe_round(&probed, &alive, now + HOUR, HOUR, 1, 1);
+    assert_eq!(dead.len(), probed.len());
+    assert!(probed.iter().all(|b| dead.contains(b)));
+    assert!(s.is_empty());
+    assert!(s.healthiest_bridges(3).is_empty());
+    assert!(s.channel_proven_bridges(3).is_empty());
+    assert!(s.has_confirmation_history(&tcp));
+    assert!(s.has_confirmation_history(&circuit));
+    assert!(!s.has_confirmation_history(&plain));
+    assert!(!s.is_retired(&circuit));
+
+    s.record_at(circuit.clone(), Duration::ZERO, now + HOUR + HOUR);
+    assert_eq!(s.circuit_fails(&circuit), 0);
+    assert_eq!(s.verified_count(&circuit), 0);
+    assert!(s.has_confirmation_history(&circuit));
+    assert_eq!(s.healthiest_bridges(3), [circuit]);
+}
+
+#[test]
 fn note_probe_round_prunes_after_max_fails() {
     let mut s = empty();
     let b = bridge(OBFS4_A);

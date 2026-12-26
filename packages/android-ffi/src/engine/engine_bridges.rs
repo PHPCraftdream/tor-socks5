@@ -402,9 +402,8 @@ pub(super) enum ColdStartRescue {
 /// Fetches the configured collateral-freedom sources directly (no Tor,
 /// hostnames resolved through `bridge-probe`'s DoH pool -- see
 /// `bridge_fetcher::fetch_all_direct`), persists source attribution the same
-/// way the watchdog's own auto-fetch does, records anything found so Kotlin
-/// can persist it into the user's saved bridge list, and re-probes the
-/// result before handing it back. Returns an empty `Alive` set (not an
+/// way the watchdog's own auto-fetch does, and queues only strict-probe
+/// successes for Kotlin to save. Returns an empty `Alive` set (not an
 /// error) when `auto_fetch` is disabled, no sources are configured, or the
 /// rescue fetch itself turns up nothing reachable -- the caller already
 /// knows how to fail on an empty set.
@@ -463,12 +462,13 @@ pub(super) async fn cold_start_rescue_fetch(
     if unique.is_empty() {
         return ColdStartRescue::Alive(Vec::new());
     }
-    record_auto_fetched_bridges(unique.clone());
-
     let mut round = tokio::select! {
         biased;
         _ = stop_rx.changed() => return ColdStartRescue::StopRequested,
-        round = bridge_probe::probe_public_round_with_policy(unique.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
+        round = probe_auto_fetched(unique.clone(), Duration::from_secs(5), bridge_health) => match round {
+            Some(round) => round,
+            None => return ColdStartRescue::Alive(Vec::new()),
+        },
     };
     persist_and_rank_probe_async(&unique, &mut round, bridge_health).await;
     ColdStartRescue::Alive(std::mem::take(&mut round.alive))
@@ -934,15 +934,39 @@ pub(crate) fn take_pruned_bridges() -> Vec<BridgeLine> {
 /// `Prefs.bridgesList`, only Kotlin does.
 pub(super) static AUTO_FETCHED_BRIDGES: OnceLock<Mutex<Vec<BridgeLine>>> = OnceLock::new();
 
-pub(super) fn record_auto_fetched_bridges(mut fetched: Vec<BridgeLine>) {
-    if fetched.is_empty() {
-        return;
+/// cancel-safe: a cancelled write may leave marks, but never queues candidates.
+pub(super) async fn probe_auto_fetched(
+    downloaded: Vec<BridgeLine>,
+    timeout: Duration,
+    health: &BridgeHealthContext,
+) -> Option<bridge_probe::ProbeRound> {
+    let round =
+        bridge_probe::probe_public_round_with_policy(downloaded, timeout, health.resolver_policy)
+            .await;
+    if let Err(error) = publish_round(&AUTO_FETCHED_BRIDGES, &round, health).await {
+        warn!(%error, "withholding downloads without bridge origins");
+        return None;
     }
-    AUTO_FETCHED_BRIDGES
+    Some(round)
+}
+
+pub(super) async fn publish_round(
+    queue: &OnceLock<Mutex<Vec<BridgeLine>>>,
+    round: &bridge_probe::ProbeRound,
+    health: &BridgeHealthContext,
+) -> Result<()> {
+    let live = round.alive.iter().map(|(b, _)| b.clone()).collect();
+    let saved =
+        mark_downloads(health.config_path.clone(), health.bridges_cfg.clone(), live).await?;
+    if saved.is_empty() {
+        return Ok(());
+    }
+    queue
         .get_or_init(|| Mutex::new(Vec::new()))
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .append(&mut fetched);
+        .extend(saved);
+    Ok(())
 }
 
 /// Drain and return every bridge auto-fetched since the last call. Called from the

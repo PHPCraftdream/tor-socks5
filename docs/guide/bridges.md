@@ -90,7 +90,7 @@ For WebTunnel, `addr=` overrides the `url=` host and port for dialing.
 The relay address can be a `2001:db8::/32` placeholder. Checks apply to the
 actual dial host, not the placeholder or TLS name.
 
-**Owner-configured `lines` and optional `<stem>.seeds` are trusted.** Private,
+**Unmarked `lines` and optional `<stem>.seeds` are trusted.** Private,
 loopback and CGNAT endpoints are allowed. Malformed WebTunnel dial plans and
 literal `2001:db8::/32` dial targets are still rejected.
 
@@ -206,8 +206,10 @@ complementary, not a replacement.
 **Refresh** parses only the first **5,000 physical lines per source** after
 applying the response size limit. The pool (`<stem>.candidates.log`) holds
 at most **5,000 distinct candidates**, excluding known working identities.
-If already full, it replaces at most **four** tail entries per refresh with
-fresh candidates placed at the front. Saved positions rotate through each
+If already full, it replaces at most **four** entries per refresh, scanning from
+the tail and placing fresh candidates at the front. Cross-process pins protect
+each drain batch from full-pool eviction through probing and promotion.
+Refresh skips pinned candidates, so it may replace fewer than four. Saved positions rotate through each
 transport's results. The transports alternate when both have candidates;
 either can use all four slots.
 
@@ -226,7 +228,9 @@ A pass is productive if at least one candidate qualifies for promotion:
 Only a **channel-confirmed** replacement can remove a stale obfs4 or WebTunnel
 variant from the config or candidate pool. It must match transport,
 relay address and a present fingerprint but differ in identity. Keep variants
-with any recorded channel success or verified circuit. TCP alone never replaces a twin.
+with any recorded channel success or verified circuit. After ordinary health
+eviction, `# confirmed-v1` comments preserve that protection without restoring
+health counters or ranking credit. TCP alone never replaces a twin.
 Cleanup requires recorded channel success for the replacement and a readable
 health store locked through the relevant write. If the lock is busy or the
 evidence is unavailable, skip twin deletion.
@@ -292,8 +296,21 @@ For **downloaded and pooled candidates**, the probe checks the **selected set
 of up to three IPs** before dialing, including cached or fallback results.
 One blocked IP rejects the whole set; the probe dials without resolving again.
 This check does not cover unselected records or independent transport lookups.
-After promotion into `lines`, later configured probes use the trusted policy;
-the candidate check does not pin DNS answers.
+Marked downloads keep this check on every configured probe after promotion.
+The check does not pin DNS answers for later transport connections.
+
+**Copy and back up `<stem>.bridges.downloaded` with the config.** It contains
+sensitive full bridge lines, matched by canonical identity. An absent file
+means a legacy or manual list: `lines` alone cannot recover old download marks.
+An unreadable or malformed file fails closed: configured probes stop and new
+downloads cannot be published. Marks are written before promotion and retained
+after removal. A failed write or cancelled handoff can leave a stale mark;
+re-adding that identity manually still triggers strict checks.
+
+On Android, cold-start rescue and the watchdog queue only new bridges that
+pass the strict probe and whose marks were saved. Explicit JNI refresh marks
+new identities before returning them but does **not** probe them. Neither path
+reclassifies existing manual duplicates.
 
 ## The `bridges fetch` command
 
@@ -331,6 +348,7 @@ candidates and promotes up to `--count`.
 
 - `<stem>.alive-bridges.log` — bridge health store (`fails`, `seen`, `ok`,
   latency).
+- `<stem>.bridges.downloaded` — sensitive full bridge lines marking downloaded identities.
 - `<stem>.candidates.log` — unverified candidate pool.
 - `arti-data/` — arti's pinned state + cache directory.
 - `<stem>.seeds` — optional file you supply, one bridge per line. For example,

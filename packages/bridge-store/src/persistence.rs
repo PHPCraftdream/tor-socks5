@@ -13,7 +13,7 @@ use bridge_probe::usable_for_tor;
 use time::format_description::well_known::Iso8601;
 use time::OffsetDateTime;
 
-use super::{BridgeStore, Entry};
+use super::{key_of, BridgeStore, Entry};
 
 /// Monotonic counter giving every save() call a unique temp-file name, even
 /// when saves run concurrently within one process.
@@ -245,11 +245,13 @@ impl BridgeStore {
                 return Ok(Self {
                     path,
                     entries: BTreeMap::new(),
+                    confirmation_history: BTreeMap::new(),
                 });
             }
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
         let mut entries = BTreeMap::new();
+        let mut confirmation_history = BTreeMap::new();
         let mut pending_meta: Option<Meta> = None;
 
         for row in bytes.split(|&b| b == b'\n') {
@@ -262,6 +264,14 @@ impl BridgeStore {
             };
             let line = raw.trim();
             if line.is_empty() {
+                continue;
+            }
+            if let Some(text) = line.strip_prefix("# confirmed-v1 ") {
+                if let Ok(bridge) = text.parse::<BridgeLine>() {
+                    if usable_for_tor(&bridge) {
+                        confirmation_history.insert(key_of(&bridge), bridge);
+                    }
+                }
                 continue;
             }
             if let Some(rest) = line.strip_prefix("# ") {
@@ -301,7 +311,11 @@ impl BridgeStore {
             }
         }
 
-        Ok(Self { path, entries })
+        Ok(Self {
+            path,
+            entries,
+            confirmation_history,
+        })
     }
 
     /// Serialise the store back to disk via a sibling temp file + rename.
@@ -328,6 +342,14 @@ impl BridgeStore {
         out.push('.');
         out.push('\n');
         out.push('\n');
+
+        // Standalone comments keep history out of health, including for
+        // legacy readers and when the same identity has a fresh probe row.
+        for bridge in self.confirmation_history.values() {
+            out.push_str("# confirmed-v1 ");
+            out.push_str(&bridge.to_string());
+            out.push('\n');
+        }
 
         // Healthy + most-recently-ok first.
         let mut sorted: Vec<&Entry> = self.entries.values().collect();

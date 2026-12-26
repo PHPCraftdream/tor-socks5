@@ -15,8 +15,26 @@ config removal. Later rounds can return them again. Set either threshold
 that rule independently. Ordinary circuit failures saturate below the retirement
 sentinel. Disabling pruning does not undo retirement.
 
+Ordinary eviction preserves prior channel or circuit confirmation as a
+`# confirmed-v1 <bridge line>` comment. `has_confirmation_history` uses it
+to protect that identity from stale-twin cleanup. It grants no health or
+ranking credit, even if a new probe creates a fresh health entry.
+
 Config removal is a caller decision: tor-socks5 skips the whole pruning edit
 if fewer than three distinct usable bridges would remain.
+
+## Downloaded bridges
+
+`DownloadedBridges` stores sensitive full bridge lines in `<stem>.bridges.downloaded`,
+separate from health. Copy and back it up with the config. Load it after reading
+the config snapshot. Absence means no marks (legacy/manual); the configured
+lines cannot reconstruct them. An unreadable or malformed file fails closed
+for probing and recording.
+
+Use `record_added` under the config lock before promotion or `record_candidates`
+before handoff. Marks persist after removal or a failed handoff, so the same
+canonical identity still gets public-only probes if re-added. This policy does
+not constrain independent transport lookups.
 
 ## Usage
 

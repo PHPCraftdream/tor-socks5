@@ -440,6 +440,15 @@ async fn drain_pool_with(
     let max_attempts = MAX_DRAIN_ATTEMPTS;
     let batch_size = max_attempts.min(pool.len());
     let mut batch = pool.take_transport(batch_size, cfg.bridges.preferred_transport());
+    // Install eviction pins under the pool lock, before starting any workers.
+    // Blocking writes retain their own reference if the drain is cancelled.
+    let pins = std::sync::Arc::new({
+        let path = pool_path.clone();
+        let selected = batch.clone();
+        crate::workers::run_fallible_blocking(move || CandidatePool::pin_batch(&path, &selected))
+            .await
+            .map_err(|e| anyhow::anyhow!("candidate pin task failed: {e}"))??
+    });
     let snapshot = batch.clone();
     shuffle(&mut batch);
 
@@ -577,7 +586,9 @@ async fn drain_pool_with(
         let config_path = config_path.to_path_buf();
         let for_config = promoted.clone();
         let verified = !channel_ok.is_empty();
+        let promotion_pins = pins.clone();
         crate::workers::run_fallible_blocking(move || {
+            let _pins = promotion_pins;
             promote_bridges_in_config(&config_path, &for_config, verified)
         })
         .await
@@ -614,6 +625,7 @@ async fn drain_pool_with(
             let pool_path = pool_path.clone();
             let config_path = config_path.to_path_buf();
             move || {
+                let _pins = pins;
                 // Only retire twins present before probing, never a concurrent
                 // refresh's new variant. TCP-only promotion proves no rotation.
                 let evidence = StaleTwins::new(&config_path, &channel_ok, verified);
@@ -719,7 +731,7 @@ impl<'a> StaleTwins<'a> {
                 twin |= self.store.channel_ok_count(new) > 0;
             }
         }
-        twin && self.store.channel_ok_count(old) == 0 && self.store.verified_count(old) == 0
+        twin && !self.store.has_confirmation_history(old)
     }
 }
 
@@ -767,6 +779,12 @@ fn promote_bridges_in_config(
     }
     let added = latest.bridges.lines.len() - retained;
     if added > 0 || retained != before {
+        bridge_store::DownloadedBridges::record_added(
+            path,
+            &_lock,
+            &latest.bridges.lines[retained..],
+        )
+        .context("publishing downloaded origins before bridge promotion")?;
         latest
             .write_bridges(path)
             .context("writing bridges file with promoted bridges")?;

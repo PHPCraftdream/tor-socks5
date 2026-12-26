@@ -46,8 +46,8 @@ impl BridgeStore {
     /// failures; an unreachable one bumps its `fails` counter at most once
     /// per `fail_window`. Any bridge whose `fails` reaches `max_fails`
     /// **or** whose `circuit_fails` reaches `max_circuit_fails` is returned
-    /// for config removal. Ordinary failures are evicted; permanent failures
-    /// remain as tombstones and may be returned again on later rounds.
+    /// for config removal. Ordinary health is evicted, preserving only prior
+    /// confirmation history. Permanent verdicts remain and may be reported again.
     /// A round with no responders may indicate a local outage
     /// and is ignored entirely. Each threshold independently disables its
     /// pruning rule at zero or `u32::MAX`, even for retired entries.
@@ -302,6 +302,18 @@ impl BridgeStore {
         }
     }
 
+    /// Whether this exact identity was ever channel-confirmed or verified.
+    /// Protects against twin cleanup, not evidence of current health.
+    #[must_use]
+    pub fn has_confirmation_history(&self, bridge: &BridgeLine) -> bool {
+        let key = key_of(bridge);
+        self.confirmation_history.contains_key(&key)
+            || self
+                .entries
+                .get(&key)
+                .is_some_and(|e| e.channel_ok_count > 0 || e.verified_count > 0)
+    }
+
     /// Report threshold crossings without forgetting permanent verdicts.
     fn prune(&mut self, max_fails: u32, max_circuit_fails: u32) -> Vec<BridgeLine> {
         let prune_tcp = !matches!(max_fails, 0 | u32::MAX);
@@ -310,14 +322,21 @@ impl BridgeStore {
             return Vec::new();
         }
         let mut dead = Vec::new();
-        self.entries.retain(|_, e| {
+        let history = &mut self.confirmation_history;
+        self.entries.retain(|key, e| {
             if (prune_tcp && e.fails >= max_fails)
                 || (prune_circuits && e.circuit_fails >= max_circuit_fails)
             {
                 dead.push(e.bridge.clone());
                 // Config pruning can be suppressed, and seeds can reintroduce
                 // the same identity even after a successful config edit.
-                return e.is_retired();
+                if e.is_retired() {
+                    return true;
+                }
+                if e.channel_ok_count > 0 || e.verified_count > 0 {
+                    history.insert(key.clone(), e.bridge.clone());
+                }
+                return false;
             }
             true
         });

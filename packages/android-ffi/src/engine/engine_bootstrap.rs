@@ -683,7 +683,13 @@ pub(super) async fn stall_watchdog(
                 let mut round = tokio::select! {
                     biased;
                     _ = reprobe_stop_rx.changed() => return,
-                    round = bridge_probe::probe_round_with_policy(reprobe_bridges.clone(), BRIDGE_REPROBE_TIMEOUT, reprobe_health.resolver_policy) => round,
+                    round = probe_configured(reprobe_bridges.clone(), BRIDGE_REPROBE_TIMEOUT, &reprobe_health) => match round {
+                        Ok(round) => round,
+                        Err(error) => {
+                            warn!(%error, "watchdog: skipping probe without bridge origins");
+                            return;
+                        }
+                    },
                 };
                 persist_and_rank_probe_async(&reprobe_bridges, &mut round, &reprobe_health).await;
                 let alive = std::mem::take(&mut round.alive);
@@ -742,7 +748,13 @@ pub(super) async fn stall_watchdog(
                         unique = unique.len(),
                         duplicates, "watchdog: bridge auto-fetch complete"
                     );
-                    record_auto_fetched_bridges(unique);
+                    if !unique.is_empty() {
+                        tokio::select! {
+                            biased;
+                            _ = reprobe_stop_rx.changed() => return,
+                            _ = probe_auto_fetched(unique, BRIDGE_REPROBE_TIMEOUT, &reprobe_health) => {}
+                        }
+                    }
                 }
             });
         }

@@ -512,7 +512,7 @@ async fn engine_async(
                 info!("received stop signal while probing bridges");
                 return Ok(());
             }
-            round = bridge_probe::probe_round_with_policy(active_probe_bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
+            round = probe_configured(active_probe_bridges.clone(), Duration::from_secs(5), &bridge_health) => round?,
         };
 
         persist_and_rank_probe_async(&active_probe_bridges, &mut round, &bridge_health).await;
@@ -534,7 +534,7 @@ async fn engine_async(
                     info!("received stop signal while probing bridge fallback pool");
                     return Ok(());
                 }
-                round = bridge_probe::probe_round_with_policy(settings.bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
+                round = probe_configured(settings.bridges.clone(), Duration::from_secs(5), &bridge_health) => round?,
             };
             persist_and_rank_probe_async(&settings.bridges, &mut round, &bridge_health).await;
             alive = std::mem::take(&mut round.alive);
@@ -803,6 +803,10 @@ mod bootstrap;
 mod bridges;
 #[path = "engine_egress.rs"]
 mod egress;
+
+#[path = "engine_origins.rs"]
+mod origins;
+pub(crate) use origins::{mark_downloads, probe_configured};
 
 use bootstrap::*;
 pub(crate) use bootstrap::{LIVE_PROBE_PORT, LIVE_PROBE_TARGET};

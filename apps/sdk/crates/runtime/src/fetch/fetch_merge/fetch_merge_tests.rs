@@ -587,9 +587,50 @@ async fn drain_waits_for_a_concurrent_pool_transaction_and_both_effects_survive(
     );
 }
 
-/// TS17-08 regression, exactly as the review demands: a verified candidate
-/// whose config write fails must survive in the pool, and the next drain —
-/// with no new fetch — must return and promote it once the write works.
+#[tokio::test]
+async fn full_refresh_spares_tail_during_failed_promotion() {
+    use crate::test_seams::{arm_failure, ParkedGate, Site};
+    let (_dir, path, wt) = promotion_fixture();
+    let pool_path = CandidatePool::resolve_path(&path);
+    // Only the last row matches the drain transport, regardless of shuffle.
+    CandidatePool::transaction(&pool_path, |pool| {
+        let tail = pool.take(1);
+        let filler = (1..5000).map(|port| {
+            let mut row = bridge();
+            row.addr.set_port(port);
+            row
+        });
+        assert_eq!(pool.merge(filler.chain(tail), &HashSet::new()), 5000);
+    })
+    .unwrap();
+    arm_failure(Site::ConfigPromotion, &path);
+    let gate = ParkedGate::arm(Site::ConfigPromotion, &path);
+    let drain = tokio::spawn(async move {
+        drain_with(&path, 1, Some(&check(true)), &reachable_probe(), &aw()).await
+    });
+    let wait = gate.clone();
+    tokio::task::spawn_blocking(move || wait.wait_parked(HANG_GUARD))
+        .await
+        .unwrap();
+    let mut newcomer = bridge();
+    newcomer.addr.set_port(6000);
+    let row = newcomer.clone();
+    let tx = pool_path.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        CandidatePool::transaction(&tx, |p| p.merge([row], &HashSet::new()))
+    })
+    .await;
+    gate.release();
+    let err = drain.await.unwrap().unwrap_err();
+    assert!(format!("{err:#}").contains("injected config promotion failure"));
+    assert_eq!(result.unwrap().unwrap(), 1);
+    let rows = CandidatePool::load(pool_path).unwrap().into_bridges();
+    assert_eq!(rows.len(), 5000);
+    assert_eq!(rows.first(), Some(&newcomer));
+    assert_eq!(rows.last(), Some(&wt));
+}
+
+/// TS17-08: retry the retained candidate without another fetch.
 #[tokio::test]
 async fn failed_config_promotion_keeps_the_verified_candidate_pooled() {
     let (_dir, path, wt) = promotion_fixture();

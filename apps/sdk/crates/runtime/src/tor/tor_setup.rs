@@ -18,8 +18,11 @@ use crate::config::Config;
 pub(crate) use crate::pt::{extra_pt_protocols, resolve_pt_binary, PtBinary};
 #[cfg(any(test, feature = "test-seams"))]
 use crate::test_seams::Site;
-use bridge_store::BridgeStore;
+use bridge_store::{BridgeStore, DownloadedBridges};
 use persist_lock::{PathLock, CLI_LOCK_WAIT};
+
+#[path = "tor_setup/origin.rs"]
+mod origin;
 
 /// How long each bridge gets to complete a TCP handshake before we declare
 /// it unreachable for this startup. The probes run in parallel, so the
@@ -403,6 +406,7 @@ type MeasuredRound = (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>);
 
 /// Candidate sources shared by `probe_startup_round`'s fallback probes.
 struct RoundSources<'a> {
+    origins: &'a DownloadedBridges,
     store: Option<&'a BridgeStore>,
     cfg: &'a Config,
     config_path: &'a Path,
@@ -416,6 +420,7 @@ async fn probe_round_for_settings(
     allow_transport_and_seed_fallback: bool,
 ) -> Result<Option<MeasuredRound>> {
     let (parsed_bridges, store) = fresh_parsed_bridges(cfg, config_path).await?;
+    let origins = origin::load(config_path).await?;
     let preferred_bridges = preferred_transport_bridges(&parsed_bridges, cfg);
     let active_probe_bridges = select_active_probe_bridges(&preferred_bridges, config_path).await;
     let probing_all_preferred = active_probe_bridges.len() == preferred_bridges.len();
@@ -426,6 +431,7 @@ async fn probe_round_for_settings(
         probing_all_preferred,
         allow_transport_and_seed_fallback,
         &RoundSources {
+            origins: &origins,
             store: store.as_ref(),
             cfg,
             config_path,
@@ -500,7 +506,12 @@ async fn probe_startup_round(
             timeout_ms = BRIDGE_PROBE_TIMEOUT.as_millis() as u64,
             "probing active bridge pool for reachability"
         );
-        let (measured, alive) = probe_measured(active_probe_bridges.to_vec(), sources.cfg).await;
+        let (measured, alive) = probe_measured(
+            active_probe_bridges.to_vec(),
+            sources.cfg,
+            Some(sources.origins),
+        )
+        .await;
         probed.extend(measured);
         alive
     };
@@ -513,7 +524,8 @@ async fn probe_startup_round(
             count = pool.len(),
             "active bridge pool was unreachable; probing full preferred pool as fallback"
         );
-        let (measured, fallback_alive) = probe_measured(pool, sources.cfg).await;
+        let (measured, fallback_alive) =
+            probe_measured(pool, sources.cfg, Some(sources.origins)).await;
         probed.extend(measured);
         alive = fallback_alive;
     }
@@ -534,7 +546,8 @@ async fn probe_startup_round(
         if !fallback.is_empty() {
             attempted = true;
             warn!("no reachable WebTunnel bridges; probing obfs4 fallback");
-            let (measured, fallback_alive) = probe_measured(fallback, sources.cfg).await;
+            let (measured, fallback_alive) =
+                probe_measured(fallback, sources.cfg, Some(sources.origins)).await;
             probed.extend(measured);
             alive = fallback_alive;
         }
@@ -562,7 +575,7 @@ async fn probe_startup_round(
                 count = seeds.len(),
                 "no configured bridge is reachable — falling back to seed bridges (*.seeds)"
             );
-            let (measured, seed_alive) = probe_measured(seeds, sources.cfg).await;
+            let (measured, seed_alive) = probe_measured(seeds, sources.cfg, None).await;
             probed.extend(measured);
             alive = seed_alive;
         }
@@ -574,6 +587,7 @@ async fn probe_startup_round(
 pub(crate) async fn probe_measured(
     bridges: Vec<BridgeLine>,
     cfg: &Config,
+    origins: Option<&DownloadedBridges>,
 ) -> (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>) {
     #[cfg(test)]
     {
@@ -607,15 +621,7 @@ pub(crate) async fn probe_measured(
         FORBID_STARTUP_PROBE.try_with(|_| ()).is_err(),
         "unexpected app-owned bridge probe"
     );
-    let round = bridge_probe::probe_round_with_policy(
-        bridges.clone(),
-        BRIDGE_PROBE_TIMEOUT,
-        bridge_probe::ResolverPolicy {
-            doh_enabled: cfg.dns.doh_enabled,
-            system_fallback: cfg.dns.system_fallback,
-        },
-    )
-    .await;
+    let round = origin::probe(&bridges, origins, cfg).await;
     let measured = filter_measured(bridges, &round.unmeasured);
     (measured, round.alive)
 }

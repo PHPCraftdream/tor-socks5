@@ -215,7 +215,7 @@ async fn probe_forbidden_seam_intercepts_real_probe_entry() {
     FORBID_STARTUP_PROBE
         .scope(
             (),
-            crate::tor_setup::probe_measured(Vec::new(), &Config::default()),
+            crate::tor_setup::probe_measured(Vec::new(), &Config::default(), None),
         )
         .await;
 }

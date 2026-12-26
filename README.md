@@ -684,11 +684,13 @@ client. See [bridge groups](docs/guide/ops/onion-service.md#bridge-groups).
 
 ### The bridges file
 
-Owner-configured `lines` and the optional `<stem>.seeds` file are trusted:
+Unmarked `lines` and the optional `<stem>.seeds` file are trusted:
 private, loopback and CGNAT endpoints are allowed. Downloaded and pooled
 candidates face stricter checks on the dial target and every DNS answer selected
-for probing. These checks do not cover independent transport lookups or later
-configured probes after promotion. See the [bridge guide](docs/guide/bridges.md).
+for probing. Marked downloads keep these checks after promotion, but independent
+transport lookups are not covered. **Copy and back up `<stem>.bridges.downloaded`
+with the config**: it contains sensitive full bridge lines. A missing file is
+treated as a legacy list; lost marks cannot be inferred from `lines`. See the [bridge guide](docs/guide/bridges.md).
 
 `tor-socks5.bridges.ktav` holds the bridge pool. It is the **canonical complete reference** of
 that file (every key at its built-in default); the keys are top level — there is no `bridges.`
