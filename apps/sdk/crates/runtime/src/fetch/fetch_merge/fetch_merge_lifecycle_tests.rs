@@ -215,7 +215,7 @@ async fn prune_floor_keeps_proof_through_reload_and_twin_cleanup() {
         assert!(store.health_snapshot(b).is_none());
         assert!(!store.is_retired(b));
     }
-    assert_eq!(store.channel_proven_bridges(10), [new.clone()]);
+    assert_eq!(store.channel_proven_bridges(10), std::slice::from_ref(&new));
 
     // Fresh TCP observations restore eligibility without reviving channel
     // credit. Persist again so cleanup reads history alongside live rows.
@@ -227,7 +227,10 @@ async fn prune_floor_keeps_proof_through_reload_and_twin_cleanup() {
     store.save().unwrap();
     let reloaded = BridgeStore::load(resolved).unwrap();
     assert_eq!(reloaded.healthiest_among(&retry, 2).len(), 2);
-    assert_eq!(reloaded.channel_proven_bridges(10), [new.clone()]);
+    assert_eq!(
+        reloaded.channel_proven_bridges(10),
+        std::slice::from_ref(&new)
+    );
     for b in &retry {
         assert!(reloaded.has_confirmation_history(b));
         assert_eq!(reloaded.channel_ok_count(b), 0);

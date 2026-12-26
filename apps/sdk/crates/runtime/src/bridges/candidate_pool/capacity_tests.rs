@@ -84,7 +84,7 @@ fn full_failed_pool_advances_through_identical_refreshes_without_charging() {
     assert_eq!(loaded.cursor, [4, 0]);
     assert_eq!(loaded.bridges, pool.bridges);
     assert_eq!(loaded.keys, pool.keys);
-    for batch in fresh[4..].chunks_exact(4) {
+    for batch in fresh[4..].as_chunks::<4>().0 {
         let before = loaded.bridges.clone();
         assert_eq!(loaded.merge(fresh.iter().cloned(), &exclude), 4);
         assert_eq!(&loaded.bridges[..4], batch);
