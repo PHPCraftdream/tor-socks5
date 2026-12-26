@@ -159,6 +159,26 @@ Soft failover is disabled because aggregate statistics do not prove route
 ownership. Alternative account owners are not maintained by the global loop;
 automatic recovery for those owners is not implemented here.
 
+## Runtime and service behavior
+
+- The console CLI and the Windows service share one Tokio runtime with **32 worker threads**.
+- Retries are keyed to the SDK failure stage, not to the cause: every plain
+  `Bind`/`Startup` failure of the SDK server is retried up to **3 more times**
+  after 5, 10 and 20 seconds (35 s total backoff plus up to 199 ms of jitter
+  per delay), even when the cause is permanent — e.g. an empty listener list
+  or missing bridges. Config load/parse and SDK `Config`/`Runtime`/`Cleanup`
+  failures are never retried. The wait is interrupted by shutdown. This is a
+  startup retry, not automatic restart after a crash — whether a stopped
+  service is relaunched depends on the OS supervisor's policy.
+- On Windows, SCM **Stop** and **Shutdown** controls report `STOP_PENDING` before
+  cleanup begins; the 180-second wait hint is a hint to the SCM, not a deadline.
+- Fatal errors and panics of the Windows service are appended, best effort, to
+  `<config-stem>.service-diagnostic.log` (e.g. `tor-socks5.service-diagnostic.log`)
+  next to the config — protect the configuration directory and this file:
+  panic messages can contain sensitive data. For config-parse
+  failures only a fixed top-level message is written; parse details are withheld
+  because they can echo secrets.
+
 ## Build
 
 Requires Rust 1.92 or newer (edition 2021 for first-party crates).
