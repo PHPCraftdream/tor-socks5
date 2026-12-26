@@ -6,7 +6,10 @@
 //! with key-path error messages (the `listen`/`dns_server.overrides`
 //! pattern). proxy-config must not depend on tor-hsservice, so the nickname
 //! and address checks here are lightweight duplicates of the real rules
-//! (re-checked at service launch in the app crate).
+//! (re-checked at service launch in the app crate). Nickname duplicates are
+//! rejected case-insensitively (ASCII): on a case-preserving-but-insensitive
+//! file system (macOS, most Windows configurations) two names differing only
+//! in case share one keystore directory, and one key would overwrite the other.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -379,6 +382,7 @@ pub(super) fn validate_address(address: &str) -> Result<(), String> {
 fn validate_entries<E: serde::de::Error>(
     raw: Vec<OnionServiceEntryRaw>,
 ) -> Result<Vec<OnionServiceEntry>, E> {
+    // Preserve the exact-duplicate diagnostic while detecting ASCII aliases.
     let mut seen_nicknames = HashSet::new();
     let mut seen_addresses = HashSet::new();
     let mut entries = Vec::with_capacity(raw.len());
@@ -390,12 +394,22 @@ fn validate_entries<E: serde::de::Error>(
                 entry.nickname
             ))
         })?;
-        if !seen_nicknames.insert(entry.nickname.clone()) {
+        if seen_nicknames.contains(&entry.nickname) {
             return Err(E::custom(format!(
                 "services: duplicate nickname '{}'",
                 entry.nickname
             )));
         }
+        if seen_nicknames
+            .iter()
+            .any(|seen: &String| seen.eq_ignore_ascii_case(&entry.nickname))
+        {
+            return Err(E::custom(format!(
+                "services: nickname '{}' differs from an earlier entry only in case (one keystore directory on a case-insensitive file system)",
+                entry.nickname
+            )));
+        }
+        seen_nicknames.insert(entry.nickname.clone());
         if !matches!(entry.circuit_hops, 2..=4) {
             return Err(E::custom(format!(
                 "{path}.circuit_hops: circuit_hops must be 2, 3, or 4 (got {})",

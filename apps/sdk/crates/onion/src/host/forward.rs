@@ -5,10 +5,13 @@
 //! `tokio::io::duplex` and a real loopback echo listener, without arti.
 //!
 //! The copy is hand-rolled instead of `copy_bidirectional` so both halves
-//! share one activity clock: a connection with no traffic in either
-//! direction is torn down after [`FORWARD_IDLE_TIMEOUT`] (a hostile or
-//! wedged client must not hold a permit and two sockets forever), while
-//! active transfers run unbounded and half-close (FIN) still propagates.
+//! share one activity clock guarded by ONE pair-level timer: a connection
+//! with no traffic in either direction is torn down after
+//! [`FORWARD_IDLE_TIMEOUT`] (a hostile or wedged client must not hold a
+//! permit and two sockets forever), while active transfers run unbounded and
+//! half-close (FIN) still propagates. The clock advances after every read
+//! and every write — partial write progress included — because a peer that
+//! stopped reading wedges the write half; the pair timer is what ends it.
 
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,39 +51,22 @@ where
     // read/write in either direction — one shared activity clock.
     let last = Arc::new(AtomicU64::new(0));
     let start = tokio::time::Instant::now();
-    let (client_to_target, target_to_client) = tokio::join!(
-        copy_half(&mut client_read, &mut target_write, &last, start, idle),
-        copy_half(&mut target_read, &mut client_write, &last, start, idle),
-    );
-    client_to_target?;
-    target_to_client?;
-    Ok(())
-}
-
-/// Copy one direction, resetting the shared activity clock after every
-/// completed read and write. On EOF the peer's write half is shut down
-/// (half-close semantics); on a full idle period with no activity in either
-/// direction the half returns `TimedOut`.
-///
-/// The deadline is armed from a snapshot of `last` taken *before* the sleep:
-/// if the clock moved while sleeping, the timer re-arms instead of firing, so
-/// activity just before expiry can never be killed by a stale deadline.
-async fn copy_half<R, W>(
-    reader: &mut R,
-    writer: &mut W,
-    last: &AtomicU64,
-    start: tokio::time::Instant,
-    idle: Duration,
-) -> std::io::Result<()>
-where
-    R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
-{
-    let mut buf = vec![0u8; 8 * 1024];
+    // One pair-level idle deadline around BOTH halves: the loop polls the
+    // joined copy until it ends, and the timer observes the shared clock —
+    // any read or write (partial progress included) moves it and re-arms.
+    // On timeout the join future is dropped, tearing down the whole pair.
+    let pair = async {
+        tokio::try_join!(
+            copy_half(&mut client_read, &mut target_write, &last, start),
+            copy_half(&mut target_read, &mut client_write, &last, start),
+        )?;
+        Ok(())
+    };
+    tokio::pin!(pair);
     loop {
         let last_snapshot = last.load(Ordering::Relaxed);
         let deadline = start + Duration::from_millis(last_snapshot) + idle;
-        let read = tokio::select! {
+        tokio::select! {
             biased;
             // Timer first: once the deadline has fired, later-arriving data
             // (or a dropped peer) must not mask the idle timeout.
@@ -88,21 +74,66 @@ where
                 if last.load(Ordering::Relaxed) != last_snapshot {
                     continue; // activity happened while sleeping: re-arm
                 }
-                return Err(std::io::Error::new(
-                    ErrorKind::TimedOut,
-                    "onion service forwarding idle timeout",
-                ));
+                return Err(idle_timeout_error());
             }
-            read = reader.read(&mut buf) => read?,
-        };
+            result = &mut pair => return result,
+        }
+    }
+}
+
+/// The idle error the pair timer returns.
+fn idle_timeout_error() -> std::io::Error {
+    std::io::Error::new(ErrorKind::TimedOut, "onion service forwarding idle timeout")
+}
+
+/// Copy one direction with NO timer of its own; the pair-level deadline
+/// guards both halves. EOF propagates the half-close.
+async fn copy_half<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    last: &AtomicU64,
+    start: tokio::time::Instant,
+) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut buf = vec![0u8; 8 * 1024];
+    loop {
+        let read = reader.read(&mut buf).await?;
         if read == 0 {
             // EOF in this direction: propagate the half-close.
             return writer.shutdown().await;
         }
         last.store(elapsed_millis(start), Ordering::Relaxed);
-        writer.write_all(&buf[..read]).await?;
+        write_all_with_clock(writer, &buf[..read], last, start).await?;
         last.store(elapsed_millis(start), Ordering::Relaxed);
     }
+}
+
+/// Update the shared activity clock after every partial or complete write.
+async fn write_all_with_clock<W>(
+    writer: &mut W,
+    buf: &[u8],
+    last: &AtomicU64,
+    start: tokio::time::Instant,
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let mut sent = 0;
+    while sent < buf.len() {
+        let written = writer.write(&buf[sent..]).await?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::WriteZero,
+                "onion service forwarding: write half returned zero bytes",
+            ));
+        }
+        sent += written;
+        last.store(elapsed_millis(start), Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 fn elapsed_millis(start: tokio::time::Instant) -> u64 {
@@ -224,6 +255,79 @@ mod tests {
             .expect("join")
             .expect_err("the idle pair must fail");
         assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    /// Regression: a large response wedges forwarding until the pair idle
+    /// deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_write_half_times_out_the_whole_pair() {
+        let (mut client, client_to_fwd) = tokio::io::duplex(1);
+        let (fwd_to_server, mut server) = tokio::io::duplex(64);
+        let task = tokio::spawn(forward_with_idle_timeout(
+            client_to_fwd,
+            fwd_to_server,
+            TEST_IDLE,
+        ));
+
+        let answer = [7u8; 32];
+        tokio::time::timeout(TEST_IDLE, server.write_all(&answer))
+            .await
+            .expect("server write completes after its first byte is drained")
+            .expect("server write");
+        let mut first = [0u8; 1];
+        client.read_exact(&mut first).await.expect("first byte");
+        assert_eq!(first, [7]);
+
+        let timed_out = tokio::time::timeout(TEST_IDLE * 2, task)
+            .await
+            .expect("forwarding task should time out")
+            .expect("join");
+        assert_eq!(
+            timed_out.expect_err("idle pair must fail").kind(),
+            ErrorKind::TimedOut
+        );
+        drop(client);
+        drop(server);
+    }
+
+    /// Partial writes count as activity; periodic one-byte reads keep the
+    /// stalled pair alive, then silence lets the pair-level timeout fire.
+    #[tokio::test(start_paused = true)]
+    async fn partial_write_progress_resets_the_shared_clock() {
+        let (mut client, client_to_fwd) = tokio::io::duplex(1);
+        let (fwd_to_server, mut server) = tokio::io::duplex(64);
+        let task = tokio::spawn(forward_with_idle_timeout(
+            client_to_fwd,
+            fwd_to_server,
+            TEST_IDLE,
+        ));
+
+        let answer = [9u8; 32];
+        tokio::time::timeout(TEST_IDLE, server.write_all(&answer))
+            .await
+            .expect("server write completes after its first byte is drained")
+            .expect("server write");
+        let mut first = [0u8; 1];
+        client.read_exact(&mut first).await.expect("first byte");
+        assert_eq!(first, [9]);
+
+        for _ in 0..6 {
+            tokio::time::advance(TEST_IDLE / 3).await;
+            let mut byte = [0u8; 1];
+            client.read_exact(&mut byte).await.expect("drain one byte");
+            assert_eq!(byte, [9]);
+        }
+
+        let timed_out = tokio::time::timeout(TEST_IDLE * 2, task)
+            .await
+            .expect("forwarding task should time out")
+            .expect("join");
+        assert_eq!(
+            timed_out.expect_err("idle pair must fail").kind(),
+            ErrorKind::TimedOut
+        );
+        drop(client);
+        drop(server);
     }
 
     #[tokio::test(start_paused = true)]

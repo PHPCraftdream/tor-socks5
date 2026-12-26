@@ -592,7 +592,11 @@ Onion services live in their own file next to the main config, `tor-socks5.onion
 (`<stem>.onion.ktav`, like `tor-socks5.bridges.ktav`), and that file is the only source of the
 services. Each entry launches one service at startup and forwards its onion ports to local
 `host:port` targets: `ports: [ 80=127.0.0.1:8080 ]` publishes an onion address whose port 80
-reaches a local web server. `nickname` must match `A-Za-z0-9_-` (max 25 chars); `enabled`
+reaches a local web server. Hosting permits 32–256 forwarded streams per service, with 16 concurrent circuit handlers and 16
+streams per circuit; total forwarded streams are capped
+at 512 across all hosts in the process. At most 4 services start at once across hosts, and bridge
+group startup retries reset after 600 s reachable. See the [full onion-service guide](docs/guide/ops/onion-service.md)
+for limits and group retry windows. `nickname` must match `A-Za-z0-9_-` (max 25 chars); `enabled`
 defaults to `true`, so a service can be paused by setting it to `false`; an enabled service needs
 at least one port. The file also holds the service's identity:
 
@@ -658,12 +662,10 @@ vanity tables, security and diagnostics — is in
 `a-z 0-9 _ -` (at most 25 bytes) and `bridges` is 1 to 8 (default 2) and needs the group name; a
 wrong value is refused before any key is made or the file is touched.
 
-Setting `circuit_hops` (2..=4, default `4`) on a service shortens the server-side
-onion circuits — a latency-for-anonymity trade intended for censorship
-circumvention; all enabled services must use the same value. With `2`,
-introduction and rendezvous circuits are `[bridge, target]`; descriptor
-uploads keep three hops, because HsDirs reject posts from a bridge-adjacent
-circuit.
+Explicit shortening wins: `tor.circuit_hops: 2` on any Tor client, or `circuit_hops: 2` or `3` on an enabled service, disables vanguards client-wide with one startup warning (including settings inherited by bridge-group services). Hosting otherwise uses Auto Lite with normal `3`/`4` paths. Ordinary exit circuits remain three hops and are unchanged. These settings are restart-only.
+
+Legacy `onion_services` in the main config must be migrated with `tor-socks5 config migrate`; service identities are then carried into the process keystore at startup. Nickname matching is case-sensitive, and case-only aliases are rejected. Replacing or removing services also replaces or removes their keystore copies — in the process keystore and, for bridge-group services, in the group store (`arti-data/group-<name>/state/keystore`), including group directories left obsolete in the standard layout.
+
 
 ```ktav
 services: [
