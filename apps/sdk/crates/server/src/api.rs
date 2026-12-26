@@ -288,12 +288,11 @@ impl ServerBuilder {
     /// Choose the pluggable-transport executable policy for every Tor client
     /// this server builds (main client settings init, the restricted owner
     /// settings template, and the bridge producer manager). The default
-    /// [`PtBinary::Environment`] resolves the documented `TOR_PT_BINARY`
-    /// override, else the current process executable, which must itself
-    /// dispatch PT mode; embedding hosts without such a dispatch (e.g. a
-    /// cdylib) must pass [`PtBinary::Explicit`] pointing at their own
-    /// PT-capable binary. `fetch_bridges` is unaffected: it always uses the
-    /// `Environment` policy.
+    /// [`PtBinary::Environment`] uses a nonempty `TOR_PT_BINARY` override,
+    /// otherwise the current executable. The fallback is refused if
+    /// `TOR_PT_MANAGED_TRANSPORT_VER` is present. Hosts without PT dispatch
+    /// should use [`PtBinary::Explicit`] with a PT-capable helper.
+    /// Standalone `fetch_bridges` uses its own `FetchBridgesParams.pt_binary`.
     pub fn pt_binary(mut self, pt: PtBinary) -> Self {
         self.pt_binary = pt;
         self
