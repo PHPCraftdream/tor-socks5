@@ -6,6 +6,7 @@ use crate::config::Config;
 
 fn bridges(cfg: &Config) -> Value {
     json!({
+        "snapshot": "startup_config",
         "configured_lines": cfg.bridges.lines.len(),
         "sources": cfg.bridges.sources.len(),
         "use_seeds": cfg.bridges.use_seeds,
@@ -22,13 +23,14 @@ pub(super) fn status(
     // Stopping/stopped retain last-known addresses. Do not substitute configured
     // names or port zero, or deduplicate DNS sockets sharing an address.
     let (state, listeners, live) = match status {
-        ServerStatus::Starting => ("starting", &[][..], None),
+        ServerStatus::Starting => ("starting", &[][..], metrics),
         ServerStatus::Running { listen_addrs } => ("running", listen_addrs.as_slice(), metrics),
         ServerStatus::Stopping { listen_addrs } => ("stopping", listen_addrs.as_slice(), None),
         ServerStatus::Stopped { listen_addrs } => ("stopped", listen_addrs.as_slice(), None),
         _ => ("unknown", &[][..], None),
     };
-    let connections = live.map(|metrics| {
+    let running = live.filter(|_| matches!(status, ServerStatus::Running { .. }));
+    let connections = running.map(|metrics| {
         let counts = metrics.connections();
         json!({
             "pending": counts.pending,
@@ -55,7 +57,19 @@ pub(super) fn status(
         },
         None => json!({"state":"unavailable"}),
     };
+    let dns = match live {
+        Some(reader) if reader.dns_exited() => json!({"state":"exited", "listeners":[]}),
+        Some(reader) => match reader.dns_listeners() {
+            None => json!({"state":"disabled", "listeners":[]}),
+            Some(addresses) => json!({
+                "state": if addresses.is_empty() { "pending" } else { "listening" },
+                "listeners": addresses,
+            }),
+        },
+        None => json!({"state":"unavailable"}),
+    };
     json!({
+        "dns": dns,
         "state": state,
         "listeners": listeners,
         "tor_bootstrap": bootstrap,
@@ -66,6 +80,7 @@ pub(super) fn status(
 
 pub(super) fn config(cfg: &Config) -> Value {
     json!({
+        "snapshot": "startup_config",
         "listener_count": cfg.listen.len(),
         "mcp": {
             "enabled": cfg.mcp.enabled,
@@ -172,6 +187,8 @@ mod tests {
         );
         let public = status(&a, &ServerStatus::Starting, None);
         assert_eq!(public, status(&b, &ServerStatus::Starting, None));
+        assert_eq!(value["snapshot"], "startup_config");
+        assert_eq!(public["bridges"]["snapshot"], "startup_config");
         assert_eq!(public["bridges"]["configured_lines"], 1);
         assert_eq!(public["bridges"]["sources"], 1);
         for snapshot in [public, value] {

@@ -20,6 +20,8 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,6 +31,31 @@ use crate::file_lock;
 
 /// How often [`PathLock::acquire_bounded`] re-polls `try_lock`.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Default wait bound for [`PathLock::acquire`]. The holder
+/// is expected to be another live process mid-transaction, so a bounded wait
+/// is still applied: if the lock does not free up within this window the
+/// acquire fails with a clear busy error instead of hanging forever.
+const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(15);
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_ELAPSED: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn force_elapsed(d: Option<Duration>) {
+    FORCED_ELAPSED.with(|c| c.set(d));
+}
+
+fn effective_elapsed(since: Instant) -> Duration {
+    #[cfg(test)]
+    if let Some(d) = FORCED_ELAPSED.with(|c| c.get()) {
+        return d;
+    }
+    since.elapsed()
+}
 
 /// Wait bound for CLI-side store transactions. A healthy angel holds the
 /// lock only for the length of one publish; an angel stuck retrying a
@@ -64,21 +91,48 @@ impl PathLock {
                 fs::create_dir_all(dir).ok();
             }
         }
-        OpenOptions::new()
+        // Owner-only creation: lock files live forever and must not be
+        // writable by other local users. On reuse the mode is tightened so
+        // a lock file created earlier under a broad umask does not stay
+        // broad; a failed tightening is a real error.
+        #[cfg(unix)]
+        let file = {
+            let f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)?;
+            // mode() applies only at creation; enforce on reuse too.
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            f
+        };
+        #[cfg(not(unix))]
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&lock_path)
+            .open(&lock_path)?;
+        Ok(file)
     }
 
-    /// Acquire, blocking until the current holder is done. For the angel
-    /// writer: the holder is a live process mid-transaction and the mutation
-    /// must not be failed. Blocking — run it off the async runtime.
-    pub fn acquire(target: &Path) -> Result<Self> {
+    /// Acquire, blocking without any time bound via [`crate::file_lock::lock`]
+    /// (flock-based, so it works on Android where `std` locks fail silently).
+    /// Used by auth init, which must not lose an init transaction to a busy
+    /// sibling process.
+    pub fn acquire_unbounded(target: &Path) -> Result<Self> {
         let lock_path = Self::lock_path(target);
         let file = Self::open(target).with_context(|| format!("open {}", lock_path.display()))?;
         file_lock::lock(&file).with_context(|| format!("lock {}", lock_path.display()))?;
         Ok(Self { file })
+    }
+
+    /// Acquire with a bounded wait (15s): the holder is a live process
+    /// mid-transaction and normally frees the lock after one publish, but an
+    /// acquire that cannot succeed in time must fail with a clear error
+    /// instead of hanging — run it off the async runtime either way.
+    pub fn acquire(target: &Path) -> Result<Self> {
+        Self::acquire_bounded(target, DEFAULT_LOCK_WAIT)
     }
 
     /// Acquire, giving up after `wait` with an error naming the lock file.
@@ -87,7 +141,7 @@ impl PathLock {
     pub fn acquire_bounded(target: &Path, wait: Duration) -> Result<Self> {
         let lock_path = Self::lock_path(target);
         let file = Self::open(target).with_context(|| format!("open {}", lock_path.display()))?;
-        let deadline = Instant::now() + wait;
+        let started = Instant::now();
         loop {
             match file_lock::try_lock(&file) {
                 Ok(()) => return Ok(Self { file }),
@@ -96,11 +150,15 @@ impl PathLock {
                     return Err(e).with_context(|| format!("lock {}", lock_path.display()))
                 }
             }
-            if Instant::now() >= deadline {
-                return Err(anyhow::anyhow!(
-                    "{} is busy: another process holds the write lock (waited {wait:?})",
-                    lock_path.display()
-                ));
+            let elapsed = effective_elapsed(started);
+            if elapsed >= wait {
+                return Err(anyhow::Error::new(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "{} is busy: another process holds the write lock (waited {wait:?})",
+                        lock_path.display()
+                    ),
+                )));
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -163,6 +221,69 @@ mod tests {
             "a second handle must be excluded while the lock is held"
         );
         drop(first);
+        assert!(
+            PathLock::try_acquire(&target).expect("try").is_some(),
+            "the lock must be acquirable again after release"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The permanent `.lock` sibling is owner-only, both when
+    /// freshly created and when re-created by an earlier process under a
+    /// broad umask (tightened on the open handle).
+    #[cfg(unix)]
+    #[test]
+    fn lock_file_is_owner_only_on_create_and_reuse() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tmp_dir();
+        let target = dir.join("store.log");
+        {
+            let _lock = PathLock::acquire(&target).expect("acquire");
+            let mode = fs::metadata(PathLock::lock_path(&target))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "fresh .lock must be owner-only");
+        }
+        // Simulate a lock file left broad by an older binary/umask.
+        fs::set_permissions(
+            PathLock::lock_path(&target),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        {
+            let _lock = PathLock::acquire(&target).expect("re-acquire");
+            let mode = fs::metadata(PathLock::lock_path(&target))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "reused .lock must be tightened");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A bounded acquire that exhausts its wait budget must fail with a
+    /// `WouldBlock` io error naming the wait duration.
+    #[test]
+    fn bounded_acquire_fails_with_would_block_after_wait_budget() {
+        let dir = tmp_dir();
+        let target = dir.join("store.log");
+        let held = PathLock::acquire(&target).expect("first acquire");
+        force_elapsed(Some(Duration::MAX));
+        let error = PathLock::acquire(&target).err().unwrap();
+        force_elapsed(None);
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(
+            error.to_string().contains("waited 15s"),
+            "unexpected error message: {error}"
+        );
+        drop(held);
         assert!(
             PathLock::try_acquire(&target).expect("try").is_some(),
             "the lock must be acquirable again after release"

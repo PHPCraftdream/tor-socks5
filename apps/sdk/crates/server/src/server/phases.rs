@@ -23,7 +23,7 @@ use crate::startup::{
     ensure_bridges_file, validate_pre_compatibility, warn_enabled_onion_services_with_upstream,
 };
 use tor_socks5_runtime::arti_observability::ObservationSink;
-use tor_socks5_runtime::conn_health::ConnHealthCounters;
+
 use tor_socks5_runtime::pt::PtBinary;
 use tor_socks5_runtime::tor_watchdog::TorHandle;
 
@@ -37,6 +37,9 @@ pub(super) struct RunContext<'a> {
     pub(super) producer_guard: Option<super::producers::RunGuard>,
     pub(super) egress: Option<super::Egress>,
     pub(super) binding: Option<super::binding::BoundListeners>,
+    pub(super) metrics: Option<crate::ServerMetrics>,
+    pub(super) dns_tx: Option<tokio::sync::watch::Sender<Vec<std::net::SocketAddr>>>,
+    pub(super) dns_rx: tokio::sync::watch::Receiver<Vec<std::net::SocketAddr>>,
     pub(super) actual_addresses: Vec<std::net::SocketAddr>,
     pub(super) auth_state: Option<Arc<AuthState>>,
     pub(super) owner_template: Option<anyhow::Result<arti_wrapper::Settings>>,
@@ -289,7 +292,11 @@ pub(super) async fn phase_bootstrap(
         .store(true, std::sync::atomic::Ordering::Release);
     super::global_init::init_store_writer(&ctx.config_path, ctx.hooks.as_deref());
 
-    let init = super::global_init::GlobalInit::start(settings.clone(), ctx.hooks.as_deref())?;
+    let init = super::global_init::GlobalInit::start(
+        settings.clone(),
+        ctx.hooks.as_deref(),
+        ctx.metrics.clone().expect("metrics initialized"),
+    )?;
     let _init_guard = super::global_init::InitGuard(init.clone());
     let Some(tor) = super::global_init::wait_startup(
         &mut ctx.shutdown,
@@ -321,6 +328,10 @@ pub(super) async fn phase_bootstrap(
     // both without re-distribution. Cheap to clone (one
     // `Arc<RwLock<_>>` + two atomics).
     let handle = TorHandle::new_with_settings(tor, &settings);
+    ctx.metrics
+        .as_ref()
+        .expect("metrics initialized")
+        .observe(&handle);
 
     let template = if settings.pre_endpoint.is_some() {
         Ok(settings.clone())
@@ -434,8 +445,7 @@ pub(super) async fn phase_launch_producers(
 }
 
 /// Phase 5: start the optional DNS-over-Tor listener and wait for its startup
-/// readiness when the policy demands it. Extends `actual_addresses` with the
-/// DNS listener addresses.
+/// readiness when the policy demands it. DNS snapshots stay separate from SOCKS addresses.
 pub(super) async fn phase_dns(
     ctx: &mut RunContext<'_>,
     producer_owner: &Arc<super::producers::ProducerTasks>,
@@ -476,6 +486,7 @@ pub(super) async fn phase_dns(
         }
         crate::api::DnsStartupPolicy::Background => (None, None),
     };
+    let dns_tx = ctx.dns_tx.take().expect("one DNS producer");
     producer_owner.add(tokio::spawn(async move {
         // The inner per-call clone makes the future 'static: the closure
         // owns its handle, and `tunnel()` snapshots the current slot so a
@@ -484,35 +495,19 @@ pub(super) async fn phase_dns(
             let handle = producer_handle.clone();
             async move { handle.tunnel().await }
         };
-        let result = match dns_ready_tx {
-            Some(ready) => {
-                dns_server::server::run_with_client_access_and_ready(
-                    &dns_listen,
-                    tunnel,
-                    cache,
-                    pool,
-                    overrides,
-                    cache_path,
-                    dns_token,
-                    dns_client_access,
-                    ready,
-                )
-                .await
-            }
-            None => {
-                dns_server::server::run_with_client_access(
-                    &dns_listen,
-                    tunnel,
-                    cache,
-                    pool,
-                    overrides,
-                    cache_path,
-                    dns_token,
-                    dns_client_access,
-                )
-                .await
-            }
-        };
+        let result = dns_server::server::run_with_listener_updates(
+            &dns_listen,
+            tunnel,
+            cache,
+            pool,
+            overrides,
+            cache_path,
+            dns_token,
+            dns_client_access,
+            dns_ready_tx,
+            Some(dns_tx),
+        )
+        .await;
         if let Err(error) = result {
             error!(%error, "dns server exited");
         }
@@ -528,9 +523,8 @@ pub(super) async fn phase_dns(
                 bail!("server startup cancelled");
             }
         };
-        let dns_addresses = result
+        let _addresses = result
             .map_err(|_| anyhow!("DNS listener exited before reporting startup readiness"))??;
-        ctx.actual_addresses.extend(dns_addresses);
     }
     Ok(())
 }
@@ -550,7 +544,11 @@ pub(super) async fn phase_serve(
     // structured log line per interval. Pure observation — wired for both
     // the Tor and upstream egress paths alike. Enabled by default (unlike
     // `warm_pool`), since it changes nothing about live traffic.
-    let conn_health = ConnHealthCounters::default();
+    let conn_health = ctx
+        .metrics
+        .as_ref()
+        .expect("metrics initialized")
+        .counters();
     producer_owner.add(tokio::spawn(
         tor_socks5_runtime::conn_health::run_conn_health_logger(
             conn_health.clone(),
@@ -583,11 +581,6 @@ pub(super) async fn phase_serve(
         super::MAX_CONCURRENT_CONNECTIONS,
     ));
     // Shared across all listeners so log-correlation conn_ids stay unique.
-    let tor = match ctx.egress.as_ref().expect("egress set") {
-        super::Egress::Tor(egress) => Some(&egress.handle),
-        super::Egress::Upstream(_) => None,
-    };
-    let metrics = crate::api::ServerMetrics::new(conn_health.clone(), tor);
     let tracking = super::handlers::ConnectionTracking {
         conn_health,
         next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
@@ -616,15 +609,29 @@ pub(super) async fn phase_serve(
 
     (ctx.set_stage)(crate::api::ServerStage::Runtime);
     super::global_init::server_ready(ctx.hooks.as_deref());
-    (ctx.on_ready)(crate::api::Ready(
-        ctx.actual_addresses.clone(),
-        metrics.clone(),
-    ));
+    let mut watch_dns = ctx.cfg.dns_server.enabled;
+    let mut dns = ctx.dns_rx.borrow_and_update().clone();
+    if ctx.dns_rx.has_changed().is_err() {
+        watch_dns = false;
+        dns.clear();
+    }
+    let listeners = |socks: &[std::net::SocketAddr], dns: &[std::net::SocketAddr]| {
+        crate::api::Ready::Listening([socks, dns].concat())
+    };
+    (ctx.on_ready)(listeners(&ctx.actual_addresses, &dns));
     loop {
         let mut shutdown = ctx.shutdown.as_mut();
         tokio::select! {
             biased;
             () = &mut shutdown => break,
+            changed = ctx.dns_rx.changed(), if watch_dns => {
+                watch_dns = changed.is_ok();
+                let latest = if watch_dns { ctx.dns_rx.borrow_and_update().clone() } else { Vec::new() };
+                if latest != dns {
+                    dns = latest;
+                    (ctx.on_ready)(listeners(&ctx.actual_addresses, &dns));
+                }
+            }
             _ = handler_reap.tick() => handlers.reap().await,
             _ = accept_loops.next(), if !accept_loops.is_empty() => {
                 ctx.accept_loop_exited = true;
@@ -637,7 +644,7 @@ pub(super) async fn phase_serve(
                     if let Ok(local_addr) = listener.local_addr() {
                         if !ctx.actual_addresses.contains(&local_addr) {
                             ctx.actual_addresses.push(local_addr);
-                            (ctx.on_ready)(crate::api::Ready(ctx.actual_addresses.clone(), metrics.clone()));
+                            (ctx.on_ready)(listeners(&ctx.actual_addresses, &dns));
                         }
                     }
                     accept_loops.push(super::accept_loop_future(

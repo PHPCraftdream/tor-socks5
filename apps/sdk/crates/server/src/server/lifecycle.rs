@@ -247,7 +247,11 @@ mod tests {
             move |stage| {
                 stage_tx.send_replace(stage);
             },
-            move |_| ready_callback.store(true, Ordering::Release),
+            move |event| {
+                if matches!(event, crate::api::Ready::Listening(_)) {
+                    ready_callback.store(true, Ordering::Release)
+                }
+            },
             writer_started,
         )
         .await;
@@ -307,10 +311,19 @@ mod tests {
         *CLEANUP_FAILED_RUN_STARTED
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(cleanup_tx);
+        let metrics = builder.subscribe_metrics();
+        let status = builder.subscribe();
         let mut start = Box::pin(builder.start());
         tokio::select! {
             entered = entered_rx => entered.expect("startup stage entered"),
             result = &mut start => panic!("startup unexpectedly completed before its gate: {}", match result { Ok(_) => "Ok(handle)".to_owned(), Err(error) => format!("Err({error})") }),
+        }
+        if park_global {
+            assert!(matches!(*status.borrow(), crate::ServerStatus::Starting));
+            let reader = metrics.borrow().clone().expect("startup reader");
+            let (ready, progress) = reader.bootstrap().expect("parked Arti client");
+            assert!(!ready);
+            assert!((0.0..=1.0).contains(&progress));
         }
         parent.cancel();
         cleanup_rx.await.expect("failed-run cleanup must start");

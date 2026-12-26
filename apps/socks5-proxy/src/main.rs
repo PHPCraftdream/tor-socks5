@@ -29,6 +29,16 @@ use tracing::info;
 use crate::cli::{Cli, Command};
 use crate::users_cli::RpasswordPrompt;
 
+/// Pin 32 worker threads so the console's arti work never starves other tasks
+/// (bridge-descriptor fetches were observed to hang on small default pools).
+pub(crate) fn build_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(32)
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")
+}
+
 fn main() -> Result<ExitCode> {
     // Ask the console host to interpret ANSI/VT escape sequences. Windows
     // Terminal already does this on its own pty layer, but classic conhost
@@ -47,10 +57,15 @@ fn main() -> Result<ExitCode> {
     // hand control to the SCM dispatcher *before* building a Tokio
     // runtime or parsing clap (the marker is not a valid CLI arg). The
     // dispatcher blocks this thread and runs the proxy under SCM control.
+    //
+    // The panic hook goes in BEFORE the dispatcher: from here on there is
+    // no console, so any panic must be persisted to the service diagnostic
+    // file or it is lost (the SCM only ever sees the final exit code).
     #[cfg(windows)]
     {
         let marker = std::ffi::OsString::from(service::WINDOWS_SERVICE_RUN_ARG);
         if std::env::args_os().any(|a| a == marker) {
+            service::windows_runtime::install_panic_hook();
             return service::windows_runtime::dispatch().map(|()| ExitCode::SUCCESS);
         }
     }
@@ -111,27 +126,7 @@ fn main() -> Result<ExitCode> {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        // Pin a generous worker-thread count. arti's circuit manager can churn
-        // hard (many concurrent failed circuit-build attempts over flaky
-        // bridges); if the default pool (= CPU count) is small, those tasks can
-        // monopolise every worker and starve other arti tasks — notably the
-        // bridge-descriptor fetch, which was observed to hang for minutes with
-        // its own 30s timeout never even firing (a tell-tale sign the future
-        // was never being polled). A larger pool keeps workers available so
-        // those tasks make progress and their timeouts actually arm.
-        //
-        // Raised 16 -> 32, confirmed by A/B burst-testing (a synthetic
-        // Telegram-style flood of dozens of simultaneous SOCKS5 connects):
-        // at 16 workers every guard was repeatedly driven to "unsuitable to
-        // purpose" (dir_info_missing) — 61 occurrences in one burst, even
-        // with a 22-bridge pool — reproducing the original bootstrap-time
-        // starvation bug at a larger, sustained scale. At 32 workers, the
-        // identical burst produced zero such occurrences.
-        .worker_threads(32)
-        .enable_all()
-        .build()
-        .context("building Tokio runtime")?;
+    let rt = crate::build_runtime()?;
     rt.block_on(async_main(cli))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -224,4 +219,14 @@ async fn async_main(cli: Cli) -> Result<()> {
         shutdown,
     )
     .await
+}
+
+#[cfg(test)]
+mod runtime_factory_tests {
+    use super::build_runtime;
+
+    #[test]
+    fn runtime_has_32_workers() {
+        assert_eq!(build_runtime().unwrap().metrics().num_workers(), 32);
+    }
 }

@@ -78,8 +78,13 @@ tor-socks5 mcp user-revoke --config "$admin" --kid "$reader_kid"
 
 Every enrolled user can call `server_status`. Only admins can call `config_read` (redacted), `log_tail` and `log_search`. Set `log.output: file` and a nonempty `log.file` for logs. Only the current proxy log is read, never rotated files or caller-selected paths.
 
-- Tail returns timestamps, levels and fixed event summaries or `[redacted]`. Search matches only allowed summaries, never raw fields or unknown messages. Supply exactly one case-insensitive `text` or `regex` (1–256 UTF-8 bytes), e.g. `{"text":"bridge","level":"warn"}`. `since` and `until` are inclusive RFC3339 bounds.
-- Each call scans newest first, up to 1 MiB and 8,192 lines. Partial, malformed and over-16-KiB lines are skipped. Check `truncated`; request 1–100 results (default 25) and pass `next_offset` as `offset` with the same filters. Appends can shift pages.
+- `config_read` and the `server_status` bridge summary reflect startup settings. With live metrics during startup or operation, `dns` reports `disabled`, `pending` (no sockets yet), `listening` (actual bound addresses) or `exited` (DNS task stopped, including bind failure). `tor_bootstrap` reports `disabled` for upstream-only runs, `ready` or `not_ready` with a progress `fraction`, or `unavailable` without a sample. Both report `unavailable` without live metrics.
+- Tail and search return actual tracing lines as timestamp, level and message (spans, target, text and fields). **Only recognized secret patterns are masked.** Other sensitive data can remain visible and searchable. Search matches the redacted message using exactly one case-insensitive `text` or `regex` (1–256 UTF-8 bytes). `since` and `until` are inclusive RFC3339 bounds.
+- Each call scans newest first, up to 1 MiB and 8,192 lines, skipping partial, malformed and over-16-KiB lines. Request 1–100 entries (default 25). A page may end early because the 896 KiB budget counts both JSON and escaped text copies. `truncated` flags clipping, not pagination. Pass a non-null `next_offset` as `offset` with the same filters; appends can shift pages.
+
+## Listener limits
+
+The listener handles up to 32 concurrent connections. Tokio’s 15-second per-connection deadline cannot preempt synchronous nonce storage, registry or audit work, or guarantee rollback. Check state before retrying. Jack caps request bodies at 1 MiB (413 on overflow). Its separate 1 MiB response cap applies only to forwarded inner response bodies (signed 502 on overflow), not native management responses or total wire bytes.
 
 ## Restart safely
 

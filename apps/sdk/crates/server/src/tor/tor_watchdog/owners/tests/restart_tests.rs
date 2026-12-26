@@ -64,13 +64,25 @@ async fn sdk11_server_dns_bind_failure_is_required_and_releases_slots() {
     assert!(error.to_string().contains("DNS listener"));
     assert_slots_free().await;
 
-    let background = builder(config.clone(), config_path.clone(), false)
+    let background_builder = builder(config.clone(), config_path.clone(), false)
         .dns_startup_policy(crate::DnsStartupPolicy::Background)
-        .test_hooks(shutdown_hook(test_settings(dir.path()), None))
+        .test_hooks(shutdown_hook(test_settings(dir.path()), None));
+    let metrics = background_builder.subscribe_metrics();
+    let background = background_builder
         .start()
         .await
         .expect("background DNS bind failure must remain non-fatal");
-    assert!(matches!(background.status(), ServerStatus::Running { .. }));
+    let reader = metrics.borrow().clone().unwrap();
+    let mut dns = reader.dns_for_test();
+    assert!(tokio::time::timeout(Duration::from_secs(10), dns.changed())
+        .await
+        .unwrap()
+        .is_err());
+    assert!(reader.dns_exited());
+    assert_eq!(reader.dns_listeners(), Some(vec![]));
+    assert!(
+        matches!(background.status(), ServerStatus::Running { listen_addrs } if listen_addrs.len() == 1)
+    );
     background.shutdown().await.unwrap();
     assert_slots_free().await;
     drop(occupied);
@@ -112,6 +124,42 @@ async fn sdk11_server_required_dns_readiness_reports_udp_tcp_addresses() {
     assert_eq!(listen_addrs[1], listen_addrs[2]);
     assert_eq!(listen_addrs[1].ip(), std::net::Ipv4Addr::LOCALHOST);
     handle.shutdown().await.unwrap();
+    assert_slots_free().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_dns_publishes_bound_pair_without_requiring_event_order() {
+    let _serial = TEST_LIFECYCLE.lock().await;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let (path, mut config) = test_config(dir.path(), 0);
+    config.dns_server.enabled = true;
+    config.dns_server.listen = vec!["127.0.0.1:0".into()];
+    let builder = builder(config, path, false)
+        .dns_startup_policy(crate::DnsStartupPolicy::Background)
+        .test_hooks(shutdown_hook(test_settings(dir.path()), None));
+    let metrics = builder.subscribe_metrics();
+    let mut status = builder.subscribe();
+    let handle = builder.start().await.unwrap();
+    let running = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_status(
+            &mut status,
+            |s| matches!(s, ServerStatus::Running {listen_addrs} if listen_addrs.len() == 3),
+        ),
+    )
+    .await
+    .unwrap();
+    let ServerStatus::Running { listen_addrs } = running else {
+        unreachable!()
+    };
+    assert_ne!(listen_addrs[1].port(), 0);
+    assert_eq!(listen_addrs[1], listen_addrs[2]);
+    let reader = metrics.borrow().clone().unwrap();
+    assert_eq!(reader.dns_listeners(), Some(listen_addrs[1..].to_vec()));
+    assert!(reader.bootstrap().is_some());
+    handle.shutdown().await.unwrap();
+    assert!(reader.dns_exited());
     assert_slots_free().await;
 }
 

@@ -63,6 +63,8 @@ mod event;
 mod shared_ref;
 mod state;
 mod storage;
+// tor-socks5 local patch: checked consensus dates (TROVE-2026-073).
+mod time_arith;
 
 #[cfg(feature = "dir-plugin")]
 mod as_plugin;
@@ -1170,7 +1172,10 @@ pub(crate) fn default_consensus_cutoff(
     /// for the fact that consensuses have some lifetime.
     const MIN_AGE_TO_ALLOW: Duration = Duration::from_secs(3 * 3600);
     let allow_skew = std::cmp::max(MIN_AGE_TO_ALLOW, tolerance.post_valid_tolerance());
-    let cutoff = time::OffsetDateTime::from(now - allow_skew);
+    let cutoff = now
+        .checked_sub(allow_skew)
+        .and_then(crate::time_arith::checked_datetime)
+        .ok_or_else(|| tor_error::internal!("Consensus cutoff out of range"))?;
     // We now round cutoff to the next hour, so that we aren't leaking our exact
     // time to the directory cache.
     //
@@ -1182,9 +1187,22 @@ pub(crate) fn default_consensus_cutoff(
         time::Time::from_hms(h, 0, 0)
             .map_err(tor_error::into_internal!("Failed clock calculation"))?,
     );
-    let cutoff = cutoff + Duration::from_secs(3600);
+    let cutoff = cutoff
+        .checked_add(time::Duration::seconds(3600))
+        .ok_or_else(|| tor_error::internal!("Consensus cutoff out of range"))?;
 
     Ok(cutoff.into())
+}
+
+#[test]
+fn cutoff_out_of_range() {
+    let tolerance = DirTolerance::default();
+    let last_hour = time::Date::MAX
+        .with_hms(23, 0, 0)
+        .expect("valid hour")
+        .assume_utc();
+    let now = SystemTime::from(last_hour) + tolerance.post_valid_tolerance();
+    assert!(default_consensus_cutoff(now, &tolerance).is_err());
 }
 
 /// Return a list of the protocols [supported](tor_protover::doc_supported) by this crate

@@ -571,3 +571,174 @@ fn writer_create_blocks_while_templock_is_busy_then_proceeds() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+struct DisarmDirFsync;
+impl Drop for DisarmDirFsync {
+    fn drop(&mut self) {
+        seam::disarm_dir_fsync_failure();
+    }
+}
+
+#[test]
+fn dir_fsync_failure_is_a_warning_not_a_failure() {
+    let dir = tmp_dir();
+    let target = dir.join("store.log");
+
+    seam::arm_dir_fsync_failure();
+    let _disarm = DisarmDirFsync;
+
+    let mut guard = TempFileGuard::create(&target, 1).unwrap();
+    guard.write_all(b"d06").unwrap();
+    let report = guard.finish_reported().unwrap();
+    assert!(
+        report.persisted,
+        "the rename succeeded; the save is in place"
+    );
+    assert!(
+        report.durability_warning.is_some(),
+        "the forced dir-fsync failure must surface as a warning"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"d06");
+
+    // Legacy `finish`/`rename_into_target` callers must see success too.
+    let mut guard = TempFileGuard::create(&target, 2).unwrap();
+    guard.write_all(b"d06b").unwrap();
+    guard
+        .finish()
+        .expect("postrename fsync failure is not a save failure");
+    assert_eq!(fs::read(&target).unwrap(), b"d06b");
+
+    let mut guard = TempFileGuard::create(&target, 3).unwrap();
+    guard.write_all(b"d06b").unwrap();
+    guard.fsync().unwrap();
+    guard
+        .rename_into_target()
+        .expect("postrename fsync failure is not a save failure");
+    assert_eq!(fs::read(&target).unwrap(), b"d06b");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn healthy_publish_reports_no_durability_warning() {
+    let dir = tmp_dir();
+    let target = dir.join("store.log");
+    let mut guard = TempFileGuard::create(&target, 4).unwrap();
+    guard.write_all(b"ok").unwrap();
+    let report = guard.finish_reported().unwrap();
+    assert!(report.persisted);
+    assert!(
+        report.durability_warning.is_none(),
+        "a healthy publish must not carry a durability warning"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn temp_companion_and_templock_are_owner_only_even_when_reused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    let dir = tmp_dir();
+    let target = dir.join("store.log");
+    let seq = 21u64;
+    let stale_temp = dir.join(temp_file_name("store.log", std::process::id(), seq));
+    fs::write(&stale_temp, b"dead writer's content").unwrap();
+    fs::set_permissions(&stale_temp, fs::Permissions::from_mode(0o644)).unwrap();
+    let stale_companion = lock_path_for(&stale_temp);
+    fs::write(&stale_companion, b"").unwrap();
+    fs::set_permissions(&stale_companion, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let mut guard = TempFileGuard::create(&target, seq).unwrap();
+    assert_eq!(
+        mode_of(&stale_temp),
+        0o600,
+        "reused temp tightened before writes"
+    );
+    assert_eq!(
+        mode_of(&stale_companion),
+        0o600,
+        "reused companion tightened"
+    );
+    assert_eq!(
+        mode_of(&templock_path_for(&target)),
+        0o600,
+        "templock owner-only"
+    );
+
+    // A fresh temp on a fresh (pid, seq) is created owner-only too.
+    let fresh = TempFileGuard::create(&target, seq + 1).unwrap();
+    assert_eq!(mode_of(fresh.temp_path()), 0o600, "fresh temp owner-only");
+
+    guard.write_all(b"private").unwrap();
+    fresh.finish_reported().unwrap();
+    guard.finish_reported().unwrap();
+    assert_eq!(mode_of(&target), 0o600, "published target stays owner-only");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn companion_held_by_a_live_writer_is_reported_as_busy() {
+    let dir = tmp_dir();
+    let target = dir.join("store.log");
+    let seq = 31u64;
+    let temp = dir.join(temp_file_name("store.log", std::process::id(), seq));
+    let companion = lock_path_for(&temp);
+    let holder = open_private(&companion, false).expect("holder opens the companion");
+    file_lock::lock(&holder).expect("holder locks the companion");
+
+    let err = TempFileGuard::create(&target, seq)
+        .err()
+        .expect("must be refused");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::WouldBlock,
+        "busy must be WouldBlock, not an opaque error"
+    );
+    assert!(
+        err.to_string().contains("owned by a live writer"),
+        "busy diagnostic must name the live writer, got: {err}"
+    );
+    assert_eq!(
+        companion_error(TryLockError::Error(io::Error::other("broken")), &target).kind(),
+        io::ErrorKind::Other
+    );
+
+    drop(holder);
+    let _ = fs::remove_file(&companion);
+    let guard = TempFileGuard::create(&target, seq).expect("free companion is usable");
+    guard.finish_reported().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn templock_acquisition_is_bounded_and_reports_busy_as_would_block() {
+    let dir = tmp_dir();
+    let target = dir.join("store.log");
+    let templock = templock_path_for(&target);
+
+    let holder = open_private(&templock, false).expect("holder opens the templock");
+    file_lock::lock(&holder).expect("holder locks the templock");
+
+    let err = TempLock::acquire_bounded(&target, std::time::Duration::from_millis(150))
+        .err()
+        .expect("a held section must time out");
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::WouldBlock,
+        "busy must be WouldBlock, not an opaque error"
+    );
+    assert!(
+        err.to_string().contains("busy"),
+        "timeout diagnostic must say busy, got: {err}"
+    );
+
+    drop(holder);
+    let _section = TempLock::acquire_bounded(&target, std::time::Duration::ZERO)
+        .expect("acquisition succeeds once the holder releases");
+    let _ = fs::remove_dir_all(&dir);
+}

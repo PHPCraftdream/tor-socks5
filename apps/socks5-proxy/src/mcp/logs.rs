@@ -21,44 +21,11 @@ const LEVELS: [&str; 5] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
 const UNAVAILABLE: &str = "Current log file unavailable";
 const INVALID: &str = "Invalid log arguments";
 
-// Only these literals can become searchable messages. Match at the message
-// boundary, never within a formatted field, error chain, target or span.
-const EVENTS: &[&str] = &[
-    "SOCKS5 proxy is listening",
-    "SOCKS5 listener binding summary",
-    "skipping SOCKS5 listen address",
-    "SOCKS5 proxy listener recovered",
-    "SOCKS5 will require USER/PASS authentication",
-    "no users file — SOCKS5 will accept anonymous clients",
-    "no users configured — SOCKS5 will accept anonymous clients",
-    "egress via upstream SOCKS5 proxy — Tor is disabled",
-    "forwarding through upstream SOCKS5",
-    "tor connection established",
-    "connection finished with error",
-    "conn-health summary armed",
-    "conn-health summary disabled",
-    "startup bridge probe attempt",
-    "no bridge responded; retrying startup probe",
-    "probing active bridge pool for reachability",
-    "no reachable WebTunnel bridges; probing obfs4 fallback",
-    "bootstrapping Tor to fetch fresh bridges",
-    "bridge health store updated",
-    "could not update bridge health store",
-    "could not prune dead bridges from config",
-    "bridge health store published on shutdown",
-    "maintenance: preferred bridge health",
-    "rechecking active bridges after a Tor failure",
-    "bridge warm-pool disabled",
-    "bridge soft-failover watchdog disabled",
-    "tor stale-channel watchdog disabled",
-    "soft-failover: could not reload config",
-    "soft-failover: failed to signal guard failure",
-    "producer graceful shutdown failed; aborting",
-    "MCP accept failed; retrying",
-    "MCP connection task failed",
-    "MCP nonce store did not close cleanly; inspect before restart",
-];
-const REDACTED: &str = "[redacted]";
+mod redact;
+
+// credentials sets a 1 MiB response limit. Reserve room for the RPC/tool
+// envelope, page metadata and request id outside both copies of the entries.
+const PAGE_BYTES: usize = 896 * 1024;
 
 pub(super) fn schema(tail: bool) -> Value {
     let mut schema = json!({
@@ -74,7 +41,7 @@ pub(super) fn schema(tail: bool) -> Value {
     });
     if !tail {
         let pattern = json!({"type":"string", "minLength":1, "maxLength":MAX_PATTERN,
-            "description":"Case-insensitive match on safe event summaries only; max 256 UTF-8 bytes"});
+            "description":"Case-insensitive match on redacted tracing lines; max 256 UTF-8 bytes"});
         schema["properties"]["text"] = pattern.clone();
         schema["properties"]["regex"] = pattern;
         schema["oneOf"] = json!([{"required":["text"]}, {"required":["regex"]}]);
@@ -88,7 +55,7 @@ struct Filter {
     until: Option<OffsetDateTime>,
     limit: usize,
     offset: usize,
-    messages: Vec<&'static str>,
+    pattern: Option<regex::Regex>,
 }
 
 fn timestamp(value: &str) -> Result<OffsetDateTime, &'static str> {
@@ -105,7 +72,7 @@ fn filter(args: &Value, tail: bool) -> Result<Filter, &'static str> {
         until: None,
         limit: DEFAULT_LIMIT,
         offset: 0,
-        messages: EVENTS.to_vec(),
+        pattern: None,
     };
     let mut pattern = None;
     for (key, value) in args.as_object().ok_or(INVALID)? {
@@ -158,22 +125,20 @@ fn filter(args: &Value, tail: bool) -> Result<Filter, &'static str> {
             .nest_limit(32)
             .build()
             .map_err(|_| "Invalid or too complex log pattern")?;
-        // Evaluate even expensive patterns only against the fixed vocabulary,
-        // never against any byte of a log file (including unknown messages).
-        filter.messages.retain(|message| regex.is_match(message));
+        filter.pattern = Some(regex);
     } else if !tail {
         return Err("Specify either text or regex");
     }
     Ok(filter)
 }
 
-struct Event {
+struct Event<'a> {
     time: OffsetDateTime,
     level: &'static str,
-    message: &'static str,
+    payload: &'a str,
 }
 
-fn project(line: &[u8]) -> Option<Event> {
+fn project(line: &[u8]) -> Option<Event<'_>> {
     // Default tracing_subscriber::fmt, plain file output, e.g.
     // 2026-01-02T03:04:05.123456Z  INFO target::module: message field=value
     let line = std::str::from_utf8(line).ok()?.trim_end_matches('\r');
@@ -185,29 +150,12 @@ fn project(line: &[u8]) -> Option<Event> {
     let time = timestamp(stamp).ok()?;
     let (severity, rest) = rest.trim_start_matches(' ').split_once(' ')?;
     let level = LEVELS.into_iter().find(|&l| l == severity)?;
-    let (target, body) = rest.split_once(": ")?;
-    let message = match target.split("::").next()? {
-        "tor_socks5_server" | "tor_socks5_runtime" | "tor_socks5_onion" | "socks5_proxy"
-        | "tor_socks5"
-            if target
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':')) =>
-        {
-            EVENTS
-                .iter()
-                .copied()
-                .find(|&name| {
-                    body.strip_prefix(name)
-                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(' '))
-                })
-                .unwrap_or(REDACTED)
-        }
-        _ => REDACTED,
-    };
+    // Keep span context, target, message and structured fields together:
+    // even a span can contain a credential or a literal `: `.
     Some(Event {
         time,
         level,
-        message,
+        payload: rest,
     })
 }
 
@@ -253,6 +201,7 @@ pub(super) fn query(cfg: &Config, args: Value, tail: bool) -> Result<Value, &'st
     }
     let mut entries = Vec::with_capacity(filter.limit);
     let mut matched = 0;
+    let mut remaining = PAGE_BYTES;
     for (index, line) in lines.enumerate() {
         if index == MAX_LINES {
             truncated = true;
@@ -262,20 +211,46 @@ pub(super) fn query(cfg: &Config, args: Value, tail: bool) -> Result<Value, &'st
             truncated = true;
             continue;
         }
+        // Once a lookahead confirms a next page, only physical bounds
+        // still matter for the truncation flag.
+        if matched > filter.offset + filter.limit {
+            continue;
+        }
         let Some(event) = project(line) else { continue };
         if filter.level.is_some_and(|level| level != event.level)
             || filter.since.is_some_and(|since| event.time < since)
             || filter.until.is_some_and(|until| event.time > until)
-            || (!tail && !filter.messages.contains(&event.message))
+        {
+            continue;
+        }
+        let message = redact::line(event.payload);
+        if filter
+            .pattern
+            .as_ref()
+            .is_some_and(|re| !re.is_match(&message))
         {
             continue;
         }
         matched += 1;
         if matched > filter.offset && entries.len() < filter.limit {
-            entries.push(json!({
+            let entry = json!({
                 "timestamp":event.time.format(&Rfc3339).map_err(|_| UNAVAILABLE)?,
-                "level":event.level, "message":event.message
-            }));
+                "level":event.level, "message":message
+            });
+            // tools also embeds the serialized JSON as a JSON string. Charge
+            // both representations and both commas, not just message bytes.
+            let raw = entry.to_string();
+            let cost = raw.len() + Value::String(raw).to_string().len() + 2;
+            if cost > remaining {
+                // Never return a stationary cursor, even if limits change.
+                if entries.is_empty() {
+                    return Err("Log entry exceeds response budget");
+                }
+                truncated = true;
+                break;
+            }
+            remaining -= cost;
+            entries.push(entry);
         }
     }
     let end = filter.offset + entries.len();
@@ -309,7 +284,7 @@ mod tests {
             first,
             json!({
                 "entries":[{"timestamp":"2026-03-04T10:11:14.123456Z", "level":"WARN",
-                            "message":"could not update bridge health store"}],
+                            "message":WARN.trim_end().split_once("WARN ").unwrap().1}],
                 "next_offset":1, "truncated":false
             })
         );
@@ -321,13 +296,16 @@ mod tests {
         .unwrap();
         assert_eq!(
             second["entries"][0]["message"],
-            "startup bridge probe attempt"
+            PROBE.trim_end().split_once("INFO ").unwrap().1
         );
         assert_eq!(second["next_offset"], Value::Null);
-        let pattern = "^(startup|socks5).*";
+        let pattern = ": (startup|socks5).*";
         let result = query(&cfg, json!({"regex":pattern}), false).unwrap();
         assert_eq!(result["entries"].as_array().unwrap().len(), 2);
-        assert_eq!(result["entries"][0]["message"], "SOCKS5 proxy is listening");
+        assert_eq!(
+            result["entries"][0]["message"],
+            LISTEN.trim_end().split_once("INFO ").unwrap().1
+        );
         assert_eq!(
             query(&cfg, json!({"text":pattern}), false).unwrap()["entries"],
             json!([])
@@ -349,7 +327,7 @@ mod tests {
         assert_eq!(
             page["entries"],
             json!([{"timestamp":"2026-03-04T10:11:12.123456Z",
-            "level":"INFO", "message":"SOCKS5 proxy is listening"}])
+            "level":"INFO", "message":LISTEN.trim_end().split_once("INFO ").unwrap().1}])
         );
         let instant = "2026-03-04T10:11:13.000001Z";
         let page = query(&cfg, json!({"since":instant, "until":instant}), true).unwrap();
@@ -358,28 +336,126 @@ mod tests {
     }
 
     #[test]
-    fn arbitrary_targets_spans_messages_and_fields_are_not_search_oracles() {
-        let (_dir, cfg) = fixture(format!("{LISTEN}{WARN}\
-            2026-03-04T10:11:15.000001Z ERROR hidden-value: startup bridge probe attempt\n\
-            2026-03-04T10:11:16.000001Z DEBUG tor_socks5_server::server: hidden-value error=startup bridge probe attempt\n\
-            2026-03-04T10:11:17.000001Z TRACE span{{name=hidden-value}}: tor_socks5_server::server: hidden-value\n\
-            hidden-value\n"));
-        let tail = query(&cfg, json!({}), true).unwrap();
-        assert_eq!(tail["entries"].as_array().unwrap().len(), 5);
-        for index in 0..3 {
-            assert_eq!(tail["entries"][index]["message"], REDACTED);
+    fn production_span_target_and_fields_are_searchable() {
+        let body =
+            "bridge_group{group=west}: tor_socks5_server::onion::groups: bridge group stopped";
+        let (_dir, cfg) = fixture(format!("{LISTEN}2026-03-04T10:11:15Z  INFO {body}\n"));
+        for term in ["group=west", "::onion::groups", "bridge group stopped"] {
+            let page = query(&cfg, json!({"text":term}), false).unwrap();
+            assert_eq!(page["entries"][0]["message"], body);
         }
-        assert!(!tail.to_string().contains("hidden-value"));
-        assert!(!tail.to_string().contains("127.0.0.1"));
-        for args in [
-            json!({"text":"hidden-value"}),
-            json!({"regex":"hidden.*|127[.]|startup"}),
+        let page = query(
+            &cfg,
+            json!({"regex":r"listen_addr=127\.0\.0\.1:1080$"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn targetless_public_fields_survive_search() {
+        let body =
+            "url=https://example.org/docs hash=ordinary Cookie: sid=needle; lang=needle status=200";
+        let (_dir, cfg) = fixture(format!("2026-03-04T10:11:14Z  INFO {body}\n"));
+        let result = query(
+            &cfg,
+            json!({"regex":"docs hash=ordinary.*status=200"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            result["entries"][0]["message"],
+            "url=https://example.org/docs hash=ordinary Cookie: [redacted] status=200"
+        );
+    }
+
+    #[test]
+    fn secrets_are_removed_before_either_matcher_or_paging() {
+        for sample in [
+            r#"password="needle with spaces""#,
+            r#"password="Bearer a prefix needle""#,
+            r#"Bearer "prefix needle""#,
+            "Basic 'prefix needle'",
+            r#"Authorization: "Basic prefix needle""#,
+            r#"debug="{\"password\":\"prefix \\\"inner\\\" needle\",\"token\":\"needle\"}""#,
+            "192.0.2.1:1080|user name:pass needle",
+            "http://[::1]:80|needle name:pass word",
+            "https://example.org/?api_key=needle&user=public",
+            "https://example.org/?key=needle",
+            "https://example.org/?access_token=needle&sig=needle",
+            "https://example.org/?code=needle",
+            "obfs4 192.0.2.1:443 shared-secret=needle",
+            "webtunnel password=needle",
+            "invite needle",
+            "token needle",
+            "secret needle",
+            "--password needle",
+            "--password='prefix needle'",
+            "Cookie: sid=one; other=needle status=200",
+            r#"{"password_hash":"needle"}"#,
+            "hash=$argon2id$v=19$m=123,t=2,p=1$salt$needle",
+            "$argon2id$v=19$m=123,t=2,p=1$salt$needle",
+            "private_key=needle",
+            "signing_seed=needle",
+            "access_token=needle",
+            "-----BEGIN PRIVATE KEY----- needle -----END PRIVATE KEY-----",
+            "Bearer needle",
+            "Authorization: Bearer needle",
+            "Proxy-Authorization: Basic needle",
+            "X-API-Key: needle",
+            "Jack-Auth: kid=public, sig=needle",
+            "Cookie: sid=needle",
+            "invite_code=needle",
+            "One-time admin invite (valid for 15 minutes): needle",
+            "socks5://needle:needle@127.0.0.1:1080",
+            "needle:needle@proxy.example:1080",
+            "http://[2001:db8::1]:80|needle:needle",
+            "192.0.2.1:1080|needle:needle",
+            "socks5://192.0.2.1:1080|needle:needle",
+            "credentials=needle:needle",
+            "obfs4 192.0.2.1:443 cert=abc+needle/== iat-mode=0",
+            "bridge_secret=needle",
+            "webtunnel 192.0.2.1:443 url=https://edge.example/needle ver=0.0.3",
+            "https://example.org/api?token=needle",
+            "secret_url=https://needle.example/path",
         ] {
-            assert_eq!(query(&cfg, args, false).unwrap()["entries"], json!([]));
+            let (_dir, cfg) = fixture(format!("2026-03-04T10:11:14Z  WARN bridge_group{{group=west}}: tor_socks5_runtime::tor_setup: could not update bridge health store error={sample}\n"));
+            let page = query(&cfg, json!({}), true).unwrap();
+            let message = page["entries"][0]["message"].as_str().unwrap();
+            assert!(message.contains("group=west") && message.contains("health store"));
+            assert!(!page.to_string().contains("needle"), "{sample}");
+            for args in [json!({"text":"needle"}), json!({"regex":"n[e]{2}dle"})] {
+                let result = query(&cfg, args, false).unwrap();
+                assert_eq!(result["entries"], json!([]), "{sample}");
+                assert_eq!(result["next_offset"], Value::Null);
+            }
         }
-        let all = query(&cfg, json!({"regex":".*"}), false).unwrap();
-        assert_eq!(all["entries"].as_array().unwrap().len(), 2);
-        assert!(!all.to_string().contains("hidden-value"));
+    }
+
+    #[test]
+    fn escaped_tool_response_fits_and_resumes_at_first_unreturned_match() {
+        let data: String = (0..40)
+            .map(|n| {
+                format!(
+                    "2026-03-04T10:11:14Z DEBUG other: id={n} {}\n",
+                    "\"\\".repeat(7500)
+                )
+            })
+            .collect();
+        let (_dir, cfg) = fixture(data);
+        let page = query(&cfg, json!({"limit":100}), true).unwrap();
+        let count = page["entries"].as_array().unwrap().len();
+        assert!((1..40).contains(&count));
+        assert_eq!(page["next_offset"], count);
+        assert_eq!(page["truncated"], true);
+        let wire = json!({"result":{"structuredContent":page,"content":[{"type":"text","text":page.to_string()}]}});
+        assert!(wire.to_string().len() < 1 << 20);
+        let next = query(&cfg, json!({"offset":count,"limit":1}), true).unwrap();
+        assert!(next["entries"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("other: id={} ", 39 - count)));
     }
 
     #[test]

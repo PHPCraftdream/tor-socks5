@@ -11,12 +11,9 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::server::ServerArgs;
-use tor_socks5_runtime::conn_health::{ConnHealthCounters, ConnHealthSnapshot};
-use tor_socks5_runtime::tor_watchdog::TorHandle;
-
 /// Configuration accepted by the embedded server API.
 pub use crate::config::Config;
+use crate::server::ServerArgs;
 /// Observation sink accepted by the embedded server API.
 pub use tor_socks5_runtime::arti_observability::ObservationSink;
 pub use tor_socks5_runtime::pt::PtBinary;
@@ -67,48 +64,14 @@ pub enum DnsStartupPolicy {
     Background,
 }
 
-pub(crate) struct Ready(pub Vec<SocketAddr>, pub ServerMetrics);
-
-type BootstrapReader = Box<dyn Fn() -> Option<(bool, f32)> + Send + Sync>;
-
-/// Read-only live measurements for a single server run.
-#[derive(Clone)]
-pub struct ServerMetrics(Arc<Measurements>);
-
-struct Measurements {
-    counters: ConnHealthCounters,
-    bootstrap: Option<BootstrapReader>,
+pub(crate) enum Ready {
+    Metrics(ServerMetrics),
+    Listening(Vec<SocketAddr>),
 }
 
-impl std::fmt::Debug for ServerMetrics {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("ServerMetrics")
-    }
-}
-
-impl ServerMetrics {
-    pub(crate) fn new(counters: ConnHealthCounters, tor: Option<&TorHandle>) -> Self {
-        Self(Arc::new(Measurements {
-            counters,
-            bootstrap: tor.map(|handle| Box::new(handle.bootstrap_reader()) as BootstrapReader),
-        }))
-    }
-
-    /// In-flight gauge and current logger window, without draining events.
-    pub fn connections(&self) -> ConnHealthSnapshot {
-        self.0.counters.snapshot()
-    }
-
-    /// Whether this run actually uses Tor rather than upstream egress.
-    pub fn uses_tor(&self) -> bool {
-        self.0.bootstrap.is_some()
-    }
-
-    /// Arti readiness and fractional progress, if a sample is available.
-    pub fn bootstrap(&self) -> Option<(bool, f32)> {
-        self.0.bootstrap.as_ref()?()
-    }
-}
+#[path = "metrics.rs"]
+mod metrics;
+pub use metrics::ServerMetrics;
 
 /// Latest server lifecycle snapshot. This is a watch value, not an event log:
 /// intermediate updates may be coalesced. Listener addresses are the actual
@@ -540,14 +503,19 @@ impl ServerBuilder {
             let ready_status = worker_status.clone();
             let mut ready_tx = Some(ready_tx);
             let ready_addrs = worker_addrs.clone();
-            let ready_callback = move |Ready(addresses, metrics)| {
+            let ready_callback = move |event| {
+                let addresses = match event {
+                    Ready::Metrics(metrics) => {
+                        if let Some(tx) = &metrics_tx {
+                            let _ = tx.send(Some(metrics));
+                        }
+                        return;
+                    }
+                    Ready::Listening(addresses) => addresses,
+                };
                 *ready_addrs
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = addresses.clone();
-                // Recovered listeners change addresses, not the live reader.
-                if let (Some(_), Some(tx)) = (&ready_tx, &metrics_tx) {
-                    let _ = tx.send(Some(metrics));
-                }
                 worker_ready.store(true, Ordering::Release);
                 ready_status.send_replace(ServerStatus::Running {
                     listen_addrs: addresses,

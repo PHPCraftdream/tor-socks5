@@ -46,8 +46,10 @@ impl Tool {
 
     fn definition(self) -> Value {
         let description = match self {
-            Self::Status => "Read the current SOCKS5 server status.",
-            Self::Config => "Read the redacted proxy configuration.",
+            Self::Status => {
+                "Read live server status and the startup bridge configuration snapshot."
+            }
+            Self::Config => "Read the redacted startup configuration snapshot.",
             Self::LogTail => "Read recent proxy log entries.",
             Self::LogSearch => "Search the proxy logs.",
         };

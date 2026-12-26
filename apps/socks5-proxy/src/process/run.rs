@@ -1,9 +1,13 @@
 //! Orchestration of everything process-wide that must happen before the
 //! server tree starts.
 
+use std::future::Future;
+use std::hash::{BuildHasher, RandomState};
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use tracing_appender::non_blocking::WorkerGuard;
 
 use tor_socks5::install_crypto_provider;
@@ -43,22 +47,184 @@ pub(crate) fn init_server_process(cfg: &Config) -> ServerProcess {
     }
 }
 
+/// Delays (seconds) between consecutive retry attempts. A retryable failure
+/// (`Bind`/`Startup`) is retried until this list is exhausted: one initial
+/// attempt plus one per delay, i.e. up to four attempts total.
+const RETRY_DELAYS_SECS: [u64; 3] = [5, 10, 20];
+
+/// Random jitter (milliseconds) added to a retry delay.
+fn retry_jitter_ms(attempt_index: usize) -> u64 {
+    RandomState::new().hash_one(attempt_index) % 200
+}
+
+/// Human-facing diagnostic cap, shared with the service diagnostic writer.
+const DETAIL_MAX_CHARS: usize = 240;
+
+fn sanitize_line(text: &str) -> String {
+    text.chars()
+        .take(DETAIL_MAX_CHARS)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+const BOOTSTRAP_CONTEXT: &str = "failed to bootstrap Tor";
+const FALLBACK_CAUSE: &str = "initialization failed";
+
+/// Fixed allowlist of SDK startup-cause messages safe to echo verbatim;
+/// everything else in the chain collapses to `FALLBACK_CAUSE` so config,
+/// bridge or credential text is never reproduced.
+const SAFE_STARTUP_CAUSES: [&str; 4] = [
+    "global Tor startup timed out",
+    "global Tor startup wait timed out",
+    "settings preparation recovery timed out",
+    "DNS listener exited before reporting startup readiness",
+];
+
+/// Secret-safe diagnostic string for a server error. For the retryable
+/// `Startup`/`Bind` variants the sanitized anyhow detail of the inner error
+/// is used; anything else keeps its top-level message only.
+fn server_detail(err: &ServerError) -> String {
+    match err {
+        ServerError::Startup(inner) | ServerError::Bind(inner) => diagnostic_detail(inner),
+        _ => sanitize_line(&err.to_string()),
+    }
+}
+
+/// Secret-safe diagnostic string for an anyhow error: top message only,
+/// except for the exact `failed to bootstrap Tor` context, where a sanitized
+/// cause (allowlisted SDK startup message, typed io kind/raw code, or the
+/// fixed fallback) is appended. Capped at 240 chars, control chars replaced.
+pub(crate) fn diagnostic_detail(err: &anyhow::Error) -> String {
+    let top = err.to_string();
+    if top == BOOTSTRAP_CONTEXT {
+        let cause = err
+            .chain()
+            .skip(1)
+            .map(|cause| cause.to_string())
+            .find(|msg| SAFE_STARTUP_CAUSES.contains(&msg.as_str()))
+            .unwrap_or_else(|| {
+                err.chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map(|io| match io.raw_os_error() {
+                        Some(code) => format!("io error: {} (raw os error {code})", io.kind()),
+                        None => format!("io error: {}", io.kind()),
+                    })
+                    .unwrap_or_else(|| FALLBACK_CAUSE.to_owned())
+            });
+        return sanitize_line(&format!("{BOOTSTRAP_CONTEXT}: {cause}"));
+    }
+    sanitize_line(&top)
+}
+
+/// Run `attempt` until it succeeds, the shutdown future resolves, or a
+/// non-retryable failure occurs.
+///
+/// Only `ServerError::Bind` and `ServerError::Startup` are retried, with
+/// interruptible backoff delays of 5/10/20 seconds plus small random
+/// jitter. If shutdown resolves during an attempt, its result is returned;
+/// during a backoff delay, `Ok(())` is returned.
+///
+/// `attempt` receives the stop signal as `Pin<&mut dyn Future<Output = ()>>`
+/// so a single pinned shutdown can be reborrowed per attempt without
+/// re-pinning.
+async fn retry(
+    shutdown: impl Future<Output = ()>,
+    mut attempt: impl AsyncFnMut(Pin<&mut dyn Future<Output = ()>>) -> Result<(), ServerError>,
+) -> Result<(), ServerError> {
+    tokio::pin!(shutdown);
+
+    let mut attempt_index = 0usize;
+    loop {
+        let mut shutdown_consumed = false;
+        let last_error;
+        {
+            let stop = std::pin::pin!(async {
+                shutdown.as_mut().await;
+                shutdown_consumed = true;
+            });
+            last_error = match attempt(stop).await {
+                Ok(()) => return Ok(()),
+                Err(err) => err,
+            };
+        }
+
+        let retryable = matches!(last_error, ServerError::Bind(_) | ServerError::Startup(_));
+        if !retryable || shutdown_consumed || attempt_index >= RETRY_DELAYS_SECS.len() {
+            return Err(last_error);
+        }
+
+        let delay = Duration::from_secs(RETRY_DELAYS_SECS[attempt_index])
+            + Duration::from_millis(retry_jitter_ms(attempt_index));
+        tracing::warn!(
+            attempt = attempt_index + 1,
+            retry_in_ms = delay.as_millis() as u64,
+            error = server_detail(&last_error),
+            "server startup failed; retrying"
+        );
+        attempt_index += 1;
+
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            () = &mut shutdown => return Ok(()),
+            () = &mut sleep => {}
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn mcp_bind_error(error: anyhow::Error) -> ServerError {
+    // bind also validates configuration and loads credentials.
+    if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
+        )
+    }) {
+        ServerError::Bind(error.context("binding MCP listener"))
+    } else {
+        ServerError::Config(error.context("initializing MCP endpoint"))
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn finish_mcp_attempt(
+    result: Result<(), ServerError>,
+    failure: Option<anyhow::Error>,
+) -> Result<(), ServerError> {
+    let Some(endpoint) = failure else {
+        return result;
+    };
+    // Endpoint termination is fatal even if startup concurrently failed.
+    // Keep the server chain without copying private details into the log message.
+    Err(ServerError::Runtime(match result {
+        Ok(()) => endpoint,
+        Err(server) => server.into_anyhow().context(endpoint),
+    }))
+}
+
 /// Load the configuration, initialise the process and run the server until
-/// `shutdown` resolves. The log guard is dropped on return, so buffered
-/// records are flushed after all startup or shutdown cleanup has completed.
+/// `shutdown` resolves. Startup failures in the bind/startup phases are
+/// retried with backoff (see [`retry`]). The log guard is dropped on return,
+/// so buffered records are flushed after all startup or shutdown cleanup has
+/// completed. The final server error, if any, is logged before the guard is
+/// dropped.
 pub(crate) async fn run_server_process(
     config_override: Option<PathBuf>,
     upstream_addr: Option<String>,
     upstream_user: Option<String>,
     upstream_pass: Option<String>,
     no_upstream: bool,
-    shutdown: impl std::future::Future<Output = ()>,
+    shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     // The server requires a config path (D-H1): sibling files (users
     // registry, bridge store, DNS cache) resolve from it. With built-in
     // defaults, pin the CLI's conventional config file in the current
     // directory so nothing lands in unexpected places.
-    let (config_path, config) = match Config::load_with_override(config_override.as_deref())? {
+    let (config_path, config) = match Config::load_with_override(config_override.as_deref())
+        .context("loading proxy configuration")?
+    {
         Loaded::FromFile { path, config } => (path, config),
         Loaded::Defaults(config) => (
             std::env::current_dir()?.join(crate::service::DEFAULT_CONFIG_FILE),
@@ -67,48 +233,238 @@ pub(crate) async fn run_server_process(
     };
     let process = init_server_process(&config);
 
-    #[cfg(not(target_os = "android"))]
-    let mcp_config = config.mcp.enabled.then(|| config.clone());
-    let builder = Server::builder(config)
-        .config_path(config_path)
-        .observation_sink(process.obs_sink.clone())
-        .upstream(upstream_addr, upstream_user, upstream_pass)
-        .no_upstream(no_upstream)
-        // Keep the CLI's legacy non-fatal DNS listener behavior. Embedded SDK
-        // callers default to requiring DNS bind readiness.
-        .dns_startup_policy(DnsStartupPolicy::Background);
+    let result = retry(shutdown, async |stop: Pin<&mut dyn Future<Output = ()>>| {
+        let builder = Server::builder(config.clone())
+            .config_path(config_path.clone())
+            .observation_sink(process.obs_sink.clone())
+            .upstream(
+                upstream_addr.clone(),
+                upstream_user.clone(),
+                upstream_pass.clone(),
+            )
+            .no_upstream(no_upstream)
+            // Keep the CLI's legacy non-fatal DNS listener behavior. Embedded SDK
+            // callers default to requiring DNS bind readiness.
+            .dns_startup_policy(DnsStartupPolicy::Background);
 
-    #[cfg(not(target_os = "android"))]
-    if let Some(config) = mcp_config {
-        let endpoint =
-            crate::mcp::bind(config, builder.subscribe(), builder.subscribe_metrics()).await?;
-        let mut failure = None;
-        // Dropping serve closes the endpoint. Never race run_until itself:
-        // it must finish startup cancellation and await worker cleanup.
-        let stop = async {
-            tokio::select! {
-                () = shutdown => {}
-                result = endpoint.serve() => {
-                    failure = Some(match result {
-                        Ok(()) => anyhow::anyhow!("MCP endpoint stopped unexpectedly"),
-                        Err(error) => error.context("MCP endpoint failed"),
-                    });
-                }
-            }
-        };
-        let result = builder
-            .run_until(stop)
+        #[cfg(not(target_os = "android"))]
+        if config.mcp.enabled {
+            // Each attempt owns a new listener and the matching SDK watches.
+            let endpoint = crate::mcp::bind(
+                config.clone(),
+                builder.subscribe(),
+                builder.subscribe_metrics(),
+            )
             .await
-            .map_err(ServerError::into_anyhow);
-        return match (result, failure) {
-            (Err(server), Some(endpoint)) => Err(server.context(format!("{endpoint:#}"))),
-            (Ok(()), Some(endpoint)) => Err(endpoint),
-            (result, None) => result,
-        };
+            .map_err(mcp_bind_error)?;
+            let mut failure = None;
+            // Race only the stop signals: run_until must finish worker cleanup.
+            let shutdown = async {
+                tokio::select! {
+                    biased;
+                    () = stop => {}
+                    result = endpoint.serve() => {
+                        failure = Some(match result {
+                            Ok(()) => anyhow::anyhow!("MCP endpoint stopped unexpectedly"),
+                            Err(error) => error.context("MCP endpoint failed"),
+                        });
+                    }
+                }
+            };
+            let result = builder.run_until(shutdown).await;
+            return finish_mcp_attempt(result, failure);
+        }
+
+        builder.run_until(stop).await
+    })
+    .await;
+
+    // Log the final error while the log guard is still alive, so the failure
+    // is flushed instead of lost when the guard drops on return.
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            tracing::error!(
+                error = server_detail(&err),
+                "proxy server terminated with an error"
+            );
+            // Preserve the original error verbatim for the caller.
+            Err(err.into_anyhow())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::future::pending;
+
+    use anyhow::anyhow;
+
+    fn bind_err(msg: &'static str) -> ServerError {
+        ServerError::Bind(anyhow!(msg))
     }
 
-    builder
-        .run_until(shutdown)
-        .await
-        .map_err(ServerError::into_anyhow)
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_address_conflict_is_retryable_but_invalid_credentials_are_not() {
+        let busy = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(matches!(mcp_bind_error(busy.into()), ServerError::Bind(_)));
+        let invalid = mcp_bind_error(anyhow!("private credential detail"));
+        assert!(matches!(invalid, ServerError::Config(_)));
+        assert_eq!(server_detail(&invalid), "initializing MCP endpoint");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_failure_overrides_retry_without_exposing_inner_details() {
+        let endpoint = anyhow!("private detail").context("MCP endpoint failed");
+        let error =
+            finish_mcp_attempt(Err(bind_err("server failure")), Some(endpoint)).unwrap_err();
+        assert!(matches!(error, ServerError::Runtime(_)));
+        assert_eq!(server_detail(&error), "MCP endpoint failed");
+        assert_eq!(
+            error.into_anyhow().root_cause().to_string(),
+            "server failure"
+        );
+        assert!(matches!(
+            finish_mcp_attempt(Err(bind_err("busy")), None),
+            Err(ServerError::Bind(_))
+        ));
+    }
+
+    // Paused-time tests: `#[tokio::test(start_paused = true)]` auto-advances
+    // the retry sleeps, so the backoff is exercised deterministically and
+    // offline, with no real wall-clock waiting and no server involved.
+    #[tokio::test(start_paused = true)]
+    async fn retries_bind_and_startup_then_succeeds() {
+        let mut attempts = 0u32;
+        let start = tokio::time::Instant::now();
+        let result = retry(pending(), async |_stop| {
+            attempts += 1;
+            match attempts {
+                1 => Err(bind_err("bind failed")),
+                2 => Err(ServerError::Startup(anyhow!("startup failed"))),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 3);
+        // Delays for the two failed attempts: 5s and 10s plus jitter.
+        assert!(elapsed >= Duration::from_secs(15));
+        assert!(elapsed < Duration::from_secs(16));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn non_retryable_error_is_not_retried() {
+        let mut attempts = 0u32;
+        let result = retry(pending(), async |_stop| {
+            attempts += 1;
+            Err::<(), _>(ServerError::Config(anyhow!("bad config")))
+        })
+        .await;
+
+        assert!(matches!(result, Err(ServerError::Config(_))));
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_consumed_returns_actual_error_without_retry() {
+        let mut attempts = 0u32;
+        let result = retry(async {}, async |stop| {
+            attempts += 1;
+            stop.await;
+            Err(bind_err("real bind failure"))
+        })
+        .await;
+
+        assert!(matches!(result, Err(ServerError::Bind(_))));
+        assert_eq!(attempts, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retries_are_exhausted_after_four_attempts() {
+        let mut attempts = 0u32;
+        let start = tokio::time::Instant::now();
+        let result = retry(pending(), async |_stop| {
+            attempts += 1;
+            Err(bind_err("still failing"))
+        })
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(matches!(result, Err(ServerError::Bind(_))));
+        assert_eq!(attempts, 4);
+        // Backoff delays: 5 + 10 + 20 seconds plus jitter.
+        assert!(elapsed >= Duration::from_secs(35));
+        assert!(elapsed < Duration::from_secs(36));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_backoff_returns_ok() {
+        let mut attempts = 0u32;
+        let result = retry(tokio::time::sleep(Duration::from_millis(100)), async |_| {
+            attempts += 1;
+            Err(bind_err("first failure"))
+        })
+        .await;
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 1);
+    }
+
+    // Two different underlying causes under the same bootstrap wrapper must
+    // yield different sanitized details, without leaking chain payload text.
+    #[test]
+    fn bootstrap_wrapper_uses_sanitized_cause() {
+        let timeout = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tor tunnel wait_bootstrapped: <opaque sdk payload>",
+        ))
+        .context("global Tor startup timed out")
+        .context(BOOTSTRAP_CONTEXT);
+        assert_eq!(
+            server_detail(&ServerError::Startup(timeout)),
+            "failed to bootstrap Tor: global Tor startup timed out"
+        );
+
+        let opaque = anyhow!("<config file echo with secret=...>").context(BOOTSTRAP_CONTEXT);
+        assert_eq!(
+            diagnostic_detail(&opaque),
+            "failed to bootstrap Tor: initialization failed"
+        );
+
+        let io = anyhow::Error::from(std::io::Error::from_raw_os_error(10048))
+            .context(BOOTSTRAP_CONTEXT);
+        let detail = diagnostic_detail(&io);
+        assert!(detail.starts_with("failed to bootstrap Tor: io error:"));
+        assert!(detail.contains("10048"));
+    }
+
+    // Non-bootstrap errors keep top message only; config-load failures never
+    // expose inner source text that can echo secrets, and long/ctrl input is
+    // sanitized and capped.
+    #[test]
+    fn config_load_failure_stays_top_level_only() {
+        let err = anyhow!("socket mode 0777 is group/world writable")
+            .context("loading proxy configuration");
+        assert_eq!(diagnostic_detail(&err), "loading proxy configuration");
+
+        let secret = anyhow!("users registry secret=hunter2");
+        let wrapped = secret.context(BOOTSTRAP_CONTEXT);
+        assert_eq!(
+            diagnostic_detail(&wrapped),
+            "failed to bootstrap Tor: initialization failed"
+        );
+
+        let ctrl = "a".repeat(400);
+        let long = format!("\u{7}\n{ctrl}");
+        let detail = diagnostic_detail(&anyhow!(long));
+        assert_eq!(detail.chars().count(), DETAIL_MAX_CHARS);
+        assert!(detail.chars().all(|ch| !ch.is_control()));
+    }
 }
