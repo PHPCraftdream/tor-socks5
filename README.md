@@ -343,7 +343,25 @@ The configuration is **two files** next to each other:
 - `tor-socks5.ktav` — the main config, edited by hand; the program never rewrites it while running;
 - `tor-socks5.bridges.ktav` — the bridge pool (`lines`, `sources`, health thresholds), which the
   program rewrites as the pool changes (new bridges merged in, dead ones pruned). It is created
-  with defaults on first run; its path is always `<main config stem>.bridges.ktav`.
+  with defaults on first run; its path is always `<main config stem>.bridges.ktav`. Default
+  creation (and `service install`, which also creates a default config) never overwrite an
+  existing bridges file — the pool you already have is preserved. When a sparse existing bridges
+  file is saved, keys you omitted that match the built-in defaults are not re-added; a save
+  keeps best-effort comments on single array appends and on cuts of a subsequence of records,
+  and a layout the point editor cannot handle may be rewritten canonically (the saved file
+  always reads back as the saved state). The `config migrate` backup is created with exclusive
+  access and synced before the new file replaces the old one.
+
+On Unix, newly created or replaced guarded data files and lock files (the main config, the
+bridges file, the users file, the onion services file, DNS history/cache files) are written
+with mode 0600, owned by the user running the writer. Existing SQLite databases and their
+`-wal`/`-shm` sidecars and their locks are tightened to 0600 on open; other files created by
+older versions with looser modes are not changed in place — check their permissions manually.
+Protect the containing directories too (including Windows ACLs); run the CLI as the service
+user (on Unix and Windows alike) so the data is not readable by other local accounts. Writers
+take the file lock with a default 15-second wait; the DNS statistics store uses a 2-second
+wait. A reported failure to sync the parent directory after the
+rename does not mean the save failed — the data itself is in place.
 
 The block below is the **canonical complete reference of the main config**: every section and
 field, shown at its built-in default (mirroring `packages/proxy-config/src/lib.rs`); the bridges
@@ -646,7 +664,7 @@ client. See [bridge groups](docs/guide/ops/onion-service.md#bridge-groups).
 `tor-socks5.bridges.ktav` holds the bridge pool. It is the **canonical complete reference** of
 that file (every key at its built-in default); the keys are top level — there is no `bridges.`
 prefix and no wrapping section. The program edits the file whenever the pool changes, changing only the
-values that differ (your comments stay), so hand edits are best made while the service is stopped. A missing file means
+values that differ (comments are preserved where possible), so hand edits are best made while the service is stopped. A missing file means
 "built-in defaults"; it is created on the first run.
 
 ```ktav

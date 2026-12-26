@@ -5,7 +5,8 @@
 //! kept as a backup; nothing is written unless the converted result passes
 //! the typed schema.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -120,16 +121,14 @@ pub fn migrate_config(path: &Path) -> Result<MigrationOutcome> {
         }
     }
 
-    let backup = backup_path(path);
-    fs::copy(path, &backup)
-        .with_context(|| format!("backing up {} to {}", path.display(), backup.display()))?;
+    let backup = write_backup(path, &src)?;
     if bridges.is_some() {
         config.write_bridges(path)?;
     }
     if let Some(services) = &onion {
         Config::write_onion_services(path, services)?;
     }
-    config.write_main(path)?;
+    write_main_comment_preserving(path, &src, &config)?;
     Ok(MigrationOutcome::Migrated(MigrationReport {
         backup,
         bridges_file: bridges.is_some().then_some(bridges_path),
@@ -177,17 +176,80 @@ fn convert_patterns(root: &mut ObjectMap) -> Result<usize> {
     Ok(converted)
 }
 
-/// `<name>.bak-N` next to `path`, with the first free N (never overwrites).
-fn backup_path(path: &Path) -> PathBuf {
+/// Write the converted main config, keeping the comments of the old file.
+/// [`persist_lock::render_update`] cuts the removed sections (`bridges`,
+/// `onion_services`) out by point edits; when those fail, the genuine
+/// whole-line `##` comments collected by [`comment_header`] are the
+/// fallback header of a fresh rendering.
+fn write_main_comment_preserving(path: &Path, src: &str, config: &Config) -> Result<()> {
+    let header = comment_header(src).unwrap_or_default();
+    let canonical = ktav::to_string(config).context("serialise config to Ktav")?;
+    let body = persist_lock::render_update(Some(src), config, &header)
+        .context("serialise config to Ktav")?;
+    // Nothing is published unless the rewritten text parses to the very
+    // document the migration produced.
+    if ktav::parse(&body)? != ktav::parse(&canonical)? {
+        bail!("the rewritten config would not parse to the migrated document; not written");
+    }
+    crate::bridges_file::write_atomic(path, &body)
+}
+
+/// The genuine whole-line `##` comments of `src`. They are only offered as
+/// a header when stripping them from `src` parses to the very same
+/// document, so no content — not even a line inside a multiline scalar —
+/// can leak into the rewritten file as a comment.
+fn comment_header(src: &str) -> Option<String> {
+    let is_comment = |line: &str| line.trim_start().starts_with("##");
+    let mut header = src
+        .lines()
+        .filter(|line| is_comment(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if header.is_empty() {
+        return None;
+    }
+    header.push('\n');
+    let stripped = src
+        .lines()
+        .filter(|line| !is_comment(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (ktav::parse(&stripped).ok()? == ktav::parse(src).ok()?).then_some(header)
+}
+
+/// Write `src` to `<name>.bak-N` next to `path` — the first free N, created
+/// with `create_new` so a backup never overwrites anything, private
+/// (0o600 on Unix) and flushed to disk before the migration touches any
+/// other file.
+fn write_backup(path: &Path, src: &str) -> Result<PathBuf> {
     let name = path.file_name().unwrap_or_default();
-    (1..)
-        .map(|n| {
-            let mut candidate = name.to_os_string();
-            candidate.push(format!(".bak-{n}"));
-            path.with_file_name(candidate)
-        })
-        .find(|candidate| !candidate.exists())
-        .expect("an unbounded range yields a free backup name")
+    for n in 1.. {
+        let mut candidate = name.to_os_string();
+        candidate.push(format!(".bak-{n}"));
+        let backup = path.with_file_name(candidate);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&backup) {
+            Ok(mut file) => {
+                file.write_all(src.as_bytes())
+                    .with_context(|| format!("writing backup {}", backup.display()))?;
+                file.sync_all()
+                    .with_context(|| format!("syncing backup {}", backup.display()))?;
+                return Ok(backup);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("creating backup next to {}", path.display()))
+            }
+        }
+    }
+    unreachable!("an unbounded range yields a free backup name")
 }
 
 #[cfg(test)]

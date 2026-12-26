@@ -11,9 +11,15 @@ use std::sync::atomic::Ordering;
 use anyhow::{Context, Result};
 
 use crate::{BridgesConfig, Config, SAVE_SEQ};
+use persist_lock::{PathLock, CLI_LOCK_WAIT};
 
 /// Ktav comments are `##` lines (a single `#` is content).
 const HEADER: &str = "## Bridge pool of tor-socks5: lines, sources and health thresholds.\n\
+## The program rewrites this file as the pool changes; comments are preserved where possible.\n";
+/// Header older versions generated. A file that still starts with it exactly
+/// gets [`HEADER`] on the next save; any other text, including hand-edited
+/// headers, is left alone.
+const OLD_HEADER: &str = "## Bridge pool of tor-socks5: lines, sources and health thresholds.\n\
 ## The program rewrites this file as the pool changes; comments are not kept.\n";
 
 impl Config {
@@ -35,8 +41,17 @@ impl Config {
     pub fn write_bridges(&self, config_path: &Path) -> Result<()> {
         let path = Self::bridges_path(config_path);
         let old = fs::read_to_string(&path).ok();
-        let body = persist_lock::render_update(old.as_deref(), &self.bridges, HEADER)
-            .context("serialise bridges config to Ktav")?;
+        let old = old.map(|text| match text.strip_prefix(OLD_HEADER) {
+            Some(rest) => format!("{HEADER}{rest}"),
+            None => text,
+        });
+        let body = persist_lock::render_update_with_defaults(
+            old.as_deref(),
+            &self.bridges,
+            &BridgesConfig::default(),
+            HEADER,
+        )
+        .context("serialise bridges config to Ktav")?;
         write_atomic(&path, &body)
     }
 
@@ -45,6 +60,38 @@ impl Config {
     pub(crate) fn bridges_text(&self) -> Result<String> {
         let body = ktav::to_string(&self.bridges).context("serialise bridges config to Ktav")?;
         Ok(format!("{HEADER}{body}"))
+    }
+
+    /// Create the default configuration at `path` if the main config file
+    /// is missing, and return the configuration now on disk. Used by
+    /// `service install` and the default-file fallback of
+    /// [`Config::load_with_override`] so a fresh install also gets the
+    /// sibling bridges file, not just the main config. The existing main
+    /// config is left alone (it is re-read and returned); the existing
+    /// bridges pool is always preserved.
+    pub fn create_default(path: &Path) -> Result<Self> {
+        let _lock = PathLock::acquire_bounded(path, CLI_LOCK_WAIT)
+            .context("config write lock while creating the default config")?;
+        if path.try_exists()? {
+            return Self::from_file(path)
+                .with_context(|| format!("loading config from {}", path.display()));
+        }
+        let config = Config {
+            bridges: load(path)?,
+            onion_services: crate::onion_file::load(path)?,
+            // Both helpers fall back to their built-in defaults when the
+            // sibling file is missing, so this is safe for a fresh install.
+            ..Self::default()
+        };
+        let bridges_path = Self::bridges_path(path);
+        if !bridges_path.try_exists()? {
+            write_atomic(&bridges_path, &config.bridges_text()?)
+                .with_context(|| format!("creating bridges file {}", bridges_path.display()))?;
+        }
+        config
+            .write_main(path)
+            .with_context(|| format!("creating default config at {}", path.display()))?;
+        Ok(config)
     }
 }
 

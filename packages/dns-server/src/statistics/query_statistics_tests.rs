@@ -873,3 +873,63 @@ fn sibling_paths_replace_only_dns_cache_suffix() {
         "proxy.other.dns-popular"
     );
 }
+
+/// Deterministic Unix permission regression: a fresh database, its WAL/SHM
+/// siblings and the published snapshot must all be owner-only (0600), and
+/// reopening must tighten a database that was widened on disk. No sleeps or
+/// clocks beyond the fixture's fixed `NOW`.
+#[cfg(unix)]
+#[test]
+fn database_wal_shm_and_snapshot_permissions_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+    let fixture = Fixture::new();
+    let health = Health::default();
+    let mut store = fixture.store();
+    assert_eq!(
+        mode_of(&fixture.paths.database),
+        0o600,
+        "fresh database must be owner-only"
+    );
+    // A batch under WAL mode materializes the -wal/-shm siblings.
+    save(
+        &mut store,
+        &health,
+        &question("ExAmPlE.test", RecordType::A, DNSClass::IN),
+        101,
+        NOW,
+        NOW,
+    );
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = fixture.paths.database.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = std::path::PathBuf::from(sidecar);
+        assert_eq!(
+            mode_of(&sidecar),
+            0o600,
+            "{suffix} sibling must be owner-only"
+        );
+    }
+    let _snapshot = refresh(&mut store, NOW, &health);
+    assert_eq!(
+        mode_of(&fixture.paths.snapshot),
+        0o600,
+        "published snapshot must be owner-only"
+    );
+    drop(store);
+    // Reopen tightens a widened database through the opened handle.
+    std::fs::set_permissions(
+        &fixture.paths.database,
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let _store = fixture.store();
+    assert_eq!(
+        mode_of(&fixture.paths.database),
+        0o600,
+        "reopened database must be tightened"
+    );
+}

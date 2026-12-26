@@ -88,12 +88,78 @@ fn utc_second() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
+/// Owner-only (0600) statistics database on Unix. New files use `create_new`
+/// + mode 0600, so no wider mode ever exists. An existing regular file is
+/// tightened through the opened handle (not by path); symlinked or
+/// non-regular paths are refused and failures propagate: opening cannot
+/// proceed without a private database.
+#[cfg(unix)]
+fn restrict_database_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            if !std::fs::symlink_metadata(path)?.is_file() {
+                return Err(std::io::Error::other(
+                    "statistics database must be a regular file, not a symlink/directory",
+                ));
+            }
+            // mode() applies only at creation; reuse needs the handle.
+            std::fs::OpenOptions::new().write(true).open(path)?
+        }
+        Err(e) => return Err(e),
+    };
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+/// Tighten a SQLite WAL/SHM sibling; checked and tightened via the opened
+/// handle BEFORE SQLite opens them. Missing sidecar is fine; other failures
+/// propagate. No extra handle is left open while SQLite runs.
+#[cfg(unix)]
+fn restrict_sidecar_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = match path.symlink_metadata() {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        other => other?,
+    };
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(
+            "statistics WAL/SHM sibling must be a regular file",
+        ));
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn restrict_database_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    let _ = path;
+    Ok(())
+}
+
 impl Store {
     pub(super) fn open(paths: StatisticsPaths, now: i64) -> Result<Self> {
-        // Operator-owned local path; not a containment boundary against a
-        // hostile local user able to mutate the parent directory.
+        // Operator-owned local path, not a containment boundary.
         std::fs::create_dir_all(persist_lock::parent_dir(&paths.database))?;
         let ownership = PathLock::acquire_bounded(&paths.database, Duration::from_secs(2))?;
+        // Precreate owner-only under the path lock, so no concurrent opener
+        // races the create and SQLite never sees a wider mode.
+        restrict_database_permissions(&paths.database)?;
+        // Tighten crash leftovers before SQLite opens them, so no extra
+        // handle is ever held while SQLite owns these files.
+        #[cfg(unix)]
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = paths.database.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            restrict_sidecar_permissions(&std::path::PathBuf::from(sidecar))?;
+        }
         let mut connection = Connection::open(&paths.database)?;
         connection.busy_timeout(Duration::from_secs(2))?;
         // WAL remains locally inspectable; bounded page cache, file-backed
@@ -103,6 +169,8 @@ impl Store {
             PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
             PRAGMA journal_size_limit=4194304;",
         )?;
+        // WAL/SHM siblings may be (re)created by these pragmas; SQLite gives
+        // them the database file's mode, already owner-only.
         connection.execute_batch(SCHEMA)?;
         let (version, highwater, generation, refreshed_at): (i64, i64, i64, i64) = connection
             .query_row(

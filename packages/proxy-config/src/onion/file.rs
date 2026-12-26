@@ -18,6 +18,12 @@ use crate::{Config, OnionServiceEntry, SAVE_SEQ};
 /// Ktav comments are `##` lines (a single `#` is content).
 const HEADER: &str = "## Onion services of tor-socks5: the only source of the services.\n\
 ## `key` is the secret identity of a service: keep this file private.\n\
+## The program rewrites this file; comments are kept best effort.\n";
+/// Header older versions generated. A file that still starts with it exactly
+/// gets [`HEADER`] on the next save; any other text, including hand-edited
+/// headers, is left alone.
+const OLD_HEADER: &str = "## Onion services of tor-socks5: the only source of the services.\n\
+## `key` is the secret identity of a service: keep this file private.\n\
 ## The program rewrites this file; comments are not kept.\n";
 
 impl Config {
@@ -90,9 +96,15 @@ pub(crate) fn onion_text(services: &[OnionServiceEntry]) -> Result<String> {
 }
 
 /// The text for `services` in the file at `path`: the file as it is, with
-/// only the changed values edited, so the comments in it stay.
+/// only the changed values edited, so the comments in it stay. A file that
+/// still starts with the exact [`OLD_HEADER`] gets [`HEADER`] instead.
 fn updated_text(path: &Path, services: &[OnionServiceEntry]) -> Result<String> {
-    render(fs::read_to_string(path).ok().as_deref(), services)
+    let old = fs::read_to_string(path).ok();
+    let old = old.map(|text| match text.strip_prefix(OLD_HEADER) {
+        Some(rest) => format!("{HEADER}{rest}"),
+        None => text,
+    });
+    render(old.as_deref(), services)
 }
 
 fn render(old: Option<&str>, services: &[OnionServiceEntry]) -> Result<String> {
@@ -106,18 +118,13 @@ fn render(old: Option<&str>, services: &[OnionServiceEntry]) -> Result<String> {
 }
 
 /// Atomic write through [`persist_lock::TempFileGuard`] that keeps the key
-/// private: the temp file is restricted to its owner (Unix mode 0600) before
-/// any byte of the secret is written. On Windows there is no chmod; the file
-/// inherits the ACL of its directory, like every other file of the config.
+/// private: the guard creates the temp file restricted to its owner (Unix
+/// mode 0600) before any byte of the secret is written, so no chmod here.
+/// On Windows there is no chmod; the file inherits the ACL of its directory,
+/// like every other file of the config.
 fn write_private_atomic(path: &Path, body: &str) -> Result<()> {
     let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut guard = persist_lock::TempFileGuard::create(path, seq)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(guard.temp_path(), fs::Permissions::from_mode(0o600))
-            .context("restricting the onion services file to its owner")?;
-    }
     guard.write_all(body.as_bytes())?;
     guard.finish()?;
     Ok(())

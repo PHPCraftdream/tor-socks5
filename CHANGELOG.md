@@ -27,7 +27,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The program no longer rewrites a whole Ktav file when it saves one: for the bridges file, the onion services file, the users file and the main config (at `config migrate`) it edits only the values that changed (`ktav` 0.9's point editing) — a changed value is replaced in place, a new key is appended, a removed key or user is cut out — so the comments and layout you wrote stay. Where a lossless edit does not exist (for example a record added next to comment lines inside the same list), that part is replaced as a whole, and if even that fails the file is written from scratch as before; the saved file always reads back as exactly the state that was saved.
+- Persistence hardening for guarded data files. Default creation (first run) and
+  `service install` preserve an existing bridges file instead of overwriting it with
+  defaults. When a sparse existing bridges file is saved, omitted keys that equal the
+  built-in defaults are not re-added; the point editor keeps comments best-effort on
+  single array appends and on cuts of a subsequence of records, and a layout it cannot
+  handle may be rewritten canonically (the saved file always reads back as the saved
+  state). The `config migrate` backup is created with exclusive access and synced before
+  the new file replaces the old one. On Unix, new or replaced guarded data files and lock
+  files — main config, bridges, users, onion services, DNS history/cache — are
+  mode 0600, owned by the writing user; existing SQLite databases, their `-wal`/`-shm`
+  sidecars and their locks are tightened to 0600 on open; other legacy files with looser
+  modes are unchanged and must be checked manually. Directories must be protected too
+  (including Windows ACLs); run the CLI as the service user, on Unix and Windows alike.
+  Writer lock waits default to 15 seconds (the DNS statistics store: 2 seconds).
+  A parent-directory sync failure reported after the rename does not mean the save failed.
+- The program no longer rewrites a whole Ktav file when it saves one: for the bridges file, the onion services file, the users file and the main config (at `config migrate`) it edits only the values that changed (`ktav` 0.9's point editing) — a changed value is replaced in place, a new key is appended, a removed key or user is cut out. Best-effort comments survive single array appends and cuts of a subsequence of records; where a lossless edit does not exist, that part is replaced as a whole, and if even that fails the file is written from scratch as before; the saved file always reads back as exactly the state that was saved.
 - `ktav` is 0.9.0.
 - **Code-structure rule in CI now covers every code file**: at most 1000 lines per
   code file (Rust, Python, shell, PowerShell, C and the other code languages; blank

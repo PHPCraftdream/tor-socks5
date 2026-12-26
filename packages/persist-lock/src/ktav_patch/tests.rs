@@ -146,6 +146,65 @@ accounts: [\n\
 }
 
 #[test]
+fn a_single_record_is_appended_around_an_outer_comment() {
+    let commented = "listen: 127.0.0.1\n\
+port: 8080\n\
+## the roster lives here\n\
+accounts: [\n\
+\t## the first account\n\
+\t{\n\
+\t\tname: alice\n\
+\t\tenabled: true\n\
+\t}\n\
+]\n";
+    let mut state = parsed(commented);
+    state.accounts.push(account("carol", true));
+    let text = render_update(Some(commented), &state, "").unwrap();
+    assert!(text.contains("## the roster lives here"), "{text}");
+    assert!(text.contains("## the first account"), "{text}");
+    assert_eq!(parsed(&text), state);
+}
+
+#[test]
+fn nonadjacent_records_are_cut_out_and_the_comments_stay() {
+    let mut state = doc();
+    state.accounts = vec![account("bob", false)];
+    let text = render_update(Some(HAND_EDITED), &state, "").unwrap();
+    assert!(text.contains("## Main listener, do not touch."), "{text}");
+    assert!(text.contains("name: bob"), "{text}");
+    assert!(!text.contains("name: alice"), "{text}");
+    assert_eq!(parsed(&text), state);
+}
+
+#[test]
+fn nonadjacent_records_are_cut_out_with_a_comment_inside() {
+    let commented = "listen: 127.0.0.1\n\
+port: 8080\n\
+accounts: [\n\
+\t## the first account\n\
+\t{\n\
+\t\tname: alice\n\
+\t\tenabled: true\n\
+\t}\n\
+\t{\n\
+\t\tname: bob\n\
+\t\t## the middle account\n\
+\t\tenabled: false\n\
+\t}\n\
+\t{\n\
+\t\tname: carol\n\
+\t\tenabled: true\n\
+\t}\n\
+]\n";
+    // Drop the first and last records: the cut indices are not adjacent.
+    let mut state = parsed(commented);
+    state.accounts = vec![account("bob", false)];
+    let text = render_update(Some(commented), &state, "").unwrap();
+    assert!(text.contains("## the middle account"), "{text}");
+    assert_eq!(parsed(&text), state);
+}
+
+#[test]
 fn a_file_that_is_not_a_document_is_replaced() {
     let text = render_update(Some("listen: [\n"), &doc(), "## header\n").unwrap();
     assert!(text.starts_with("## header\n"), "{text}");

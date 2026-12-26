@@ -244,6 +244,43 @@ fn backups_never_overwrite_each_other() {
         fs::read_to_string(dir.join("tor-socks5.ktav.bak-1")).unwrap(),
         "earlier backup"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&report.backup).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "the backup is private");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The migrated main file keeps the section header comment that the old
+/// dotted layout carried, and the backup preserves the original text.
+#[test]
+fn migrated_main_keeps_the_header_comment_and_the_backup_holds_the_old_text() {
+    let dir = tmp_dir("comments");
+    let path = dir.join("tor-socks5.ktav");
+    let old = format!("## my settings\n{}", old_config());
+    fs::write(&path, &old).unwrap();
+
+    let report = migrated(migrate_config(&path).unwrap());
+    assert_eq!(
+        fs::read_to_string(&report.backup).unwrap(),
+        old,
+        "the backup holds the original text"
+    );
+
+    let main = fs::read_to_string(&path).unwrap();
+    assert!(main.contains("## my settings"), "{main}");
+    // The rewritten main must parse to the same document the migrated
+    // config holds — in particular, no key may end up commented out.
+    let config = Config::load_with_override(Some(&path))
+        .unwrap()
+        .into_config();
+    assert_eq!(
+        ktav::parse(&main).unwrap(),
+        ktav::parse(&ktav::to_string(&config).unwrap()).unwrap(),
+        "{main}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
