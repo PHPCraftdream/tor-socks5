@@ -150,7 +150,11 @@ of at most 128 tuples rather than collecting the entire history in memory.
 
 Between scans, when prefetch is enabled, the worker revisits up to **4,096 targets** serially based on
 TTL, with at least **60 seconds** between revisits to a target. This limit
-applies only to revisit scheduling, not to popularity publication. Refresh
+applies only to revisit scheduling, not to popularity publication. The same
+60-second completion-to-next-attempt floor covers **every** prefetch attempt of
+a target — primary scans, deferred attempts and revisits alike, including
+failed lookups and zero-TTL answers — so a target exchanged seconds before a
+new scan starts waits out the floor first. Refresh
 skips entries with **more than 60 seconds** of TTL remaining. The scheduling
 floor never extends a TTL; stale answers are never served.
 

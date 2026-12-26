@@ -66,7 +66,10 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   existing routes with foreground headroom, and never counts itself. Refresh
   skips entries with more than 60 seconds of TTL left. Between scans, serial
   TTL-based revisits track up to 4,096 targets, at least 60 seconds apart per
-  target. No stale answers are served. The history and prefetch settings are
+  target. That floor covers every prefetch attempt of a target — primary scans,
+  deferred attempts and revisits, including failed lookups and zero-TTL
+  answers — so a target exchanged seconds before a new scan starts waits out
+  the floor first. No stale answers are served. The history and prefetch settings are
   documented in the DNS guide and shipped example. Statistics are sensitive
   local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).

@@ -182,6 +182,12 @@ impl Store {
         // WAL/SHM siblings may be (re)created by these pragmas; SQLite gives
         // them the database file's mode, already owner-only.
         connection.execute_batch(SCHEMA)?;
+        // Refresh exclusion set in SQLite temp store; bounded by the ledger.
+        connection.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS onion_exclusions(
+            domain TEXT NOT NULL PRIMARY KEY
+            ) WITHOUT ROWID;",
+        )?;
         let (version, highwater, generation, refreshed_at): (i64, i64, i64, i64) = connection
             .query_row(
                 "SELECT schema_version,highwater,generation,refreshed_at FROM meta WHERE id=1",
@@ -491,10 +497,38 @@ impl Store {
             .ok_or_else(|| anyhow!("generation exhausted"))?;
         let transaction = self.connection.transaction()?;
         transaction.execute("DELETE FROM domain_summary", [])?;
+        transaction.execute("DELETE FROM onion_exclusions", [])?;
+        // GLOB only narrows candidates; exclusion is the parsed final label
+        // ("foo\.onion." is one label "foo.onion"), applied before SUM so
+        // excluded rows never overflow the aggregate.
+        {
+            let mut domains = transaction.prepare(
+                "SELECT DISTINCT domain FROM query_seconds
+                WHERE domain = 'onion.' OR domain GLOB '*.onion.'",
+            )?;
+            let mut rows = domains.query([])?;
+            let mut mark = transaction.prepare(
+                "INSERT INTO onion_exclusions(domain) VALUES(?1)
+                ON CONFLICT(domain) DO NOTHING",
+            )?;
+            while let Some(row) = rows.next()? {
+                let domain: String = row.get(0)?;
+                let name =
+                    Name::from_ascii(&domain).map_err(|_| anyhow!("invalid stored DNS name"))?;
+                if matches!(
+                    name.iter().next_back(),
+                    Some(label) if label.eq_ignore_ascii_case(b"onion")
+                ) {
+                    mark.execute(params![domain])?;
+                }
+            }
+        }
         transaction.execute(
             "INSERT INTO domain_summary(domain,count,refreshed_at,last_seen)
-            SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds
-            WHERE domain <> 'onion.' AND domain NOT GLOB '*.onion.'
+            SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds q
+            WHERE NOT EXISTS (
+                SELECT 1 FROM onion_exclusions e WHERE e.domain=q.domain
+            )
             GROUP BY domain",
             [self.highwater],
         )?;
