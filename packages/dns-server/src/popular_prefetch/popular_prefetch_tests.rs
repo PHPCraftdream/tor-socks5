@@ -626,7 +626,7 @@ async fn maintenance_only_publishes_without_page_or_refresh_io() {
     let state = Shared::default();
     let mut store = maintenance(&state, 2);
     let token = CancellationToken::new();
-    let mut run = Box::pin(schedule(
+    let mut run = std::pin::pin!(schedule(
         &mut store,
         exchange(state.clone(), ready_gate()),
         token.clone(),
