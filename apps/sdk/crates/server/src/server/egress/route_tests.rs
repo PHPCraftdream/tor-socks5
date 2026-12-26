@@ -5,13 +5,13 @@ use super::{
 use auth::{User, UsersConfig};
 use proxy_config::{PoolOverride, ProxyPool, Socks5Endpoint};
 
-const CONFIG_PATH: &std::path::Path = std::path::Path::new("tor-socks5.ktav");
+const CONFIG_PATH: &str = "tor-socks5.ktav";
 
 fn cli_hook(cfg: &crate::config::Config, users: &UsersConfig) -> anyhow::Result<()> {
     crate::validate_config_route_pools(
         cfg,
         users,
-        CONFIG_PATH,
+        std::path::Path::new(CONFIG_PATH),
         &tor_socks5_runtime::pt::PtBinary::Environment,
     )
 }
