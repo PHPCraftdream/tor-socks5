@@ -1,6 +1,47 @@
 //! Receipt trust-boundary regressions using real collector admission and SQLite.
 use super::*;
 
+#[tokio::test(start_paused = true)]
+async fn partial_batch_flushes_at_first_event_deadline() {
+    let fixture = Fixture::new();
+    let health = Arc::new(Health::default());
+    let (tx, rx) = mpsc::channel::<Command>(16);
+    let (done, finished) = oneshot::channel();
+    let worker = store::serve(
+        fixture.store(),
+        rx,
+        tx.downgrade(),
+        health.clone(),
+        || NOW,
+        done,
+    );
+    tokio::pin!(worker);
+    let tx = QueryStatistics { tx, health };
+    let query = question("delay.test", RecordType::A, DNSClass::IN);
+    for _ in 0..3 {
+        assert_eq!(tx.record_at(&query, NOW), RecordOutcome::Accepted);
+    }
+    assert_eq!(tx.status().accepted, 3);
+
+    // Poll once to drain ingress and arm the timer without advancing time.
+    tokio::select! {
+        biased;
+        () = &mut worker => panic!("collector exited before deadline"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(tx.status().saved, 0);
+    tokio::time::advance(BATCH_DELAY + Duration::from_millis(1)).await;
+    tokio::select! {
+        biased;
+        () = &mut worker => panic!("collector exited before shutdown"),
+        () = std::future::ready(()) => {}
+    }
+    assert_eq!(tx.status().saved, 3);
+    drop(tx);
+    worker.await;
+    finished.await.unwrap().unwrap();
+}
+
 /// Red if receipt<=collector-now is restored: ledger/popularity lose all 101.
 #[test]
 fn trusted_receipts_survive_collector_rollback_even_in_first_batch() {
@@ -88,8 +129,11 @@ async fn collector_persists_101_pre_rollback_receipts_and_qualifies_them() {
         let worker = StatisticsWorker {
             tx,
             health,
-            done: Some(finished),
-            thread: Some(thread),
+            owner: {
+                let mut owner = Reservation::claim(fixture.paths.database.clone()).unwrap();
+                owner.pending = Some(Pending::Running(finished, thread));
+                owner
+            },
         };
         started.await.unwrap().unwrap();
         assert_eq!(statistics.status().accepted, 0);
@@ -152,5 +196,86 @@ async fn collector_persists_101_pre_rollback_receipts_and_qualifies_them() {
         assert_eq!(totals.0, totals.1 + totals.2 + totals.3);
         assert_eq!(u64::try_from(totals.0).unwrap(), status.accepted);
         assert_eq!(u64::try_from(ledger.2).unwrap(), status.saved);
+    }
+}
+
+// No events: clock call one opens SQLite; call two is final publication.
+#[tokio::test(start_paused = true)]
+async fn forced_abort_retains_open_and_drain_until_same_store_recovery() {
+    for gate in [1, 2] {
+        let fixture = Fixture::new();
+        let paths = fixture.paths.clone();
+        let (entered, waiting) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let mut producer = tokio::spawn(async move {
+            let (_, worker) = StatisticsWorker::open_with(
+                paths,
+                move |paths, rx, tx, health, ready, done| {
+                    let mut call = 0;
+                    let mut entered = Some(entered);
+                    store::run_with_clock(paths, rx, tx, health, ready, done, move || {
+                        call += 1;
+                        if call == gate {
+                            entered.take().unwrap().send(()).unwrap();
+                            blocked.recv().unwrap();
+                        }
+                        1_600_000_000
+                    });
+                },
+                |_| panic!("fresh path"),
+            )
+            .await
+            .unwrap();
+            worker.shutdown().await.unwrap();
+        });
+        waiting.await.unwrap();
+        let budget = Duration::from_millis(1);
+        assert!(tokio::time::timeout(budget, &mut producer).await.is_err());
+        producer.abort();
+        assert!(producer.await.unwrap_err().is_cancelled());
+        let retained = || {
+            matches!(
+                WRITERS.lock().unwrap().get(&fixture.paths.database),
+                Some(Some(Pending::Running(..)))
+            )
+        };
+        assert!(retained());
+        // Even abandoning a recovery attempt must preserve the original join.
+        assert!(
+            tokio::time::timeout(budget, StatisticsWorker::open(fixture.paths.clone()))
+                .await
+                .is_err()
+        );
+        assert!(retained());
+        let mut results = Vec::new();
+        let (statistics, worker) = {
+            let restart =
+                StatisticsWorker::open_with(fixture.paths.clone(), store::run, |result| {
+                    results.push(result)
+                });
+            tokio::pin!(restart);
+            assert!(tokio::time::timeout(Duration::from_secs(3), &mut restart)
+                .await
+                .is_err());
+            assert!(Reservation::claim(fixture.paths.database.clone()).is_err());
+            // Force a real final publication error, not a mocked join result.
+            if gate == 2 {
+                fs::create_dir(&fixture.paths.snapshot).unwrap();
+            }
+            release.send(()).unwrap();
+            restart.await.unwrap()
+        };
+        assert_eq!(results.len(), 1);
+        assert_eq!(results.pop().unwrap().is_err(), gate == 2);
+        if gate == 2 {
+            fs::remove_dir(&fixture.paths.snapshot).unwrap();
+        }
+        let query = question("recovered.test", RecordType::A, DNSClass::IN);
+        assert_eq!(statistics.record(&query), RecordOutcome::Accepted);
+        worker.shutdown().await.unwrap();
+        assert!(!WRITERS
+            .lock()
+            .unwrap()
+            .contains_key(&fixture.paths.database));
     }
 }

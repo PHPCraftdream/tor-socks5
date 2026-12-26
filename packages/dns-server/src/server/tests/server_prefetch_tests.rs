@@ -16,7 +16,7 @@ fn run_and_refresh_remain_send_with_non_sync_factory() {
         overrides: Arc::new(vec![]),
         endpoints: Arc::new(RwLock::new(vec![])),
         route_probe: local::route_probe(),
-        statistics: None,
+        statistics: Arc::default(),
         client_access: Arc::new(AllowedClients::default()),
     };
     send(refresh_question(
@@ -74,8 +74,8 @@ async fn real_udp_tcp_refresh_replaces_fresh_typed_alias_and_negative_answers() 
         let udp = Arc::new(udp);
         let addr = udp.local_addr().unwrap();
         let (dir, mut worker, handle) = statistics::store().await;
-        let mut context = ctx(vec![DnsOverride { pattern: "*".into(), resolver: OverrideResolver::Dns { server: upstream_addr } }], vec![addr]);
-        context.statistics = Some(handle);
+        let context = ctx(vec![DnsOverride { pattern: "*".into(), resolver: OverrideResolver::Dns { server: upstream_addr } }], vec![addr]);
+        assert!(context.statistics.set(handle).is_ok());
         let backend = Arc::new(Semaphore::new(64));
         let mut listeners = Box::pin(futures::future::join(
             listener::udp_loop(udp, context.clone(), backend.clone()),
@@ -223,7 +223,7 @@ async fn gated_background_leaves_foreground_responsive_and_cancel_releases_permi
             overrides: Arc::new(vec![DnsOverride { pattern: "foreground.example".into(), resolver: OverrideResolver::Dns { server: upstream_addr } }]),
             endpoints: Arc::new(RwLock::new(vec![addr])),
             route_probe: local::route_probe(),
-            statistics: None,
+            statistics: Arc::default(),
             client_access: Arc::new(AllowedClients::default()),
         };
         let warm = request("cached.example.", RecordType::TXT, 5);
@@ -280,7 +280,7 @@ async fn expired_refresh_deadline_drops_pending_acquisition_and_preserves_cache(
             overrides: Arc::new(vec![]),
             endpoints: Arc::new(RwLock::new(vec![])),
             route_probe: local::route_probe(),
-            statistics: None,
+            statistics: Arc::default(),
             client_access: Arc::new(AllowedClients::default()),
         };
         let req = request("deadline.example.", RecordType::A, 1);
@@ -324,7 +324,7 @@ async fn unavailable_tor_and_expired_admission_keep_cache_then_next_refresh_reco
             overrides: Arc::new(vec![]),
             endpoints: Arc::new(RwLock::new(vec![])),
             route_probe: local::route_probe(),
-            statistics: None,
+            statistics: Arc::default(),
             client_access: Arc::new(AllowedClients::default()),
         };
         context.cache.insert(

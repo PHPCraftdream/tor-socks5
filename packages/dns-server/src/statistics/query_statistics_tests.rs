@@ -656,6 +656,37 @@ fn restore_validates_minimum_rowid_without_skipping_or_repeating() {
     assert_eq!(invalid, 1);
 }
 
+/// The production next-page cursor must be constant-cost at any offset: VmStep
+/// counts for a full 128-row page must not scale with the keyset position.
+#[test]
+fn restore_next_page_keyset_does_not_scale_with_offset() {
+    let database = Connection::open_in_memory().unwrap();
+    database
+        .execute_batch(
+            "CREATE TABLE query_seconds(domain TEXT NOT NULL,
+        rr_type INTEGER NOT NULL, class INTEGER NOT NULL,
+        second INTEGER NOT NULL, count INTEGER NOT NULL)",
+        )
+        .unwrap();
+    let mut insert = database
+        .prepare("INSERT INTO query_seconds VALUES('d.test',1,1,1,1)")
+        .unwrap();
+    for _ in 0..4096 {
+        insert.execute([]).unwrap();
+    }
+    drop(insert);
+    // Cursor 3968 leaves exactly one full 128-row page, so both runs are full.
+    let steps = |cursor: i64| -> i32 {
+        let mut statement = database.prepare(store::RESTORE_NEXT_PAGE_SQL).unwrap();
+        let mut rows = statement.query(params![cursor]).unwrap();
+        while rows.next().unwrap().is_some() {}
+        // Rows borrow the statement; drop them before reading its status.
+        drop(rows);
+        statement.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    assert!(steps(3968) <= steps(0) * 2, "keyset scaled with offset");
+}
+
 /// Deterministic witness for try_send completing before the producer's
 /// accepted increment: SQL commits and a refresh both run in that interval.
 /// Disk accepted must cover completed work without changing producer counters.

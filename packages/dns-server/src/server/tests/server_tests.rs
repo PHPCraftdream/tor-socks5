@@ -120,7 +120,7 @@ fn ctx(
         overrides: Arc::new(overrides),
         endpoints: Arc::new(RwLock::new(endpoints)),
         route_probe: local::route_probe(),
-        statistics: None,
+        statistics: Arc::default(),
         client_access: Arc::new(AllowedClients::default()),
     }
 }
@@ -742,7 +742,7 @@ async fn expired_total_deadline_cancels_tunnel_acquisition() {
         overrides: Arc::new(vec![]),
         endpoints: Arc::new(RwLock::new(vec![])),
         route_probe: local::route_probe(),
-        statistics: None,
+        statistics: Arc::default(),
         client_access: Arc::new(AllowedClients::default()),
     };
     let deadline = Instant::now();
@@ -778,7 +778,7 @@ async fn scoped_cancellation_releases_pending_tunnel_and_unavailable_tor_servfai
         overrides: Arc::new(vec![]),
         endpoints: Arc::new(RwLock::new(vec![addr])),
         route_probe: local::route_probe(),
-        statistics: None,
+        statistics: Arc::default(),
         client_access: Arc::new(AllowedClients::default()),
     };
     let mut service = Box::pin(listener::udp_loop(udp, ctx, backend.clone()));
@@ -803,7 +803,7 @@ async fn scoped_cancellation_releases_pending_tunnel_and_unavailable_tor_servfai
         overrides: Arc::new(vec![]),
         endpoints: Arc::new(RwLock::new(vec![])),
         route_probe: local::route_probe(),
-        statistics: None,
+        statistics: Arc::default(),
         client_access: Arc::new(AllowedClients::default()),
     };
     let req = request("unavailable.example.", RecordType::TXT, 902);

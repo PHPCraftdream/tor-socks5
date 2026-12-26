@@ -89,8 +89,21 @@ not monitored or rebound.
 
 ## Query popularity and background refresh
 
-When the DNS listener is enabled, it opens a separate payload-free statistics
-store before receiving queries. Each supported, parsed request with a question
+UDP and TCP serve requests while the separate payload-free statistics store
+opens. Early requests are not counted or replayed. If opening fails, DNS
+continues without accounting or prefetch. Shutdown releases both sockets
+before waiting for a pending open and closing any returned worker, without
+starting prefetch.
+
+After forced cancellation, the next statistics open for the same database path
+in the same process waits for the previous writer to finish before starting a
+new one. It waits in repeated two-second intervals, logging a warning each time
+an interval expires. UDP and TCP keep serving without accounting or prefetch
+while the open is pending. If the previous writer returned an error, recovery
+logs it and proceeds with the new open. This in-process recovery is not
+guaranteed if the process exits.
+
+Once accounting starts, each supported, parsed request with a question
 counts its **first** question once, before local policy, cache, backend admission
 or overload handling. Case and the DNS root spelling are normalized; name/type/
 class remain distinct observations. Malformed packets, response packets, missing
@@ -130,7 +143,9 @@ classes, timestamps and counts), though no client address, full query/answer
 packet or answer data is stored. Protect the operator-owned cache directory;
 this is not encryption or protection against another user who can modify that
 directory. Ingress is bounded (4096 messages), nonblocking and drop-newest
-(queue-full), with 256-event SQL batches on one dedicated thread. Slow healthy
+(queue-full). A dedicated thread flushes SQL batches at 256 events or 20 ms
+after the first event. Later events do not reset the timer. Refresh and shutdown
+flush pending events without waiting for the deadline. Slow healthy
 maintenance/publication can also fill the queue; pressure drops do not necessarily
 mean a disk fault. Acceptance means queued, **not
 already durable**. Accounting failures are logged; foreground service continues

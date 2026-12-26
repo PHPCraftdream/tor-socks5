@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -82,7 +82,7 @@ struct QueryCtx<T> {
     /// Actual UDP and TCP endpoints, never configured port-zero placeholders.
     endpoints: Arc<RwLock<Vec<SocketAddr>>>,
     route_probe: local::RouteProbe,
-    statistics: Option<QueryStatistics>,
+    statistics: Arc<OnceLock<QueryStatistics>>,
     // Политика доступа клиентов компилируется из конфига один раз (serde-
     // валидация до старта); в hot path разбора пакета её нет — только проверка
     // скомпилированных правил.
@@ -257,17 +257,7 @@ where
         };
         let _ = ready.send(Ok(addresses));
     }
-    let (statistics, worker) = match StatisticsWorker::open(StatisticsPaths::from_cache_path(
-        &cache_path,
-    ))
-    .await
-    {
-        Ok((handle, worker)) => (Some(handle), Some(worker)),
-        Err(error) => {
-            warn!(%error, "DNS query accounting degraded: statistics unavailable; prefetch disabled");
-            (None, None)
-        }
-    };
+    let opening = StatisticsWorker::open(StatisticsPaths::from_cache_path(&cache_path));
     let ctx = QueryCtx {
         tunnel,
         cache: cache.clone(),
@@ -275,13 +265,13 @@ where
         overrides: Arc::new(overrides),
         endpoints: Arc::new(RwLock::new(endpoints)),
         route_probe: local::route_probe(),
-        statistics,
+        statistics: Arc::default(),
         client_access: Arc::new(client_access),
     };
     serve_owned_lifecycle(
         (udp_sockets, tcp_listeners, retry),
         ctx,
-        worker,
+        opening,
         shutdown,
         |worker| async move {
             if let Some(worker) = worker {
@@ -303,7 +293,7 @@ where
 async fn serve_owned_lifecycle<T, F, Drain, Drained, Stopped, Make, Save>(
     listeners: (Vec<Arc<UdpSocket>>, Vec<TcpListener>, Vec<String>),
     ctx: QueryCtx<T>,
-    worker: Option<StatisticsWorker>,
+    opening: impl Future<Output = Result<(QueryStatistics, StatisticsWorker)>>,
     shutdown: CancellationToken,
     drain: Drain,
     networking_stopped: Stopped,
@@ -335,10 +325,40 @@ where
         async move {
             let mut networking = Box::pin(networking);
             let stop_prefetch = CancellationToken::new();
-            let mut worker = worker;
+            tokio::pin!(opening);
+            // Retain the same open future through shutdown. Late replies go
+            // directly to the drain, bypassing publication and prefetch.
+            let startup = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => Err(Ok(())),
+                result = &mut networking => Err(result),
+                opened = &mut opening => Ok(opened),
+            };
+            let mut worker = match startup {
+                Err(result) => {
+                    drop(networking);
+                    networking_stopped();
+                    let worker = opening.await.ok().map(|(_, worker)| worker);
+                    if let Err(error) = drain(worker).await {
+                        warn!(%error, "DNS statistics cleanup failed");
+                    }
+                    return result;
+                }
+                Ok(Ok((handle, worker))) => {
+                    let _ = refresh_ctx.statistics.set(handle);
+                    Some(worker)
+                }
+                Ok(Err(error)) => {
+                    warn!(%error, "DNS query accounting degraded: statistics unavailable; prefetch disabled");
+                    None
+                }
+            };
             {
                 let mut scheduler_done = worker.is_none();
                 let scheduler = async {
+                    if stop_prefetch.is_cancelled() {
+                        return Ok(());
+                    }
                     if let Some(worker) = worker.as_mut() {
                         crate::popular_prefetch::run(worker, move |question| {
                             refresh_question(refresh_ctx.clone(), question, refresh_backend.clone())
@@ -808,7 +828,7 @@ where
 }
 
 fn record_question<T>(ctx: &QueryCtx<T>, question: &Query) {
-    if let Some(statistics) = &ctx.statistics {
+    if let Some(statistics) = ctx.statistics.get() {
         match statistics.record(question) {
             RecordOutcome::Accepted => {}
             RecordOutcome::DroppedFull => {

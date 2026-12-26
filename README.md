@@ -40,8 +40,10 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. Payload-free query statistics
-  persist popular names and observed types/classes; startup/two-hour background
+  absolute 30-second miss deadline produce SERVFAIL. DNS serves while the optional
+  statistics store opens. Early queries are not counted or replayed. Query statistics
+  persist popular names and observed types/classes. Batches flush at 256 events
+  or 20 ms after the first event, whichever comes first. Startup/two-hour background
   refresh uses existing routes with foreground headroom and never counts itself.
   Statistics are sensitive local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).

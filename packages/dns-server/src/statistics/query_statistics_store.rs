@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS popular_targets (
 );
 ";
 
+/// Subsequent restore pages: prepared once, keyset-seek per page.
+pub(super) const RESTORE_NEXT_PAGE_SQL: &str =
+    "SELECT rowid,domain FROM query_seconds WHERE rowid>?1 ORDER BY rowid LIMIT 128";
+
 #[derive(Default)]
 struct BatchClasses {
     saved: u64,
@@ -263,15 +267,23 @@ impl Store {
             params![cutoff, self.highwater.min(now)],
         )?)?;
         let mut after: Option<i64> = None;
+        // Split cursor: first page has no predicate; later pages keyset-seek.
+        let mut first =
+            tx.prepare("SELECT rowid,domain FROM query_seconds ORDER BY rowid LIMIT 128")?;
+        let mut next = tx.prepare(RESTORE_NEXT_PAGE_SQL)?;
         loop {
-            let mut statement = tx.prepare(
-                "SELECT rowid,domain FROM query_seconds WHERE ?1 IS NULL OR rowid>?1 ORDER BY rowid LIMIT 128")?;
-            let rows = statement
-                .query_map([after], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(statement);
+            let rows = match after {
+                None => first
+                    .query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+                Some(cursor) => next
+                    .query_map([cursor], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            };
             if rows.is_empty() {
                 break;
             }
@@ -293,6 +305,8 @@ impl Store {
         tx.execute("UPDATE meta SET invalid_restored=invalid_restored+?1,
             last_error=CASE WHEN ?1>0 THEN 'discarded invalid/expired restored rows' ELSE last_error END
             WHERE id=1", [invalid])?;
+        drop(first);
+        drop(next);
         tx.commit()?;
         Ok(())
     }
@@ -651,14 +665,14 @@ pub(super) fn run(
 // Instance-local clock injection exercises the real collector and accounting.
 pub(super) fn run_with_clock(
     paths: StatisticsPaths,
-    mut rx: mpsc::Receiver<Command>,
+    rx: mpsc::Receiver<Command>,
     tx: mpsc::WeakSender<Command>,
     health: Arc<Health>,
     ready: oneshot::Sender<Result<()>>,
     done: oneshot::Sender<Result<()>>,
     mut clock: impl FnMut() -> i64,
 ) {
-    let mut store = match Store::open(paths, clock()) {
+    let store = match Store::open(paths, clock()) {
         Ok(store) => store,
         Err(error) => {
             health.error(&error);
@@ -691,11 +705,62 @@ pub(super) fn run_with_clock(
             return;
         }
     }
+    // Build the runtime before signalling readiness so startup cancellation
+    // sees either a ready loop or a done error, never a thread parked in
+    // between with both channels unresolved.
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let error = anyhow!(error);
+            health.error(&error);
+            let _ = done.send(Err(error));
+            return;
+        }
+    };
     // Receiver cancellation means startup abandoned, so close/drain immediately.
     if ready.send(Ok(())).is_err() {
         health.stopping.store(true, Ordering::Release);
     }
+    runtime.block_on(serve(store, rx, tx, health, clock, done));
+}
+
+/// One helper performs the flush so the deadline path, the capacity path and
+/// every barrier path share identical accounting.
+fn flush_batch(
+    store: &mut Store,
+    batch: &mut Vec<Event>,
+    clock: &mut impl FnMut() -> i64,
+    health: &Health,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let already_faulted = store.fault.is_some();
+    if let Err(error) = store.batch(batch, clock(), health) {
+        if !already_faulted {
+            health.error(&error);
+        }
+    }
+    batch.clear();
+}
+
+/// Runtime-agnostic collector loop; offline tests can drive it directly on a
+/// paused-clock runtime and prove the delayed-batch deadline deterministically.
+pub(super) async fn serve(
+    mut store: Store,
+    mut rx: mpsc::Receiver<Command>,
+    tx: mpsc::WeakSender<Command>,
+    health: Arc<Health>,
+    mut clock: impl FnMut() -> i64,
+    done: oneshot::Sender<Result<()>>,
+) {
     let mut batch = Vec::with_capacity(BATCH_CAPACITY);
+    // Monotonic deadline anchored at the first event of a partial batch; None
+    // when no partial batch is pending.
+    let mut deadline: Option<tokio::time::Instant> = None;
     let mut next = None;
     loop {
         if health.stopping.load(Ordering::Acquire) {
@@ -708,14 +773,42 @@ pub(super) fn run_with_clock(
             while health.admission.load(Ordering::Acquire) != ADMISSION_STOP {
                 std::thread::park_timeout(Duration::from_millis(1));
             }
+            // Admitted-but-unsaved events must reach the ledger before the
+            // channel closes and draining begins.
+            flush_batch(&mut store, &mut batch, &mut clock, &health);
+            deadline = None;
             rx.close();
         }
-        let command = next.take().or_else(|| rx.blocking_recv());
+        // Same loop shape as before: drain a held-back command first, else
+        // wait for the next one — indefinitely without a partial batch, or
+        // until the fixed first-event deadline while one is pending.
+        let command = match next.take() {
+            Some(command) => Some(command),
+            None => match deadline {
+                None => rx.recv().await,
+                Some(delay) => match tokio::time::timeout_at(delay, rx.recv()).await {
+                    Ok(command) => command,
+                    // Deadline elapsed: flush the partial batch without
+                    // waiting for BATCH_CAPACITY or the next command.
+                    Err(_elapsed) => {
+                        flush_batch(&mut store, &mut batch, &mut clock, &health);
+                        deadline = None;
+                        continue;
+                    }
+                },
+            },
+        };
         let Some(command) = command else {
+            flush_batch(&mut store, &mut batch, &mut clock, &health);
             break;
         };
         match command {
             Command::Record(event) => {
+                // Anchor the deadline once at the first event of the batch;
+                // later events in the same batch never re-anchor it.
+                if batch.is_empty() {
+                    deadline = Some(tokio::time::Instant::now() + BATCH_DELAY);
+                }
                 batch.push(event);
                 while batch.len() < BATCH_CAPACITY {
                     match rx.try_recv() {
@@ -724,21 +817,21 @@ pub(super) fn run_with_clock(
                             next = Some(command);
                             break;
                         }
-                        Err(
-                            mpsc::error::TryRecvError::Empty
-                            | mpsc::error::TryRecvError::Disconnected,
-                        ) => break,
+                        // Empty with a partial batch: keep holding it until
+                        // the fixed first-event deadline or a later command.
+                        Err(_) => break,
                     }
                 }
-                let already_faulted = store.fault.is_some();
-                if let Err(error) = store.batch(&batch, clock(), &health) {
-                    if !already_faulted {
-                        health.error(&error);
-                    }
+                if batch.len() >= BATCH_CAPACITY {
+                    flush_batch(&mut store, &mut batch, &mut clock, &health);
+                    deadline = None;
                 }
-                batch.clear();
             }
             Command::Refresh(reply) => {
+                // Barrier: every admitted event is durable before a
+                // generation is created from it.
+                flush_batch(&mut store, &mut batch, &mut clock, &health);
+                deadline = None;
                 let result = store
                     .refresh(clock(), &tx, &health, false)
                     .and_then(|snapshot| snapshot.ok_or_else(|| anyhow!("missing generation")));
@@ -758,6 +851,10 @@ pub(super) fn run_with_clock(
                 after,
                 reply,
             } => {
+                // Barrier: preserve FIFO — pending events stay ordered ahead
+                // of any command that observes the store.
+                flush_batch(&mut store, &mut batch, &mut clock, &health);
+                deadline = None;
                 let result = store.page(lease.generation, after);
                 if let Err(error) = &result {
                     health.error(error);
@@ -765,7 +862,11 @@ pub(super) fn run_with_clock(
                 // Cancelled read no longer wants the page.
                 let _ = reply.send(result);
             }
-            Command::Wake => {}
+            Command::Wake => {
+                // Wake is a barrier: queued work was admitted; make it durable.
+                flush_batch(&mut store, &mut batch, &mut clock, &health);
+                deadline = None;
+            }
         }
     }
     let result = store.refresh(clock(), &tx, &health, true).map(|_| ());
