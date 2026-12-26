@@ -92,7 +92,7 @@ impl Drop for HandlerRunGuard {
 
 async fn run_server_inner(
     set_stage: &mut (impl FnMut(crate::api::ServerStage) + Send),
-    on_ready: &mut (impl FnMut(Vec<std::net::SocketAddr>) + Send),
+    on_ready: &mut (impl FnMut(crate::api::Ready) + Send),
     args: ServerArgs,
     shutdown: impl std::future::Future<Output = ()> + Send,
     writer_started: &std::sync::atomic::AtomicBool,
@@ -103,7 +103,7 @@ async fn run_server_inner(
 }
 async fn run_server_body(
     set_stage: &mut (impl FnMut(crate::api::ServerStage) + Send),
-    on_ready: &mut (impl FnMut(Vec<std::net::SocketAddr>) + Send),
+    on_ready: &mut (impl FnMut(crate::api::Ready) + Send),
     args: ServerArgs,
     shutdown: impl std::future::Future<Output = ()> + Send,
     writer_started: &std::sync::atomic::AtomicBool,
@@ -130,7 +130,11 @@ async fn run_server_body(
         dns_startup_policy,
         test_hooks,
     } = args;
+    let (dns_tx, dns_rx) = tokio::sync::watch::channel(Vec::new());
     let mut ctx = phases::RunContext {
+        dns_tx: Some(dns_tx),
+        dns_rx,
+        metrics: None,
         handler_guard: None,
         registry_guard: None,
         producer_guard: None,
@@ -192,6 +196,12 @@ async fn run_server_body(
     ctx.producer_guard = Some(producers::RunGuard(producer_owner.clone()));
     let producer_token = producer_owner.token();
 
+    let metrics = crate::ServerMetrics::new(
+        ctx.egress.is_none(),
+        ctx.cfg.dns_server.enabled.then(|| ctx.dns_rx.clone()),
+    );
+    (ctx.on_ready)(crate::api::Ready::Metrics(metrics.clone()));
+    ctx.metrics = Some(metrics);
     phases::phase_bootstrap(&mut ctx, &producer_owner, &producer_token).await?;
     if ctx.cancelled {
         return Ok(());

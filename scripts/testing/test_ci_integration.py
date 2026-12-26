@@ -299,8 +299,16 @@ class External(unittest.TestCase):
         self.assertIsNone(result["full_trigger"])
         # paths — из merge-дерева: тесты исполняются в нём.
         self.assertEqual(result["paths"], sorted(["packages/auth/src/lib.rs", "packages/proxy-config/src/lib.rs"]))
-        # Негативы: base не первый родитель; head=checkout (не проходит merge-proof); push head≠checkout.
-        self.planner("--event", "pull_request", "--base", self.base, "--head", source, ok=False)
+        # База события отстала (базовая ветка ушла вперёд): тот же набор путей.
+        advanced = self.planner("--event", "pull_request", "--base", self.base, "--head", source)
+        self.assertEqual(advanced["paths"], result["paths"])
+        self.git("checkout", "-q", "-b", "unrelated", self.base)
+        self.put("docs/unrelated.md", "посторонняя ветка\n")
+        self.commit("посторонняя ветка")
+        unrelated = self.head()
+        self.git("checkout", "-q", merge)
+        # Негативы: base не предок первого родителя; head=checkout; push head≠checkout.
+        self.planner("--event", "pull_request", "--base", unrelated, "--head", source, ok=False)
         self.planner("--event", "pull_request", "--base", target, "--head", merge, ok=False)
         self.planner("--event", "push", "--base", target, "--head", source, ok=False)
 

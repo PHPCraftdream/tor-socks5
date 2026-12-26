@@ -48,6 +48,48 @@ tor-socks5 --config /etc/tor-socks5/tor-socks5.ktav service install
   SCM **Stop** control. The installed image path carries an internal marker argument so the
   binary enters SCM mode automatically; you never pass it by hand.
 
+On Windows, both the **Stop** and **Shutdown** controls signal the same clean
+shutdown: the control handler returns immediately and the shutdown future
+reports `STOP_PENDING` (checkpoint 1) before cleanup starts. The 180-second
+wait hint sent with that report is a hint to the SCM so it does not mark the
+service as hung early — it is not a deadline the cleanup must meet. `Stopped`
+is reported exactly once at the end, with the retained exit code.
+
+## Startup retries
+
+In the CLI — foreground, `--angel`, and Windows SCM runs alike — retries are
+keyed to the SDK failure stage: every plain `Bind`/`Startup` failure of the
+SDK server is retried up to 3 more times after 5, 10 and 20 seconds (35 s
+total backoff), with up to 199 ms of jitter added to each delay. The retry is
+by stage, not by cause: even a permanent setting such as an empty listener
+list or missing bridges still consumes the backoff. Config load/parse and
+SDK `Config`/`Runtime`/`Cleanup` failures are returned unchanged and are
+never retried. Waiting for the next attempt is interrupted by shutdown, so a
+stop during a backoff exits promptly.
+
+For Tor bootstrap failures the diagnostic includes a recognized cause such
+as a timeout, or an I/O error kind and OS code when available. Other nested
+causes are reported as `initialization failed` to avoid copying sensitive
+text. Windows service API errors also include the OS code when available.
+
+This is not automatic restart: it only covers the initial startup window. Once
+a service process exits, whether it is relaunched is decided by the OS
+supervisor's policy (on Windows, the SCM recovery options).
+
+## Windows service fatal diagnostics
+
+The Windows service has no console, and tracing only starts after the config
+parses. Every fatal path is therefore persisted best effort (append, one
+record per line) to a sibling of the pinned config:
+`<config-stem>.service-diagnostic.log` — e.g. `tor-socks5.service-diagnostic.log`
+next to `tor-socks5.ktav`. The file lives in the configuration directory; keep
+that directory and this file protected — panic messages can contain sensitive
+data. Config-parse failures are never written verbatim
+(their text can echo secrets): only the fixed top-level message "loading proxy
+configuration" reaches the diagnostic, and parse details are withheld. Panics
+(setup and run) and fatal errors are recorded the same way; if the sink itself
+cannot be written, only the SCM exit code remains.
+
 ## Privileges
 
 Installing a system-wide service requires administrator/root privileges (the underlying
@@ -93,12 +135,14 @@ log.file: /var/log/tor-socks5.log
 | | `--angel` | `service install` |
 |---|---|---|
 | Backgrounds itself | yes | runs foreground under a supervisor |
-| Restart on crash | no | yes (supervisor policy) |
+| Restart on crash | no | depends on supervisor policy |
 | Start on boot | no | yes |
 | Windows | not supported | yes (SCM) |
 
-`service install` registers with systemd / launchd / `rc.d` / the Windows SCM, which handles
-supervision, automatic restart, and start-on-boot. For most servers, prefer `service install`.
+`service install` registers with systemd / launchd / `rc.d` / the Windows SCM,
+which handles supervision and start-on-boot; whether a crashed service is
+restarted automatically depends on the supervisor's configured policy (on
+Windows, the SCM recovery options). For most servers, prefer `service install`.
 Reach for `--angel` for quick background runs on a host where you do not want (or cannot) install
 a full service unit — e.g. an ad-hoc run from a shell, a container entrypoint without an init
 system, or a one-off behind a process supervisor that only needs a PID file.

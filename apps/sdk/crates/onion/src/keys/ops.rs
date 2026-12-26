@@ -54,7 +54,7 @@ pub struct GroupSpec {
 
 impl GroupSpec {
     /// A group named `name` whose client uses `bridges` bridges (`None`: the
-    /// count the file states, `1` for a new service).
+    /// count the file states, `2` for a new service).
     ///
     /// Both values go through [`proxy_config::check_group_args`], the check
     /// the onion services file itself is read with, so a CLI flag and a value
@@ -89,6 +89,24 @@ impl GroupSpec {
     pub fn bridges(&self) -> Option<u8> {
         self.bridges
     }
+}
+
+/// Reject a nickname that aliases an existing config entry under ASCII
+/// case-insensitive filesystem semantics. Do this before identity generation,
+/// key import, or any keystore/config write, including forced replacement.
+fn reject_case_alias(config_path: &Path, nick: &HsNickname) -> Result<(), KeysError> {
+    let name = nick.to_string();
+    if let Some(existing) = Config::read_onion_services(config_path)?
+        .into_iter()
+        .find(|entry| entry.nickname.eq_ignore_ascii_case(&name) && entry.nickname != name)
+    {
+        return Err(anyhow::anyhow!(
+            "nickname {name:?} differs from existing nickname {:?} only in case",
+            existing.nickname
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Whether `nick` already has an identity: a key in the onion services file,
@@ -158,6 +176,7 @@ pub fn create_service_with_group(
     group: Option<&GroupSpec>,
 ) -> Result<Recorded, KeysError> {
     let nick = store::nickname(nick)?;
+    reject_case_alias(config_path, &nick)?;
     if identity_exists(config_path, keystore_dir, &nick)? && !force {
         return Err(KeysError::IdentityExists(nick.to_string()));
     }
@@ -169,6 +188,7 @@ pub fn create_service_with_group(
     // Only the short tail runs under the lock: re-check under it, then
     // compute and record.
     let _lock = store::lock(keystore_dir)?;
+    reject_case_alias(config_path, &nick)?;
     if identity_exists(config_path, keystore_dir, &nick)? && !force {
         return Err(KeysError::IdentityExists(nick.to_string()));
     }
@@ -256,10 +276,12 @@ pub fn import_identity_with_group(
     group: Option<&GroupSpec>,
 ) -> Result<Recorded, KeysError> {
     let nick = store::nickname(nick)?;
+    reject_case_alias(config_path, &nick)?;
     let bytes =
         Zeroizing::new(std::fs::read(file).with_context(|| format!("reading {}", file.display()))?);
     let key = store::parse_identity_file(&bytes, &nick, keystore_dir)?;
     let _lock = store::lock(keystore_dir)?;
+    reject_case_alias(config_path, &nick)?;
     if identity_exists(config_path, keystore_dir, &nick)? && !force {
         return Err(KeysError::IdentityExists(nick.to_string()));
     }
@@ -289,12 +311,16 @@ pub fn remove_service(
 ) -> Result<(), KeysError> {
     let nick = store::nickname(nick)?;
     let _lock = store::lock(keystore_dir)?;
-    // Without the file there is nothing to remove: the transaction below
-    // would otherwise create an empty file.
-    if !Config::onion_path(config_path).exists() {
-        return Err(KeysError::NotFound(nick.to_string()));
-    }
+    // Validate the requested mutation before touching any keystore copy.
     let name = nick.to_string();
+    let services = Config::read_onion_services(config_path)?;
+    if !services.iter().any(|entry| entry.nickname == name) {
+        return Err(KeysError::NotFound(name));
+    }
+    // Remove dependent group copies first, while retaining the authoritative
+    // process copy until the config commit succeeds. A failed cleanup leaves
+    // the service and its key intact and can be retried.
+    forget_group_keystore_copies(keystore_dir, &nick)?;
     let removed = Config::update_onion_services(config_path, |services| {
         let before = services.len();
         services.retain(|entry| entry.nickname != name);
@@ -303,7 +329,7 @@ pub fn remove_service(
     if !removed {
         return Err(KeysError::NotFound(name));
     }
-    forget_keystore_copy(keystore_dir, &nick)?;
+    forget_process_keystore_copy(keystore_dir, &nick)?;
     Ok(())
 }
 
@@ -335,6 +361,9 @@ fn record_identity(
     let key = IdentityKey::new(store::encode_key(key_bytes)).map_err(anyhow::Error::msg)?;
     let name = nick.to_string();
     let address = address.to_owned();
+    // Clear all group copies before committing any identity mutation, while
+    // the process copy remains available until the config write succeeds.
+    forget_group_keystore_copies(keystore_dir, nick)?;
     let ports_enabled = Config::update_onion_services(config_path, |services| {
         let service = services.iter_mut().find(|entry| entry.nickname == name);
         match service {
@@ -374,15 +403,107 @@ fn record_identity(
             }
         }
     })?;
-    forget_keystore_copy(keystore_dir, nick)?;
+    forget_process_keystore_copy(keystore_dir, nick)?;
     Ok(ports_enabled)
 }
 
-/// Drop the keystore's copy of `nick`: the file is the source, and the next
-/// launch writes the key it holds back into the keystore.
-fn forget_keystore_copy(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysError> {
+/// Drop `nick`'s process keystore copy after the config commit. Group copies
+/// have already been cleared by the caller while the process copy remained
+/// available as the recovery source.
+fn forget_process_keystore_copy(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysError> {
     if store::identity_file(keystore_dir, nick).is_some() {
         store::remove_all(keystore_dir, nick)?;
     }
     Ok(())
+}
+
+/// Drop `nick`'s key from every `<base>/arti-data/group-*/state/keystore`
+/// copy. Must run under the process keystore lock the caller holds: no
+/// per-group lock is taken (a group server refreshes its copy from the file
+/// on launch, which the lock already excludes).
+fn forget_group_keystore_copies(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysError> {
+    if keystore_dir.file_name() != Some(std::ffi::OsStr::new("keystore")) {
+        return Ok(());
+    }
+    let Some(state_dir) = keystore_dir.parent() else {
+        return Ok(());
+    };
+    let Some(base) = state_dir.parent() else {
+        return Ok(());
+    };
+    if state_dir.file_name() != Some(std::ffi::OsStr::new("state"))
+        || base.file_name() != Some(std::ffi::OsStr::new("arti-data"))
+    {
+        // Not the standard `<base>/arti-data/state/keystore` layout: there
+        // are no group copies to consider.
+        return Ok(());
+    }
+    let groups = group_dirs(base)?;
+    for group in groups {
+        let group_state = group.join("state");
+        let keystore = group_state.join("keystore");
+        let hss = keystore.join("hss");
+        let nick_dir = hss.join(nick.to_string());
+        // Refuse symlinked components instead of following them out of the
+        // arti data directory; `store::remove_all` (a `remove_dir_all` on the
+        // `hss/<nickname>` directory) must never run through one.
+        for path in [&group_state, &keystore, &hss, &nick_dir] {
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    return Err(anyhow::anyhow!(
+                        "refusing symlink in group keystore path {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    return Err(anyhow::anyhow!(
+                        "expected group keystore path component to be a directory: {}",
+                        path.display()
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("checking {}", path.display()))
+                        .into());
+                }
+            }
+        }
+        if nick_dir
+            .try_exists()
+            .with_context(|| format!("checking {}", nick_dir.display()))?
+        {
+            store::remove_all(&keystore, nick)?;
+        }
+    }
+    Ok(())
+}
+
+/// Directories of `base` named `group-*`, in sorted order, errors
+/// propagated; symlinked or non-directory entries are skipped.
+fn group_dirs(base: &Path) -> Result<Vec<std::path::PathBuf>, KeysError> {
+    let mut groups = Vec::new();
+    for entry in std::fs::read_dir(base)
+        .with_context(|| format!("reading arti data directory {}", base.display()))?
+    {
+        let entry = entry.with_context(|| format!("reading entry in {}", base.display()))?;
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading type of {}", entry.path().display()))?;
+        if kind.is_symlink() || !kind.is_dir() {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("group-"))
+        {
+            groups.push(entry.path());
+        }
+    }
+    groups.sort();
+    Ok(groups)
 }

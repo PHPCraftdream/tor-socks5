@@ -410,6 +410,11 @@ pub fn prepare_all(
             address = %one.address,
             "onion service: identity ready (the onion services file holds its key)"
         );
+        let prepared_key = one.new_key.as_ref().map(|key| {
+            IdentityKey::new(key.clone()).expect("encoded identity key is validated by generation")
+        });
+        prepared[idx].entry.key = prepared_key.or_else(|| entry.key.clone());
+        prepared[idx].entry.address = Some(one.address.clone());
         prepared[idx].address = Some(one.address);
     }
     prepared

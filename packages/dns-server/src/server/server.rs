@@ -43,7 +43,7 @@ fn shared_startup_error(error: anyhow::Error) -> (anyhow::Error, anyhow::Error) 
 }
 
 use crate::cache::DnsCache;
-use crate::doh_client::resolve_with_pool;
+use crate::doh_client::{resolve_pooled, ConnectionPool};
 use crate::error::DnsServerError;
 use crate::overrides::{
     find_override, resolve_via_dns_server, resolve_via_system, DnsOverride, OverrideResolver,
@@ -54,6 +54,11 @@ use crate::types::{DohProvider, ResolvedAnswer};
 #[cfg(test)]
 #[path = "tests/listeners/server_acl_tests.rs"]
 mod acl_tests;
+#[path = "server_coalesce.rs"]
+mod coalesce;
+#[cfg(test)]
+#[path = "tests/server_coalesce_tests.rs"]
+mod coalesce_tests;
 #[path = "server_listener.rs"]
 mod listener;
 #[path = "server_local.rs"]
@@ -83,6 +88,8 @@ struct QueryCtx<T> {
     endpoints: Arc<RwLock<Vec<SocketAddr>>>,
     route_probe: local::RouteProbe,
     statistics: Option<QueryStatistics>,
+    coalescer: coalesce::MissCoalescer,
+    pool: Arc<ConnectionPool>,
     // Политика доступа клиентов компилируется из конфига один раз (serde-
     // валидация до старта); в hot path разбора пакета её нет — только проверка
     // скомпилированных правил.
@@ -99,6 +106,8 @@ impl<T: Clone> Clone for QueryCtx<T> {
             endpoints: self.endpoints.clone(),
             route_probe: self.route_probe.clone(),
             statistics: self.statistics.clone(),
+            coalescer: self.coalescer.clone(),
+            pool: self.pool.clone(),
             client_access: self.client_access.clone(),
         }
     }
@@ -157,7 +166,7 @@ where
     T: Fn() -> F + Send + Clone + 'static,
     F: Future<Output = Option<TorTunnel>> + Send + 'static,
 {
-    run_with_client_access_inner(
+    run_with_listener_updates(
         listen,
         tunnel,
         cache,
@@ -166,6 +175,7 @@ where
         cache_path,
         shutdown,
         client_access,
+        None,
         None,
     )
     .await
@@ -190,7 +200,7 @@ where
     T: Fn() -> F + Send + Clone + 'static,
     F: Future<Output = Option<TorTunnel>> + Send + 'static,
 {
-    run_with_client_access_inner(
+    run_with_listener_updates(
         listen,
         tunnel,
         cache,
@@ -200,12 +210,15 @@ where
         shutdown,
         client_access,
         Some(ready),
+        None,
     )
     .await
 }
 
+/// Like [`run_with_client_access`], with independent optional readiness and
+/// latest bound socket reports. The updates sender closes when networking stops.
 #[allow(clippy::too_many_arguments)]
-async fn run_with_client_access_inner<T, F>(
+pub async fn run_with_listener_updates<T, F>(
     listen: &[String],
     tunnel: T,
     cache: Arc<DnsCache>,
@@ -215,6 +228,7 @@ async fn run_with_client_access_inner<T, F>(
     shutdown: CancellationToken,
     client_access: AllowedClients,
     mut ready: Option<tokio::sync::oneshot::Sender<Result<Vec<SocketAddr>>>>,
+    updates: Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
 ) -> Result<()>
 where
     T: Fn() -> F + Send + Clone + 'static,
@@ -238,7 +252,7 @@ where
         endpoints,
         retry,
     } = bound;
-    if let Some(ready) = ready.take() {
+    if ready.is_some() || updates.is_some() {
         let addresses = udp_sockets
             .iter()
             .map(|socket| socket.local_addr())
@@ -251,11 +265,18 @@ where
                     anyhow::Error::new(error).context("getting bound DNS listener addresses");
                 error!(%error, "dns server exited");
                 let (reported, returned) = shared_startup_error(error);
-                let _ = ready.send(Err(reported));
+                if let Some(ready) = ready {
+                    let _ = ready.send(Err(reported));
+                }
                 return Err(returned);
             }
         };
-        let _ = ready.send(Ok(addresses));
+        if let Some(tx) = &updates {
+            tx.send_replace(addresses.clone());
+        }
+        if let Some(ready) = ready {
+            let _ = ready.send(Ok(addresses));
+        }
     }
     let (statistics, worker) = match StatisticsWorker::open(StatisticsPaths::from_cache_path(
         &cache_path,
@@ -276,10 +297,12 @@ where
         endpoints: Arc::new(RwLock::new(endpoints)),
         route_probe: local::route_probe(),
         statistics,
+        coalescer: coalesce::MissCoalescer::default(),
+        pool: Arc::new(ConnectionPool::default()),
         client_access: Arc::new(client_access),
     };
     serve_owned_lifecycle(
-        (udp_sockets, tcp_listeners, retry),
+        (udp_sockets, tcp_listeners, retry, updates),
         ctx,
         worker,
         shutdown,
@@ -295,13 +318,20 @@ where
     .await
 }
 
+type OwnedListeners = (
+    Vec<Arc<UdpSocket>>,
+    Vec<TcpListener>,
+    Vec<String>,
+    Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
+);
+
 /// Own the production listeners, scheduler, statistics drain and cache saves.
 /// The per-instance drain/observer seams expose shutdown IO, not an alternative
 /// ordering implementation. Neither the tunnel factory nor these closures need Sync.
 /// cancel-safe: NO — forced drop cannot await statistics or cache publication;
 /// explicit cancellation stops networking, joins prefetch, then awaits the drain.
 async fn serve_owned_lifecycle<T, F, Drain, Drained, Stopped, Make, Save>(
-    listeners: (Vec<Arc<UdpSocket>>, Vec<TcpListener>, Vec<String>),
+    listeners: OwnedListeners,
     ctx: QueryCtx<T>,
     worker: Option<StatisticsWorker>,
     shutdown: CancellationToken,
@@ -318,15 +348,17 @@ where
     Make: FnMut() -> Save,
     Save: Future<Output = Result<(), DnsServerError>>,
 {
-    let (udp_sockets, tcp_listeners, retry) = listeners;
+    let (udp_sockets, tcp_listeners, retry, updates) = listeners;
     let backend = Arc::new(Semaphore::new(MAX_DNS_CONCURRENT_QUERIES));
     let connections = Arc::new(Semaphore::new(listener::MAX_TCP_CONNECTIONS));
+    let pool = ctx.pool.clone();
     let refresh_ctx = ctx.clone();
     let refresh_backend = backend.clone();
     let networking = run_networking(
         udp_sockets,
         tcp_listeners,
         retry.into_iter().map(retry_listener_pair),
+        updates,
         ctx,
         backend,
         connections,
@@ -348,10 +380,12 @@ where
                     }
                 };
                 let mut scheduler = Box::pin(scheduler);
+                let mut expiry = Box::pin(pool.expire_idle());
                 let result = loop {
                     tokio::select! {
                         biased;
                         () = shutdown.cancelled() => break Ok(()),
+                        () = &mut expiry => unreachable!("pool expiry runs until cancelled"),
                         result = &mut networking => break result,
                         result = &mut scheduler, if !scheduler_done => {
                             scheduler_done = true;
@@ -371,6 +405,8 @@ where
                     }
                 }
                 drop(scheduler);
+                drop(expiry);
+                drop(pool);
                 if let Err(error) = drain(worker.take()).await {
                     warn!(%error, "DNS accounting degraded: final statistics drain/publication failed");
                 }
@@ -389,6 +425,7 @@ async fn run_networking<T, F, R, I>(
     udp_sockets: Vec<Arc<UdpSocket>>,
     tcp_listeners: Vec<TcpListener>,
     retry: I,
+    updates: Option<tokio::sync::watch::Sender<Vec<SocketAddr>>>,
     ctx: QueryCtx<T>,
     backend: Arc<Semaphore>,
     connections: Arc<Semaphore>,
@@ -415,6 +452,10 @@ where
             pair = retries.next(), if !retries.is_empty() => {
                 if let Some((addr, udp, tcp)) = pair {
                     publish_listener_endpoints(&ctx, &udp, &tcp)?;
+                    if let Some(tx) = &updates {
+                        let pair = [udp.local_addr()?, tcp.local_addr()?];
+                        tx.send_modify(|addresses| addresses.extend(pair));
+                    }
                     info!(listen_addr = %addr, "DNS listener pair recovered");
                     udp_loops.push(listener::udp_loop(Arc::new(udp), ctx.clone(), backend.clone()));
                     tcp_loops.push(listener::tcp_loop(tcp, ctx.clone(), backend.clone(), connections.clone()));
@@ -749,7 +790,7 @@ where
             }
         } else {
             let Some(answer) = acquire_then_resolve(ctx.tunnel, |tor| {
-                pool_exchange(&question, tor, &ctx.providers)
+                pool_exchange(&question, tor, &ctx.providers, &ctx.pool)
             })
             .await?
             else {
@@ -769,8 +810,44 @@ fn pool_exchange<'a>(
     question: &'a Query,
     tor: TorTunnel,
     providers: &'a [DohProvider],
+    pool: &'a ConnectionPool,
 ) -> futures::future::BoxFuture<'a, Result<ResolvedAnswer, DnsServerError>> {
-    Box::pin(async move { resolve_with_pool(question, &tor, providers).await })
+    Box::pin(async move { resolve_pooled(question, &tor, providers, pool).await })
+}
+
+/// cancel-safe: yes — dropping this future drops only this caller's guard and
+/// deadline-wait on the shared handle.
+fn coalesced_miss<T, F>(
+    ctx: &QueryCtx<T>,
+    question: Query,
+    deadline: Instant,
+    backend: &Arc<Semaphore>,
+) -> Option<impl Future<Output = Option<ResolvedAnswer>> + Send + 'static + use<T, F>>
+where
+    T: Fn() -> F + Send + Clone + 'static,
+    F: Future<Output = Option<TorTunnel>> + Send + 'static,
+{
+    use coalesce::Registration;
+
+    let registration = ctx.coalescer.register(&question, backend, |permit| {
+        let ctx = ctx.clone();
+        let question = question.clone();
+        async move {
+            let answer = resolve_miss(ctx, question, deadline).await;
+            drop(permit);
+            answer
+        }
+    });
+    let (shared, guard) = match registration {
+        Registration::Leader(shared, guard) | Registration::Follower(shared, guard) => {
+            (shared, guard)
+        }
+        Registration::Saturated | Registration::NoPermit => return None,
+    };
+    Some(async move {
+        let _guard = guard;
+        coalesce::await_shared(shared, deadline).await
+    })
 }
 
 /// cancel-safe: yes — acquisition and exchange are owned child futures, with no
@@ -808,6 +885,9 @@ where
 }
 
 fn record_question<T>(ctx: &QueryCtx<T>, question: &Query) {
+    if crate::doh_client::is_onion(question) {
+        return;
+    }
     if let Some(statistics) = &ctx.statistics {
         match statistics.record(question) {
             RecordOutcome::Accepted => {}
@@ -829,7 +909,8 @@ fn record_question<T>(ctx: &QueryCtx<T>, question: &Query) {
 }
 
 /// Refresh uses the same local policy and miss routes as foreground, but never
-/// reads a fresh cached answer or records a client observation.
+/// records a client observation. Fresh cached answers (>60 seconds remaining)
+/// are returned after local policy; near-expiry or absent entries are refreshed.
 /// cancel-safe: yes — local probe, admission retry and exchange are scoped under
 /// one deadline; dropping the future releases the owned backend permit.
 async fn refresh_question<T, F>(
@@ -875,6 +956,13 @@ where
         .await
         {
             return Some(answer);
+        }
+        if ctx
+            .cache
+            .remaining_ttl(&question)
+            .is_some_and(|remaining| remaining > Duration::from_secs(60))
+        {
+            return ctx.cache.get(&question);
         }
         // Atomically require two available slots, then immediately return one:
         // background owns one and never consumes the last foreground slot.

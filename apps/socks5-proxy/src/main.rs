@@ -9,6 +9,8 @@ mod config;
 mod config_cmd;
 #[path = "commands/help_cmd.rs"]
 mod help_cmd;
+#[cfg(not(target_os = "android"))]
+mod mcp;
 #[path = "commands/onion/mod.rs"]
 mod onion;
 #[path = "process/mod.rs"]
@@ -18,6 +20,8 @@ mod service;
 #[path = "commands/users_cli/mod.rs"]
 mod users_cli;
 
+use std::process::ExitCode;
+
 use anyhow::{Context, Result};
 use clap::Parser;
 use tracing::info;
@@ -25,7 +29,17 @@ use tracing::info;
 use crate::cli::{Cli, Command};
 use crate::users_cli::RpasswordPrompt;
 
-fn main() -> Result<()> {
+/// Pin 32 worker threads so the console's arti work never starves other tasks
+/// (bridge-descriptor fetches were observed to hang on small default pools).
+pub(crate) fn build_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(32)
+        .enable_all()
+        .build()
+        .context("building Tokio runtime")
+}
+
+fn main() -> Result<ExitCode> {
     // Ask the console host to interpret ANSI/VT escape sequences. Windows
     // Terminal already does this on its own pty layer, but classic conhost
     // (still what plain `cmd.exe` attaches to on many setups) only does it
@@ -43,11 +57,16 @@ fn main() -> Result<()> {
     // hand control to the SCM dispatcher *before* building a Tokio
     // runtime or parsing clap (the marker is not a valid CLI arg). The
     // dispatcher blocks this thread and runs the proxy under SCM control.
+    //
+    // The panic hook goes in BEFORE the dispatcher: from here on there is
+    // no console, so any panic must be persisted to the service diagnostic
+    // file or it is lost (the SCM only ever sees the final exit code).
     #[cfg(windows)]
     {
         let marker = std::ffi::OsString::from(service::WINDOWS_SERVICE_RUN_ARG);
         if std::env::args_os().any(|a| a == marker) {
-            return service::windows_runtime::dispatch();
+            service::windows_runtime::install_panic_hook();
+            return service::windows_runtime::dispatch().map(|()| ExitCode::SUCCESS);
         }
     }
 
@@ -56,10 +75,30 @@ fn main() -> Result<()> {
     // PT loop instead of the proxy. Must run before clap parsing (arti passes
     // argv that would blow up the parser) and must never angelise.
     if let Some(result) = tor_socks5::pt::run_if_managed_transport() {
-        return result;
+        return result.map(|()| ExitCode::SUCCESS);
     }
 
     let cli = Cli::parse();
+
+    // Dispatch before building the proxy runtime. Only local commands need
+    // proxy configuration; SDK help and management must work without it.
+    #[cfg(not(target_os = "android"))]
+    if let Some(Command::Mcp { local, args }) = cli.command {
+        if let Some(action) = local {
+            let config = config::Config::load_with_override(cli.config.as_deref())?.into_config();
+            match action {
+                cli::McpLocal::Init => mcp::credentials::init(&config)?,
+                cli::McpLocal::Info => mcp::credentials::info(&config)?,
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Ok(ExitCode::from(mcp_jack::commands::run(
+            &args,
+            "tor-socks5 mcp",
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )));
+    }
 
     // `--angel` only applies to the foreground server. Subcommands
     // (`users`, `bridges`, `service`, `help`) are short-lived CLI tools
@@ -87,28 +126,9 @@ fn main() -> Result<()> {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        // Pin a generous worker-thread count. arti's circuit manager can churn
-        // hard (many concurrent failed circuit-build attempts over flaky
-        // bridges); if the default pool (= CPU count) is small, those tasks can
-        // monopolise every worker and starve other arti tasks — notably the
-        // bridge-descriptor fetch, which was observed to hang for minutes with
-        // its own 30s timeout never even firing (a tell-tale sign the future
-        // was never being polled). A larger pool keeps workers available so
-        // those tasks make progress and their timeouts actually arm.
-        //
-        // Raised 16 -> 32, confirmed by A/B burst-testing (a synthetic
-        // Telegram-style flood of dozens of simultaneous SOCKS5 connects):
-        // at 16 workers every guard was repeatedly driven to "unsuitable to
-        // purpose" (dir_info_missing) — 61 occurrences in one burst, even
-        // with a 22-bridge pool — reproducing the original bootstrap-time
-        // starvation bug at a larger, sustained scale. At 32 workers, the
-        // identical burst produced zero such occurrences.
-        .worker_threads(32)
-        .enable_all()
-        .build()
-        .context("building Tokio runtime")?;
-    rt.block_on(async_main(cli))
+    let rt = crate::build_runtime()?;
+    rt.block_on(async_main(cli))?;
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Turn on `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on the process's console, if
@@ -160,6 +180,8 @@ fn warn_on_stdout_stderr_logging(config_override: Option<&std::path::Path>) {
 
 async fn async_main(cli: Cli) -> Result<()> {
     match cli.command {
+        #[cfg(not(target_os = "android"))]
+        Some(Command::Mcp { .. }) => unreachable!("MCP is dispatched before Tokio startup"),
         Some(Command::Users { action }) => {
             return users_cli::run(action, cli.config.as_deref(), &mut RpasswordPrompt);
         }
@@ -197,4 +219,14 @@ async fn async_main(cli: Cli) -> Result<()> {
         shutdown,
     )
     .await
+}
+
+#[cfg(test)]
+mod runtime_factory_tests {
+    use super::build_runtime;
+
+    #[test]
+    fn runtime_has_32_workers() {
+        assert_eq!(build_runtime().unwrap().metrics().num_workers(), 32);
+    }
 }

@@ -850,6 +850,11 @@ fn build_config(settings: &Settings) -> Result<TorClientConfig> {
         .circuit_hops(settings.circuit_hops)
         .service_circuit_hops(settings.service_circuit_hops)
         .min_bandwidth_percentile(settings.min_bandwidth_percentile);
+    if settings.circuit_hops < 3 || settings.service_circuit_hops < 4 {
+        builder
+            .vanguards()
+            .mode(tor_guardmgr::VanguardMode::Disabled.into());
+    }
 
     if settings.disable_preemptive_circuits {
         builder

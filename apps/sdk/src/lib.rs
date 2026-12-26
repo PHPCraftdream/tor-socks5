@@ -263,7 +263,7 @@ pub mod pt {
 #[cfg(feature = "server")]
 pub mod server {
     pub use ::tor_socks5_server::{
-        DnsStartupPolicy, PtBinary, Server, ServerBuilder, ServerError, ServerHandle, ServerStage,
-        ServerStatus,
+        DnsStartupPolicy, PtBinary, Server, ServerBuilder, ServerError, ServerHandle,
+        ServerMetrics, ServerStage, ServerStatus,
     };
 }
