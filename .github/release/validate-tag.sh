@@ -15,6 +15,8 @@
 #   Любой суффикс после PATCH через '-' => prerelease=true; prerelease — непустые
 #   dot-separated идентификаторы без пустых (`.rc`, `rc.`, `rc..1` — reject);
 #   числовой идентификатор с ведущим нулём reject (SemVer: `01` нельзя, `0`/`10` можно).
+#   Манифест-гейт (опционально): argv[2] — путь к Cargo.toml; версия тега без 'v'
+#   (включая prerelease) должна быть ТОЧНО равна [package].version (python3 tomllib).
 
 set -euo pipefail
 
@@ -94,6 +96,37 @@ if [ "$prerelease" = true ]; then
       exit 1
     fi
   done
+fi
+
+# Манифест-гейт: точное равенство версии тега (без 'v', включая prerelease)
+# и [package].version из переданного Cargo.toml (argv[2]). Только после полной
+# валидации формата тега.
+if [ "$#" -ge 2 ]; then
+  manifest="$2"
+  if [ -z "$manifest" ]; then
+    echo "ОШИБКА: argv[2] передан пустым" >&2
+    exit 1
+  fi
+  if [ ! -f "$manifest" ]; then
+    echo "ОШИБКА: манифест не найден: '$manifest'" >&2
+    exit 1
+  fi
+  manifest_version="$(python3 - "$manifest" <<'PYEOF'
+import sys, tomllib
+with open(sys.argv[1], "rb") as fh:
+    data = tomllib.load(fh)
+try:
+    print(data["package"]["version"])
+except KeyError:
+    sys.stderr.write("validate-tag: [package].version отсутствует в манифесте\n")
+    sys.exit(1)
+PYEOF
+)" || { echo "ОШИБКА: не удалось прочитать [package].version из '$manifest'" >&2; exit 1; }
+  expected="$rest"
+  if [ "$expected" != "$manifest_version" ]; then
+    echo "ОШИБКА: версия тега '$tag' ('$expected') не совпадает с [package].version ('$manifest_version') из '$manifest'" >&2
+    exit 1
+  fi
 fi
 
 # stdout — только после полной валидации.

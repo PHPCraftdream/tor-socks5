@@ -689,7 +689,9 @@ class SourceCompanionTests(unittest.TestCase):
             workflow = stream.read()
 
         def assert_contract(text):
-            self.assertIn("- uses: dtolnay/rust-toolchain@stable\n        with:\n          targets: ${{ matrix.target }}", text)
+            for marker in ("toolchain: ${{ matrix.musl && '1.100.0' || 'stable' }}",
+                           "targets: ${{ matrix.target }}"):
+                self.assertIn(marker, text)
             verify_line = next(line for line in text.splitlines()
                                if "source_companion.py verify" in line)
             self.assertIn("--installed-native", verify_line)
@@ -699,6 +701,10 @@ class SourceCompanionTests(unittest.TestCase):
             assert_contract(workflow.replace("--installed-native", "", 1))
         with self.assertRaises(AssertionError):
             assert_contract(workflow.replace("targets: ${{ matrix.target }}", "targets: wrong", 1))
+        with self.assertRaises(AssertionError):
+            assert_contract(workflow.replace(
+                "toolchain: ${{ matrix.musl && '1.100.0' || 'stable' }}",
+                "toolchain: stable", 1))
 
 
 class NativeMuslSourceTests(unittest.TestCase):
@@ -912,13 +918,19 @@ class NativeMuslSourceTests(unittest.TestCase):
                  ("header too large", b"abc", 4, "https://synthetic.invalid/source", None, False),
                  ("read too large", b"abcd", None, "https://synthetic.invalid/source", None, False),
                  ("redirect", b"abc", None, "https://other.invalid/source", None, False),
+                 ("recovered", b"abc", None, "https://synthetic.invalid/source", None, True),
                  ("network error", None, None, None, None, False))
         for label, body, length, url, digest, succeeds in cases:
             with self.subTest(case=label):
                 response = Response(body or b"", length, url or "https://synthetic.invalid/source")
                 opener = Mock()
                 if label == "network error":
-                    opener.open.side_effect = OSError("synthetic offline failure")
+                    opener.open.side_effect = native_material.urllib.error.URLError(
+                        OSError(101, "Network is unreachable"))
+                elif label == "recovered":
+                    opener.open.side_effect = [
+                        native_material.urllib.error.URLError(
+                            OSError(101, "Network is unreachable")), response]
                 else:
                     opener.open.return_value = response
                 expected = digest or _checksum(b"abc")
@@ -926,6 +938,7 @@ class NativeMuslSourceTests(unittest.TestCase):
                                 {"source.bin": ("https://synthetic.invalid/source", expected)},
                                 clear=True), \
                         patch.object(native_material, "MUSL_SOURCE_MAX_BYTES", 3), \
+                        patch.object(native_material.time, "sleep") as sleep, \
                         patch.object(native_material.urllib.request, "build_opener",
                                      return_value=opener) as build_opener:
                     if succeeds:
@@ -934,9 +947,18 @@ class NativeMuslSourceTests(unittest.TestCase):
                     else:
                         with self.assertRaises(native_material.Invalid):
                             native_material._fetch_musl_sources()
-                    opener.open.assert_called_once_with(
+                    opener.open.assert_called_with(
                         "https://synthetic.invalid/source", timeout=30)
                     build_opener.assert_called_once()
+                    if label == "network error":
+                        self.assertEqual(opener.open.call_count, 3)
+                        self.assertEqual(sleep.call_args_list, [((1,),), ((2,),)])
+                    elif label == "recovered":
+                        self.assertEqual(opener.open.call_count, 2)
+                        self.assertEqual(sleep.call_args_list, [((1,),)])
+                    else:
+                        self.assertEqual(opener.open.call_count, 1)
+                        self.assertEqual(sleep.call_args_list, [])
                     handler = build_opener.call_args.args[0]
                     self.assertIsInstance(handler, native_material._NoRedirect)
                     self.assertIsNone(handler.redirect_request(
