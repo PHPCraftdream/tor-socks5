@@ -11,6 +11,7 @@ use arti_wrapper::PostPools;
 #[cfg(test)]
 use arti_wrapper::TorTunnel;
 use auth::AuthState;
+use auth_controls::{LoginSecurity, WarningReason};
 use resocks5_net::connect::HostPort;
 use resocks5_net::server::Reply;
 use tokio::net::{TcpListener, TcpStream};
@@ -128,6 +129,7 @@ async fn run_server_body(
         no_upstream,
         pt_binary,
         dns_startup_policy,
+        require_auth_for_non_loopback,
         test_hooks,
     } = args;
     let (dns_tx, dns_rx) = tokio::sync::watch::channel(Vec::new());
@@ -145,6 +147,8 @@ async fn run_server_body(
         owner_template: None,
         pre_socks: None,
         post_socks: None,
+        pre_scopes_live: Arc::new(route_pool::ScopeMap::new()),
+        post_pools_live: Arc::new(PostPools::new()),
         obs_sink,
         upstream_addr,
         upstream_user,
@@ -152,6 +156,7 @@ async fn run_server_body(
         no_upstream,
         pt_binary,
         dns_startup_policy,
+        require_auth_for_non_loopback,
         hooks: test_hooks,
         cfg: config,
         config_path,
@@ -242,6 +247,37 @@ fn accept_loop_future(
 
 /// cancel-safe: NO — partial protocol replies/prefix writes/relay are terminal;
 /// dropping this handler closes its owned client and egress, with no replay.
+async fn handle_client_with_security(
+    client: TcpStream,
+    egress: Egress,
+    auth: Option<Arc<AuthState>>,
+    conn_health: ConnHealthCounters,
+    block_onion: bool,
+    conn_id: u64,
+    login_security: Arc<LoginSecurity>,
+) -> Result<()> {
+    let pools = match &egress {
+        Egress::Tor(tor) => Arc::clone(&tor.pools),
+        // Upstream egress has no Tor post pools; `RealTorConnector::new`
+        // treats `None` as "no Tor pools".
+        Egress::Upstream(_) => None,
+    };
+    handle_client_with_connector_and_security(
+        client,
+        egress,
+        auth,
+        conn_health,
+        block_onion,
+        conn_id,
+        login_security,
+        RealTorConnector::new(pools),
+    )
+    .await
+}
+
+/// Test-only seam: the pre-F2 signatures, delegating with a fresh
+/// [`LoginSecurity`] so direct-handler tests keep compiling unchanged.
+#[cfg(test)]
 async fn handle_client(
     client: TcpStream,
     egress: Egress,
@@ -250,20 +286,39 @@ async fn handle_client(
     block_onion: bool,
     conn_id: u64,
 ) -> Result<()> {
-    // Upstream egress never dials Tor, so it carries no post pools; the
-    // connector fails closed if a post route is ever attempted without them.
-    let pools = match &egress {
-        Egress::Tor(tor) => Some(Arc::clone(&tor.pools)),
-        Egress::Upstream(_) => None,
-    };
-    handle_client_with_connector(
+    handle_client_with_security(
         client,
         egress,
         auth,
         conn_health,
         block_onion,
         conn_id,
-        RealTorConnector::new(pools),
+        Arc::new(LoginSecurity::default()),
+    )
+    .await
+}
+
+/// Test-only seam: fake-connector entry with the pre-F2 signature,
+/// delegating with a fresh [`LoginSecurity`].
+#[cfg(test)]
+async fn handle_client_with_connector<C: TorConnector + Send>(
+    client: TcpStream,
+    egress: Egress,
+    auth: Option<Arc<AuthState>>,
+    conn_health: ConnHealthCounters,
+    block_onion: bool,
+    conn_id: u64,
+    connector: C,
+) -> Result<()> {
+    handle_client_with_connector_and_security(
+        client,
+        egress,
+        auth,
+        conn_health,
+        block_onion,
+        conn_id,
+        Arc::new(LoginSecurity::default()),
+        connector,
     )
     .await
 }
@@ -306,13 +361,15 @@ async fn client_abandoned(client: &TcpStream, has_pipeline: bool) {
 }
 
 /// cancel-safe: NO — частичный ответ или relay терминальны; отмена закрывает поток.
-async fn handle_client_with_connector<C: TorConnector + Send>(
+#[allow(clippy::too_many_arguments)]
+async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
     mut client: TcpStream,
     egress: Egress,
     auth: Option<Arc<AuthState>>,
     conn_health: ConnHealthCounters,
     block_onion: bool,
     conn_id: u64,
+    login_security: Arc<LoginSecurity>,
     mut connector: C,
 ) -> Result<()> {
     let started_at = std::time::Instant::now();
@@ -321,7 +378,14 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
     // Absolute deadline for the whole handshake chain — armed once here and
     // never renewed per read.
     let deadline = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
-    let proto_auth = auth.clone().map(|state| Arc::new(AuthStateVerifier(state)));
+    let peer: std::net::IpAddr = client.peer_addr()?.ip();
+    let proto_auth = auth.clone().map(|state| {
+        Arc::new(AuthStateVerifier {
+            state,
+            peer,
+            security: login_security.clone(),
+        })
+    });
     let (mut req, proof) = socks5_proto::accept_verified(&mut client, deadline, proto_auth)
         .await
         .map_err(|error| match error {
@@ -338,6 +402,7 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
         {
             Some(lease) => Some(lease),
             None => {
+                login_security.warn(peer, WarningReason::StaleProof);
                 req.reply(&mut client, Reply::Forbidden).await.ok();
                 return Ok(());
             }
@@ -357,7 +422,10 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
     // Global onion gate comes first. The per-account gate below remains
     // useful for CLI deployments that grant onion access selectively.
     if block_onion && socks5_proto::is_onion(host) {
+        // Destination-only, DEBUG: the structured warning below names the
+        // fixed reason and the peer IP, never the raw .onion target.
         debug!(host = ?host, "refused .onion connection: blocked by security.block_onion");
+        login_security.warn(peer, WarningReason::GlobalOnion);
         drop(lease);
         req.reply(&mut client, Reply::Forbidden).await.ok();
         return Ok(());
@@ -365,6 +433,7 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
 
     // Политика и маршрут берутся только из допущенного снимка.
     if socks5_proto::is_onion(host) && lease.as_ref().is_some_and(|lease| !lease.allowed_onion()) {
+        login_security.warn(peer, WarningReason::AccountOnion);
         drop(lease);
         req.reply(&mut client, Reply::Forbidden).await.ok();
         return Ok(());
@@ -375,6 +444,7 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
         None => true,
     };
     if !user_allowed {
+        login_security.warn(peer, WarningReason::AccountClientAcl);
         drop(lease);
         req.reply(&mut client, Reply::Forbidden).await.ok();
         return Ok(());
@@ -855,8 +925,11 @@ mod relay_final_log_tests {
     }
 }
 
+#[path = "auth_controls/mod.rs"]
+pub(crate) mod auth_controls;
+
 #[path = "phases.rs"]
-mod phases;
+pub(crate) mod phases;
 
 #[path = "../tor/tor_watchdog/owners/producers.rs"]
 mod producers;

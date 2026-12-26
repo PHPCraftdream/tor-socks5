@@ -220,6 +220,7 @@ impl Server {
             no_upstream: false,
             pt_binary: PtBinary::default(),
             dns_startup_policy: DnsStartupPolicy::default(),
+            require_auth_for_non_loopback: false,
             cancellation_token: CancellationToken::new(),
             test_hooks: None,
             status,
@@ -240,6 +241,7 @@ pub struct ServerBuilder {
     no_upstream: bool,
     pt_binary: PtBinary,
     dns_startup_policy: DnsStartupPolicy,
+    require_auth_for_non_loopback: bool,
     cancellation_token: CancellationToken,
     /// Test-only seam (`ServerBuilder::test_hooks`); never set in production.
     test_hooks: Option<std::sync::Arc<crate::server::TestRunHooks>>,
@@ -286,12 +288,11 @@ impl ServerBuilder {
     /// Choose the pluggable-transport executable policy for every Tor client
     /// this server builds (main client settings init, the restricted owner
     /// settings template, and the bridge producer manager). The default
-    /// [`PtBinary::Environment`] resolves the documented `TOR_PT_BINARY`
-    /// override, else the current process executable, which must itself
-    /// dispatch PT mode; embedding hosts without such a dispatch (e.g. a
-    /// cdylib) must pass [`PtBinary::Explicit`] pointing at their own
-    /// PT-capable binary. `fetch_bridges` is unaffected: it always uses the
-    /// `Environment` policy.
+    /// [`PtBinary::Environment`] uses a nonempty `TOR_PT_BINARY` override,
+    /// otherwise the current executable. The fallback is refused if
+    /// `TOR_PT_MANAGED_TRANSPORT_VER` is present. Hosts without PT dispatch
+    /// should use [`PtBinary::Explicit`] with a PT-capable helper.
+    /// Standalone `fetch_bridges` uses its own `FetchBridgesParams.pt_binary`.
     pub fn pt_binary(mut self, pt: PtBinary) -> Self {
         self.pt_binary = pt;
         self
@@ -307,6 +308,14 @@ impl ServerBuilder {
     /// Defaults to [`DnsStartupPolicy::Required`].
     pub fn dns_startup_policy(mut self, policy: DnsStartupPolicy) -> Self {
         self.dns_startup_policy = policy;
+        self
+    }
+
+    /// Require CLI-configured non-loopback listeners to have a non-empty
+    /// users registry unless `auth.allow_anonymous_non_loopback` is enabled.
+    /// Defaults to false for embedded SDK compatibility.
+    pub fn require_auth_for_non_loopback(mut self, required: bool) -> Self {
+        self.require_auth_for_non_loopback = required;
         self
     }
 
@@ -474,6 +483,7 @@ impl ServerBuilder {
             no_upstream: self.no_upstream,
             pt_binary: self.pt_binary,
             dns_startup_policy: self.dns_startup_policy,
+            require_auth_for_non_loopback: self.require_auth_for_non_loopback,
             test_hooks: self.test_hooks.clone(),
         };
 

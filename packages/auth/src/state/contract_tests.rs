@@ -364,18 +364,16 @@ fn reload_with_validation_rejects_and_keeps_policy_active() {
         users: vec![user("alice", &compute_hash("pw").unwrap())],
     };
     cfg.save(&path).unwrap();
-    let state = AuthState::build_persistent(&cfg, path.clone()).unwrap();
-    // Install the policy validator once; a second install is rejected.
-    state
-        .set_route_validator(|c: &UsersConfig| {
+    let state = AuthState::build_persistent(&cfg, path.clone())
+        .unwrap()
+        .with_publication_validator(Arc::new(|c: &UsersConfig| {
             if c.find("alice").is_some() {
                 Ok(())
             } else {
                 Err(anyhow::anyhow!("policy violation"))
             }
-        })
+        }))
         .unwrap();
-    assert!(state.set_route_validator(|_| Ok(())).is_err());
     let proof = state.verify_proof("alice", "pw").unwrap();
     assert!(runtime().block_on(state.admit(&proof)).is_some());
 
@@ -385,11 +383,24 @@ fn reload_with_validation_rejects_and_keeps_policy_active() {
         users: vec![user("mallory", &compute_hash("pw2").unwrap())],
     };
     bad.save(&path).unwrap();
-    assert!(state.reload().is_err());
+    assert!(state.reload_with_validation().is_err());
     assert!(runtime().block_on(state.admit(&proof)).is_some());
     assert!(!state.verify("mallory", "pw2"));
 
-    // Caller validator rejects too, independently of the stored one.
+    // A candidate equal to the live snapshot is not re-published (and
+    // not re-validated), so in-flight proofs stay admitted.
+    cfg.save(&path).unwrap();
+    assert!(state.reload_with_validation().is_ok());
+    assert!(runtime().block_on(state.admit(&proof)).is_some());
+
+    // A plain `reload` has NO unchanged short-circuit: it re-publishes
+    // every fresh candidate through the validator, so the same on-disk
+    // bytes issue a NEW generation and the old proof is invalidated.
+    assert!(state.reload().is_ok());
+    assert!(runtime().block_on(state.admit(&proof)).is_none());
+    assert!(state.verify("alice", "pw"));
+
+    // The validator accepts the fresh candidate and publishes it.
     let good = UsersConfig {
         users: vec![
             user("alice", &compute_hash("pw").unwrap()),
@@ -397,13 +408,7 @@ fn reload_with_validation_rejects_and_keeps_policy_active() {
         ],
     };
     good.save(&path).unwrap();
-    assert!(state
-        .reload_with_validation(|_| Err(anyhow::anyhow!("caller veto")))
-        .is_err());
-    assert!(runtime().block_on(state.admit(&proof)).is_some());
-
-    // Accepting validators (stored + caller) publish the new snapshot.
-    assert!(state.reload_with_validation(|_| Ok(())).is_ok());
+    assert!(state.reload_with_validation().is_ok());
     assert!(state.verify("bob", "pw3"));
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }

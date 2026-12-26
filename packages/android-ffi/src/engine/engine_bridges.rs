@@ -133,24 +133,32 @@ pub(super) async fn select_active_probe_bridges_async(
     }
 }
 
-/// Persist a probe round's reachability outcome to the shared bridge-health store
-/// (`<config-stem>.alive-bridges.log`, same file the CLI angel uses) and re-sort `alive` by
-/// historical stability through `BridgeStore::rank_probe_round` (channel-proven count, then
-/// `ok_count`, ties broken by latency) ahead of a bridge seen reachable
-/// for the first time. Shared between the bootstrap-time probe in `engine_async`,
-/// `stall_watchdog`'s periodic re-probe, and `nativeProbeBridgeTransport`'s on-demand probe --
-/// all three need the identical persist-and-rank step, just with different cancellation/error
-/// handling and triggers around the probe itself. Best-effort throughout: a missing or
-/// unwritable store never fails the caller, it just forfeits the ranking boost for this round.
+/// Persist a probe round's reachability outcome to the shared bridge-health
+/// store and re-sort `alive` by historical stability through
+/// `BridgeStore::rank_probe_round`. Shared by the bootstrap probe, the
+/// watchdog's re-probe, and on-demand probing. Best-effort throughout: a
+/// missing or unwritable store never fails the caller, it just forfeits the
+/// ranking boost for this round.
 pub(crate) fn persist_and_rank_probe(
     all_bridges: &[BridgeLine],
     round: &mut bridge_probe::ProbeRound,
     bridge_health: &BridgeHealthContext,
 ) {
-    // A bridge whose hostname would not resolve was never contacted, so this
-    // round has nothing to say about it. Recording a failure would be recording
-    // our own resolver's trouble against the bridge -- and, through the source
-    // tally, against whoever supplied it.
+    persist_and_rank_probe_impl(all_bridges, round, bridge_health, |_| {})
+}
+
+/// The handoff-lock admission poll callback lets a regression test cancel
+/// mid-contention deterministically (lock/watch seam, no wall clock).
+pub(super) fn persist_and_rank_probe_impl(
+    all_bridges: &[BridgeLine],
+    round: &mut bridge_probe::ProbeRound,
+    bridge_health: &BridgeHealthContext,
+    poll: impl FnMut(usize),
+) {
+    // A bridge whose hostname would not resolve was never contacted, so
+    // recording a failure would be recording our own resolver's trouble
+    // against the bridge -- and, through the source tally, against whoever
+    // supplied it.
     let measured: Vec<BridgeLine> = if round.unmeasured.is_empty() {
         all_bridges.to_vec()
     } else {
@@ -197,19 +205,38 @@ pub(crate) fn persist_and_rank_probe(
                 bridge_health.bridges_cfg.max_fails,
                 bridge_health.bridges_cfg.max_circuit_fails,
             );
-            if !pruned.is_empty() {
+            // Admission BEFORE the save: acquiring the handoff lock is
+            // stop-aware, so cancellation while contended aborts both sides
+            // (store unsaved, nothing published). Publication happens only
+            // after a successful save, under the already-held lock; a failed
+            // save drops the admission, leaving the queue untouched.
+            let admission = if pruned.is_empty() {
+                None
+            } else {
                 info!(
                     count = pruned.len(),
                     "bridges crossed max_fails/max_circuit_fails, pruning"
                 );
-                super::handoff::record_pruned(
+                match super::handoff::admit_pruned(
                     bridge_health.config_path.as_deref(),
                     pruned,
                     bridge_health.stop.as_ref(),
-                );
-            }
+                    poll,
+                ) {
+                    Ok(admission) => Some(admission),
+                    Err(error) => {
+                        warn!(
+                            error = %error,
+                            "pruned-bridge handoff admission failed; aborting probe persist so store and handoff stay consistent"
+                        );
+                        return;
+                    }
+                }
+            };
             if let Err(e) = store.save() {
                 warn!(path = %store_path.display(), error = %e, "could not persist bridge health store");
+            } else if let Some(admission) = admission {
+                admission.publish();
             }
             store.rank_probe_round(&mut round.alive);
         }
@@ -275,13 +302,9 @@ pub(super) const SOURCE_MIN_SAMPLE: usize = 40;
 /// source struck off permanently could never prove it.
 pub(super) const BARREN_SOURCE_RETRY_EVERY: u32 = 6;
 
-/// Labels of sources worth skipping this round.
-///
-/// Barren means "has supplied a meaningful number of bridges and not one of
-/// them was ever reachable" — the state a collector reaches when it stops
-/// regenerating, which no fetch-level check can see because it keeps answering
-/// HTTP 200 with a full list. Skipping is periodic rather than permanent so a
-/// revived collector re-earns its place on its own.
+/// Labels of sources worth skipping this round: they supplied at least
+/// `SOURCE_MIN_SAMPLE` bridges and not one was ever reachable. Skipping is
+/// periodic rather than permanent so a revived collector re-earns its place.
 pub(super) fn barren_sources(bridge_health: &BridgeHealthContext, round: u32) -> HashSet<String> {
     if round.is_multiple_of(BARREN_SOURCE_RETRY_EVERY) {
         return HashSet::new();
@@ -413,16 +436,10 @@ pub(super) enum ColdStartRescue {
     StopRequested,
 }
 
-/// True cold start: every configured bridge (active slice and, where tried,
-/// the full background pool) failed its TCP probe, and there is no
-/// `TorTunnel` yet to route a normal auto-fetch through — `bridge_fetcher`'s
-/// usual path requires one. Without this, a fresh install (or a health store
-/// wiped by all-dead bridges) can never recover on its own: `auto_fetch`
-/// exists specifically for this, but the watchdog's version of it only runs
-/// after a tunnel is already up.
-///
-/// Fetches the configured collateral-freedom sources directly (no Tor,
-/// hostnames resolved through `bridge-probe`'s DoH pool -- see
+/// True cold start: every configured bridge failed its TCP probe and there
+/// is no `TorTunnel` yet to route a normal auto-fetch through. Fetches the
+/// configured collateral-freedom sources directly (no Tor, hostnames
+/// resolved through `bridge-probe`'s DoH pool -- see
 /// `bridge_fetcher::fetch_all_direct`), persists source attribution the same
 /// way the watchdog's own auto-fetch does, and queues only strict-probe
 /// successes for Kotlin to save. Returns an empty `Alive` set (not an
@@ -600,15 +617,12 @@ pub(super) fn persist_circuit_verify_results(
     };
     let now = OffsetDateTime::now_utc();
     for (bridge, ok) in results {
-        // Every entry in `results` is a completed check: `verify_bridges_sequential`'s
-        // collector runs only after `check_one_bridge` returns, never for a bridge whose
-        // attempt was skipped or cancelled. Stamping the attempt on failures too is what
-        // advances `needing_circuit_verification`'s due ranking (`last_verification_attempt`
-        // first, `last_verified` fallback) -- without it the first B channel-proven bridges
-        // with persistently failing checks stay the first B candidates on every watchdog
-        // tick, starving the rest of the pool. A failed attempt neither demotes the bridge
-        // nor bumps any failure counter: a single timeout is routine (see
-        // `verify_bridges_sequential`'s doc), not proof the bridge is actually bad.
+        // Every entry in `results` is a completed check, never a skipped or
+        // cancelled attempt. Stamping the attempt on failures too advances
+        // `needing_circuit_verification`'s due ranking -- without it the first
+        // B persistently failing bridges starve the rest of the pool. A failed
+        // attempt neither demotes the bridge nor bumps any failure counter: a
+        // single timeout is routine, not proof the bridge is bad.
         store.note_verification_attempt_at(bridge, now);
         if *ok {
             store.note_circuit_verified_at(bridge, now);
@@ -635,18 +649,10 @@ pub(super) async fn persist_circuit_verify_results_async(
     }
 }
 
-/// SOCKS5 / HTTP CONNECT accept loop.
-///
-/// Accepts connections, acquires a semaphore permit, spawns a task per connection.
-/// Each task:
-/// 1. Detects and authenticates SOCKS5 or HTTP CONNECT (passwords when configured).
-/// 2. Connects through Tor.
-/// 3. Sends success reply.
-/// 4. Bidirectionally copies data.
-///
-/// All errors are logged and swallowed; individual connection failures don't
-/// crash the loop. Accept errors are also treated as transient and retried
-/// after `ACCEPT_ERROR_BACKOFF`.
+/// SOCKS5 / HTTP CONNECT accept loop: accepts, acquires a semaphore permit,
+/// spawns a task per connection (authenticate, connect through Tor, reply,
+/// bidirectional copy). All errors are logged and swallowed; accept errors
+/// are transient and retried after `ACCEPT_ERROR_BACKOFF`.
 pub(super) async fn accept_loop<C>(
     listener: &TcpListener,
     tunnel: C,

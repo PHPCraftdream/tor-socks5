@@ -45,6 +45,14 @@ pub(super) struct RunContext<'a> {
     pub(super) owner_template: Option<anyhow::Result<arti_wrapper::Settings>>,
     pub(super) pre_socks: Option<Arc<proxy_config::ProxyPool>>,
     pub(super) post_socks: Option<Arc<proxy_config::ProxyPool>>,
+    /// Shared pre-scope map handed to the owner registry in `phase_bootstrap`
+    /// and cloned into the publication validator, so candidate registries are
+    /// checked against the retained live scopes. Empty until the owner
+    /// registry starts accumulating scopes.
+    pub(super) pre_scopes_live: Arc<route_pool::ScopeMap>,
+    /// Shared post pools for the Tor egress; cloned into the publication
+    /// validator and the `TorEgress` at bootstrap.
+    pub(super) post_pools_live: Arc<PostPools>,
     pub(super) obs_sink: ObservationSink,
     pub(super) upstream_addr: Option<String>,
     pub(super) upstream_user: Option<String>,
@@ -52,6 +60,7 @@ pub(super) struct RunContext<'a> {
     pub(super) no_upstream: bool,
     pub(super) pt_binary: PtBinary,
     pub(super) dns_startup_policy: crate::api::DnsStartupPolicy,
+    pub(super) require_auth_for_non_loopback: bool,
     /// Injected test hooks; always `None` in production (empty type outside
     /// test builds).
     pub(super) hooks: Option<Arc<crate::server::global_init::TestRunHooks>>,
@@ -130,15 +139,34 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     // Load the users registry (sits next to the main config). A missing file
     // is warned about once; when absent or empty, the SOCKS5 listener falls
     // back to the legacy NO_AUTH path.
-    let users_path = UsersConfig::resolve_path(&ctx.config_path);
-    if !users_path.exists() {
-        tracing::warn!(
-            path = %users_path.display(),
-            "no users file — SOCKS5 will accept anonymous clients"
-        );
+    let users_path = UsersConfig::resolve_configured_path(&ctx.config_path, &cfg.auth.users_file);
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&users_path).context("loading users registry")?
+    } else {
+        UsersConfig::default()
+    };
+    validate_auth_exposure(
+        &cfg,
+        ctx.require_auth_for_non_loopback,
+        users.users.is_empty(),
+    )?;
+    if cfg.auth.enabled && users.users.is_empty() {
+        if users_path.exists() {
+            info!(
+                path = %users_path.display(),
+                "no users configured — SOCKS5 will accept anonymous clients"
+            );
+        } else {
+            tracing::warn!(
+                path = %users_path.display(),
+                "no users file — SOCKS5 will accept anonymous clients"
+            );
+        }
     }
-    let users = UsersConfig::load(&users_path).context("loading users registry")?;
     let config_ref = &ctx.config_path;
+    // Route validation runs for every configuration — including the
+    // anonymous (empty registry) path — so the owner template and global
+    // route settings are checked before anything is bound.
     tor_socks5_runtime::tor_setup::validate_owner_routes(&cfg, &users, config_ref, &ctx.pt_binary)?;
     let owner_template =
         tor_socks5_runtime::tor_setup::restricted_owner_settings(&cfg, config_ref, &ctx.pt_binary);
@@ -149,30 +177,10 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
         cfg.dns_server.enabled,
         false,
     )?;
-    let auth_state = if users.users.is_empty() {
-        // A missing file was already warned about above; keep the info line
-        // for an existing-but-empty registry.
-        if users_path.exists() {
-            info!(
-                path = %users_path.display(),
-                "no users configured — SOCKS5 will accept anonymous clients"
-            );
-        }
-        None
-    } else {
-        let state = AuthState::build_persistent(&users, users_path.clone())
-            .context("building auth state")?;
-        info!(
-            path = %users_path.display(),
-            users = state.len(),
-            "SOCKS5 will require USER/PASS authentication"
-        );
-        Some(Arc::new(state))
-    };
 
-    // Resolve the egress. An enabled upstream SOCKS5 proxy (config or
-    // CLI) takes over entirely and the Tor bootstrap is skipped;
-    // otherwise we bootstrap Tor with the configured bridges as before.
+    // Resolve the egress BEFORE building the auth state: the effective
+    // egress decides the route-compatibility mode the publication validator
+    // must enforce for every later registry candidate.
     let upstream = crate::upstream::pick_upstream(
         &cfg.upstream,
         ctx.upstream_addr.as_deref(),
@@ -201,20 +209,72 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
                 auth = up.has_auth(),
                 "egress via upstream SOCKS5 proxy — Tor is disabled"
             );
-            // Live policy validator for later reloads/TOFU. Upstream
-            // egress has no Tor scope maps, so only the config-only route
-            // configuration applies to candidate snapshots.
-            if let Some(state) = auth_state.as_ref() {
-                let cfg = cfg.clone();
-                state
-                    .set_route_validator(move |users| {
-                        crate::route::validate_route_configuration(&cfg, users, true)
-                    })
-                    .context("installing route validator")?;
-            }
+            // Live policy validation for later reloads/TOFU is carried by the
+            // publication validator below; upstream egress has no Tor scope
+            // maps, so only the config-only route checks apply to candidate
+            // snapshots.
             Some(super::Egress::Upstream(Arc::new(up)))
         }
         None => None,
+    };
+    let upstream_egress = egress.is_some();
+
+    // The shared live route maps are allocated once when the `RunContext` is
+    // built. The validator installed below is immutable, so it holds clones of
+    // the same `Arc`s; before `phase_bootstrap` the maps are empty, so the
+    // retained-scope check sees nothing retained (nothing is retained).
+    let validator_pre_scopes = ctx.pre_scopes_live.clone();
+    let validator_post_pools = ctx.post_pools_live.clone();
+
+    let auth_state = if users.users.is_empty() {
+        None
+    } else {
+        // The publication validator re-checks route compatibility for every
+        // candidate registry before it becomes the live snapshot (initial
+        // publication, periodic reload, TOFU write-back). It is configured
+        // once, immutably, on the persistent state before that state is
+        // published to the runtime; the worker performs no validation of its
+        // own. No candidate content is ever logged.
+        let dns_enabled = cfg.dns_server.enabled && !upstream_egress;
+        let validator_cfg = cfg.clone();
+        let validator_path = ctx.config_path.clone();
+        let validator_pt = ctx.pt_binary.clone();
+        let validator: auth::PublicationValidator = Arc::new(move |users| {
+            tor_socks5_runtime::tor_setup::validate_owner_routes(
+                &validator_cfg,
+                users,
+                &validator_path,
+                &validator_pt,
+            )?;
+            validate_account_routes(
+                users,
+                validator_cfg.pre_proxies.as_ref(),
+                validator_cfg.post_proxies.as_ref(),
+                dns_enabled,
+                upstream_egress,
+            )?;
+            // Live retained-scope check: clones of the same maps the owner
+            // registry and the Tor egress share (not the owners).
+            crate::route::validate_retained_route_pools(
+                users,
+                validator_cfg.pre_proxies.as_ref(),
+                validator_cfg.post_proxies.as_ref(),
+                &validator_pre_scopes,
+                validator_post_pools.scope_map(),
+            )?;
+            Ok(())
+        });
+        let state = AuthState::build_persistent(&users, users_path.clone())
+            .context("building auth state")?;
+        let state = state
+            .with_publication_validator(validator)
+            .context("installing publication validator")?;
+        info!(
+            path = %users_path.display(),
+            users = state.len(),
+            "SOCKS5 will require USER/PASS authentication"
+        );
+        Some(Arc::new(state))
     };
 
     ctx.egress = egress;
@@ -224,6 +284,35 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     ctx.auth_state = auth_state;
     Ok(())
 }
+
+pub(crate) fn validate_auth_exposure(
+    cfg: &Config,
+    required: bool,
+    registry_empty: bool,
+) -> Result<()> {
+    if cfg.auth.enabled && !cfg.auth.users_file.is_empty() && registry_empty {
+        bail!("configured auth.users_file is missing or empty; provision at least one user or clear auth.users_file");
+    }
+    if required
+        && registry_empty
+        && !cfg.auth.allow_anonymous_non_loopback
+        && cfg.listen.iter().any(|addr| !is_loopback_listener(addr))
+    {
+        bail!("non-loopback SOCKS5 listener requires at least one user; add a user or explicitly set auth.allow_anonymous_non_loopback: true");
+    }
+    Ok(())
+}
+
+fn is_loopback_listener(address: &str) -> bool {
+    use std::net::SocketAddr;
+    address
+        .parse::<SocketAddr>()
+        .is_ok_and(|socket| socket.ip().to_canonical().is_loopback())
+}
+
+#[cfg(test)]
+#[path = "auth_controls/exposure_tests.rs"]
+mod auth_exposure_tests;
 
 /// Phase 3: bootstrap Tor (skipped on the upstream egress path), install the
 /// owner registry and hand the initialized client over to the runtime. Sets
@@ -332,37 +421,27 @@ pub(super) async fn phase_bootstrap(
             .take()
             .expect("owner template set by phase_validate")
     };
-    let owners = Arc::new(super::owners::OwnerRegistry::new_with_template(
-        handle.clone(),
-        settings.pre_endpoint.clone(),
-        template,
-    )?);
+    let pre_scopes = ctx.pre_scopes_live.clone();
+    let owners = Arc::new(
+        super::owners::OwnerRegistry::new_with_template(
+            handle.clone(),
+            settings.pre_endpoint.clone(),
+            template,
+        )?
+        // Share the validator-visible pre-scope map with the registry: the
+        // retained scopes it accumulates are exactly what the publication
+        // validator late-binds to.
+        .with_shared_pre_scopes(pre_scopes.clone()),
+    );
     owners.retain_for_shutdown()?;
     ctx.registry_guard = Some(super::RegistryRunGuard(owners.clone()));
     init.complete_handoff()?;
 
-    // Allocate the post pools once and validate future auth snapshots
-    // against the LIVE capacity: retained scope keys of the pre registry and
-    // the post pools count toward the 64-scope limit, so a candidate registry
-    // that fits a fresh map can still be refused here.
-    let pools = Arc::new(PostPools::new());
-    if let Some(state) = ctx.auth_state.as_ref() {
-        let owners = owners.clone();
-        let pools = pools.clone();
-        let cfg = cfg.clone();
-        state
-            .set_route_validator(move |users| {
-                crate::route::validate_route_configuration(&cfg, users, false)?;
-                crate::route::validate_retained_route_pools(
-                    users,
-                    cfg.pre_proxies.as_ref(),
-                    cfg.post_proxies.as_ref(),
-                    owners.pre_scopes(),
-                    pools.scope_map(),
-                )
-            })
-            .context("installing route validator")?;
-    }
+    // The publication validator holds clones of the same live maps, so it
+    // sees the retained scope keys of the pre registry and the post pools:
+    // they count toward the 64-scope limit, so a candidate registry that fits
+    // a fresh map can still be refused here.
+    let pools = ctx.post_pools_live.clone();
 
     if super::global_init::launch_background(ctx.hooks.as_deref()) {
         let mut launch = super::producers::LaunchGuard::new(producer_owner.clone());
@@ -428,6 +507,8 @@ pub(super) async fn phase_launch_producers(
     producer_owner: &Arc<super::producers::ProducerTasks>,
     producer_token: &CancellationToken,
 ) {
+    launch_registry_refresh(ctx.auth_state.as_ref(), producer_owner, producer_token);
+
     let Some(super::Egress::Tor(tor)) = &ctx.egress else {
         return;
     };
@@ -457,6 +538,26 @@ pub(super) async fn phase_launch_producers(
                 producer_owner.add(start);
             }
         }
+    }
+}
+
+/// Register the users-registry refresh worker whenever a persistent auth
+/// state exists — even on paths that return early (e.g. upstream egress) —
+/// so credential edits are republished regardless of egress mode.
+fn launch_registry_refresh(
+    auth: Option<&Arc<AuthState>>,
+    producer_owner: &super::producers::ProducerTasks,
+    producer_token: &CancellationToken,
+) {
+    if let Some(auth) = auth {
+        // The publication validator is installed immutably on the persistent
+        // `AuthState` in `phase_validate`; the refresh worker only triggers
+        // `reload_with_validation`, which runs the stored validator.
+        producer_owner.add(crate::user_registry_refresh::spawn(
+            auth.clone(),
+            Duration::from_secs(3),
+            producer_token.clone(),
+        ));
     }
 }
 
@@ -493,6 +594,10 @@ pub(super) async fn phase_dns(
     // joined by the same shutdown choreography; error exit is not fatal.
     let dns_listen = cfg.dns_server.listen.clone();
     let dns_client_access = crate::dns_wiring::dns_client_access(&cfg);
+    let dns_options = dns_server::server::DnsOptions {
+        history_enabled: cfg.dns_server.history_enabled,
+        prefetch_enabled: cfg.dns_server.prefetch_enabled,
+    };
     let producer_handle = tor.handle.clone();
     let dns_token = producer_token.clone();
     let (dns_ready_tx, mut dns_ready_rx) = match ctx.dns_startup_policy {
@@ -511,7 +616,7 @@ pub(super) async fn phase_dns(
             let handle = producer_handle.clone();
             async move { handle.tunnel().await }
         };
-        let result = dns_server::server::run_with_listener_updates(
+        let result = dns_server::server::run_with_listener_updates_and_options(
             &dns_listen,
             tunnel,
             cache,
@@ -520,6 +625,7 @@ pub(super) async fn phase_dns(
             cache_path,
             dns_token,
             dns_client_access,
+            dns_options,
             dns_ready_tx,
             Some(dns_tx),
         )
@@ -763,4 +869,99 @@ pub(super) async fn phase_shutdown(
     shutdown_result?;
     info!("bye");
     Ok(())
+}
+
+#[cfg(test)]
+mod producer_registration_tests {
+    use super::*;
+
+    /// Regression: `phase_launch_producers` must register the users-registry
+    /// refresh poll on the retained owner when auth is active, even before
+    /// Tor egress exists (the phase returns early after the auth poll; the
+    /// poll must already be tracked so shutdown can cancel and join it).
+    #[tokio::test]
+    async fn phase_launch_producers_registers_auth_refresh_poll() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let users_path = dir.path().join("users.ktav");
+        UsersConfig {
+            users: vec![auth::User {
+                name: "alice".into(),
+                hash: auth::INIT_SENTINEL.into(),
+                is_enabled: true,
+                allowed_onion: false,
+                allowed_clients: None,
+                pre_proxies: None,
+                post_proxies: None,
+            }],
+        }
+        .save(&users_path)
+        .expect("seed users registry");
+        let auth_state = Arc::new(
+            AuthState::build_persistent(&UsersConfig::load(&users_path).unwrap(), users_path)
+                .unwrap(),
+        );
+
+        let mut set_stage = |_stage: crate::api::ServerStage| {};
+        let mut on_ready = |_: crate::api::Ready| {};
+        let writer_started = std::sync::atomic::AtomicBool::new(false);
+        let mut shutdown = std::pin::pin!(std::future::pending::<()>());
+        let (dns_tx, dns_rx) = tokio::sync::watch::channel(Vec::new());
+        let mut ctx = RunContext {
+            dns_tx: Some(dns_tx),
+            dns_rx,
+            metrics: None,
+            handler_guard: None,
+            registry_guard: None,
+            producer_guard: None,
+            egress: None,
+            binding: None,
+            actual_addresses: Vec::new(),
+            auth_state: Some(auth_state),
+            owner_template: None,
+            pre_socks: None,
+            post_socks: None,
+            pre_scopes_live: Arc::new(route_pool::ScopeMap::new()),
+            post_pools_live: Arc::new(PostPools::new()),
+            obs_sink: tor_socks5_runtime::arti_observability::ObservationSink::new(),
+            upstream_addr: None,
+            upstream_user: None,
+            upstream_pass: None,
+            no_upstream: false,
+            pt_binary: tor_socks5_runtime::pt::PtBinary::Environment,
+            dns_startup_policy: crate::api::DnsStartupPolicy::Background,
+            require_auth_for_non_loopback: false,
+            hooks: None,
+            cfg: Config::default(),
+            config_path: dir.path().join("tor-socks5.ktav"),
+            set_stage: &mut set_stage,
+            on_ready: &mut on_ready,
+            writer_started: &writer_started,
+            startup_cancellation: CancellationToken::new(),
+            cancelled: false,
+            accept_loop_exited: false,
+            shutdown: shutdown.as_mut(),
+        };
+
+        let producer_owner =
+            super::super::producers::ProducerTasks::for_test(CancellationToken::new());
+        let producer_token = producer_owner.token();
+        phase_launch_producers(&mut ctx, &producer_owner, &producer_token).await;
+
+        // The auth refresh poll was registered and joined-tracked.
+        assert!(
+            producer_owner.has_retained_handle().await,
+            "phase must register the users-file poll on the owner"
+        );
+
+        // Standard producer shutdown choreography: cancel, then join.
+        producer_owner.cancel();
+        producer_owner
+            .join(Duration::from_secs(5))
+            .await
+            .expect("join");
+        assert!(
+            !producer_owner.has_retained_handle().await,
+            "cancel/join must release every tracked producer handle"
+        );
+    }
 }

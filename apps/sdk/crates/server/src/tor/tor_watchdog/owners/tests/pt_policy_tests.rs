@@ -97,6 +97,7 @@ async fn parked_startup_reports_pt(pt: tor_socks5_runtime::pt::PtBinary) {
             no_upstream: false,
             pt_binary: pt,
             dns_startup_policy: crate::api::DnsStartupPolicy::Required,
+            require_auth_for_non_loopback: false,
             test_hooks: Some(hooks),
         };
         tor_socks5_runtime::test_seams::sdk14_pt_scope("server", pt_tx, async move {

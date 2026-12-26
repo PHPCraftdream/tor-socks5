@@ -5,6 +5,17 @@ use super::{
 use auth::{User, UsersConfig};
 use proxy_config::{PoolOverride, ProxyPool, Socks5Endpoint};
 
+const CONFIG_PATH: &std::path::Path = std::path::Path::new("tor-socks5.ktav");
+
+fn cli_hook(cfg: &crate::config::Config, users: &UsersConfig) -> anyhow::Result<()> {
+    crate::validate_config_route_pools(
+        cfg,
+        users,
+        CONFIG_PATH,
+        &tor_socks5_runtime::pt::PtBinary::Environment,
+    )
+}
+
 fn pool(value: &str) -> ProxyPool {
     value.parse::<Socks5Endpoint>().unwrap().into()
 }
@@ -45,7 +56,7 @@ fn shared_route_configuration_validation_rejects_incompatible_combinations() {
         users: vec![user(true, None, None)],
     };
     let mut cfg = proxy_config::Config::default();
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_ok());
+    assert!(cli_hook(&cfg, &users).is_ok());
 
     // Глобальный pre + включённый onion-сервис.
     cfg.pre_proxies = Some(global.clone());
@@ -59,17 +70,17 @@ fn shared_route_configuration_validation_rejects_incompatible_combinations() {
         bridges: None,
         ports: vec![],
     });
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_err());
+    assert!(cli_hook(&cfg, &users).is_err());
     cfg.onion_services[0].enabled = false;
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_ok());
+    assert!(cli_hook(&cfg, &users).is_ok());
     cfg.pre_proxies = None;
 
     // Глобальный post + DNS-слушатель.
     cfg.post_proxies = Some(global.clone());
     cfg.dns_server.enabled = true;
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_err());
+    assert!(cli_hook(&cfg, &users).is_err());
     cfg.post_proxies = None;
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_ok());
+    assert!(cli_hook(&cfg, &users).is_ok());
 
     cfg.upstream.enabled = true;
     cfg.upstream.address = "127.0.0.1:1080".to_string();
@@ -77,21 +88,87 @@ fn shared_route_configuration_validation_rejects_incompatible_combinations() {
     // upstream + глобальный post.
     cfg.post_proxies = Some(global);
     cfg.dns_server.enabled = false;
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_err());
+    assert!(cli_hook(&cfg, &users).is_err());
     cfg.post_proxies = None;
 
     // upstream + DNS-слушатель, даже без пулов.
     cfg.dns_server.enabled = true;
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_err());
+    assert!(cli_hook(&cfg, &users).is_err());
     cfg.dns_server.enabled = false;
 
     // Включённый upstream без адреса.
     cfg.upstream.address = String::new();
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_err());
+    assert!(cli_hook(&cfg, &users).is_err());
 
     // Корректный адрес из конфига на диске.
     cfg.upstream.address = "127.0.0.1:1080".to_string();
-    assert!(crate::validate_config_route_pools(&cfg, &users).is_ok());
+    assert!(cli_hook(&cfg, &users).is_ok());
+}
+
+/// The CLI hook is owner-aware: an enabled account with its own pre pool (no
+/// global pre) goes through the restricted owner template, so
+/// `bridges.use_seeds = true` is rejected offline with the startup error; the
+/// same route with seeds disabled is unaffected.
+///
+/// ROLLBACK THAT FAILS THIS: dropping the `validate_owner_routes` call from
+/// `validate_config_route_pools` turns both assertions green again.
+#[test]
+fn cli_hook_owner_validation_rejects_seeds_for_account_pre_pool() {
+    let users = UsersConfig {
+        users: vec![user(true, Some(endpoint()), None)],
+    };
+    let mut cfg = crate::config::Config::default();
+    cfg.bridges.auto_fetch = false;
+    cfg.warm_pool.enabled = false;
+    cfg.bridges.lines = vec!["8.8.8.8:443 1111111111111111111111111111111111111111".into()];
+    cfg.bridges.use_seeds = true;
+    let error = cli_hook(&cfg, &users).unwrap_err();
+    assert!(error.to_string().contains("bridges.use_seeds"), "{error}");
+
+    // Unaffected route: the same account pre pool without seeds validates.
+    cfg.bridges.use_seeds = false;
+    assert!(cli_hook(&cfg, &users).is_ok());
+}
+
+/// The CLI hook carries the startup auth-exposure guard with the CLI startup
+/// setting `require_auth_for_non_loopback = true` (issue #747): a configured
+/// but missing/empty registry is rejected, disabled auth with an empty
+/// registry stays valid on the default loopback listener, and an anonymous
+/// non-loopback listener is rejected unless `allow_anonymous_non_loopback`.
+///
+/// ROLLBACK THAT FAILS THIS: dropping the `validate_auth_exposure` call from
+/// `validate_config_route_pools` turns every assertion below green again.
+#[test]
+fn cli_hook_enforces_startup_auth_exposure_with_required_flag() {
+    let empty = UsersConfig { users: vec![] };
+    let mut cfg = crate::config::Config::default();
+
+    // Configured users_file that resolves to a missing/empty registry.
+    cfg.auth.users_file = "users.ktav".to_string();
+    let error = cli_hook(&cfg, &empty).unwrap_err();
+    assert!(error.to_string().contains("auth.users_file"), "{error}");
+
+    // The same registry passes once it holds a user.
+    assert!(cli_hook(
+        &cfg,
+        &UsersConfig {
+            users: vec![user(true, None, None)]
+        }
+    )
+    .is_ok());
+
+    // Disabled auth with no configured registry: anonymous loopback is fine.
+    cfg.auth.enabled = false;
+    cfg.auth.users_file = String::new();
+    assert!(cli_hook(&cfg, &UsersConfig::default()).is_ok());
+
+    // Anonymous non-loopback listener is rejected; explicit opt-in passes.
+    cfg.auth.enabled = true;
+    cfg.listen = vec!["0.0.0.0:1080".to_string()];
+    let error = cli_hook(&cfg, &empty).unwrap_err();
+    assert!(error.to_string().contains("non-loopback"), "{error}");
+    cfg.auth.allow_anonymous_non_loopback = true;
+    assert!(cli_hook(&cfg, &empty).is_ok());
 }
 
 #[test]

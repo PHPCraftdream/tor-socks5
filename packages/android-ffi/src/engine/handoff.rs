@@ -219,13 +219,6 @@ fn queue(kind: Kind) -> &'static Queue {
         Kind::AutoFetched => AUTO_FETCHED.get_or_init(|| Queue::new(kind)),
     }
 }
-pub(crate) fn record_pruned(
-    path: Option<&Path>,
-    bridges: Vec<BridgeLine>,
-    stop: Option<&tokio::sync::watch::Receiver<bool>>,
-) {
-    queue(Kind::Pruned).record(path, bridges, stop);
-}
 pub(crate) fn record_auto_fetched(
     path: Option<&Path>,
     bridges: Vec<BridgeLine>,
@@ -251,6 +244,94 @@ pub(crate) fn last_config_path() -> Option<PathBuf> {
         .and_then(|p| p.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 static LAST_CONFIG_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// An admitted-but-unpublished batch of pruned bridges. Admission happens
+/// before the caller's `BridgeStore::save()` so that cancellation while the
+/// handoff lock is contended aborts *both* sides (store save and queue
+/// publication) atomically; publication happens only after a successful save,
+/// under the already-held handoff lock, with no further stop checks in
+/// between. Dropped without `publish` (e.g. save failure) leaves both the
+/// store and the handoff queue untouched.
+pub(crate) enum PrunedAdmission {
+    /// Durable queue: handoff file lock held, existing queue lines already
+    /// merged with the new bridges, nothing written yet.
+    File {
+        target: PathBuf,
+        _lock: PathLock,
+        queue: VecDeque<BridgeLine>,
+    },
+    /// In-memory queue (no config path): lock-free, admitted (stop-checked)
+    /// before the save, inserted after it.
+    Memory { bridges: Vec<BridgeLine> },
+}
+
+impl PrunedAdmission {
+    /// Publish the admitted batch. Must only be called after the store save
+    /// succeeded; no stop checks here by design (see the type's docs).
+    pub(crate) fn publish(self) {
+        match self {
+            Self::File {
+                target,
+                _lock,
+                queue,
+            } => {
+                let lines = queue.iter().map(ToString::to_string).collect::<Vec<_>>();
+                if let Err(err) = Queue::publish(&target, &lines) {
+                    tracing::warn!("could not persist pruned bridge handoff: {err}");
+                }
+            }
+            Self::Memory { bridges } => {
+                let mut memory = queue(Kind::Pruned)
+                    .memory
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                Queue::insert(&mut memory, bridges);
+            }
+        }
+    }
+}
+
+/// Admit pruned bridges into the handoff queue without publishing them:
+/// acquire the handoff lock stop-aware (so cancellation while the lock is
+/// contended aborts before the caller touches the store), read the existing
+/// queue, and merge the new bridges in memory. Publish with
+/// [`PrunedAdmission::publish`] only after the caller's store save succeeds.
+pub(crate) fn admit_pruned(
+    path: Option<&Path>,
+    bridges: Vec<BridgeLine>,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    poll: impl FnMut(usize),
+) -> anyhow::Result<PrunedAdmission> {
+    let Some(config) = path else {
+        if stopped(stop) {
+            anyhow::bail!("bridge handoff write cancelled");
+        }
+        return Ok(PrunedAdmission::Memory { bridges });
+    };
+    let target = Queue::path(config, Kind::Pruned);
+    let lock = lock_for_write_poll(&target, stop, poll)?;
+    let mut queue = VecDeque::new();
+    match fs::read_to_string(&target) {
+        Ok(text) => Queue::insert(
+            &mut queue,
+            text.lines()
+                .filter_map(|line| line.parse::<BridgeLine>().ok()),
+        ),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Queue::insert(&mut queue, bridges);
+    Ok(PrunedAdmission::File {
+        target,
+        _lock: lock,
+        queue,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn pruned_queue_path(config: &Path) -> PathBuf {
+    Queue::path(config, Kind::Pruned)
+}
 
 pub(super) async fn record_auto_fetched_bridges(
     path: Option<&std::path::Path>,

@@ -9,6 +9,7 @@ async fn answers_on_pairs(bound: BoundListeners, expected: &[SocketAddr]) {
         (bound.udp, bound.tcp, vec![], None),
         context,
         std::future::ready(Err(anyhow::anyhow!("statistics unavailable"))),
+        false,
         shutdown.clone(),
         |_| std::future::ready(Ok(())),
         || {},

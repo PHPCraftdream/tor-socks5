@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock as AsyncRwLock};
 
 use anyhow::Result;
@@ -59,6 +59,15 @@ type HmacSha256 = Hmac<Sha256>;
 /// The first non-empty password seen at login is adopted (see the
 /// module docs).
 pub const INIT_SENTINEL: &str = "init";
+
+/// Shared publication validator installed on a managed [`AuthState`]. Every
+/// candidate registry that is about to become the live snapshot — the
+/// initial startup publication, the periodic poll/reload, and the TOFU
+/// write-back — passes through this single gate before it is published
+/// (and, for TOFU, before anything is written to disk). Callers that never
+/// install a validator (unmanaged `AuthState::build` users, Android) keep
+/// today's unvalidated behaviour.
+pub type PublicationValidator = Arc<dyn Fn(&UsersConfig) -> anyhow::Result<()> + Send + Sync>;
 
 /// Canonical dummy PHC string burned on every `verify_proof` for an
 /// unknown or disabled account. It is structurally valid for
@@ -159,12 +168,6 @@ impl AdmissionLease {
     }
 }
 
-/// Optional policy validator applied to every authoritative snapshot
-/// before it is published. Installed at most once per process instance;
-/// a second installation is rejected, so the operator (and tests) can
-/// rely on the policy never being swapped or silently dropped.
-pub type RouteValidator = Box<dyn Fn(&UsersConfig) -> anyhow::Result<()> + Send + Sync>;
-
 struct Snapshot {
     config: UsersConfig,
     generation: Arc<()>,
@@ -203,6 +206,10 @@ impl std::ops::Deref for Snapshot {
     }
 }
 
+/// A known, enabled account rejected the transport peer's configured ACL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerPolicyDenied;
+
 /// Snapshot-style authenticator. Cheap to share between connections via
 /// `Arc<AuthState>`; cache writes are lock-free (`DashMap`) and the
 /// rarely-taken registry write-lock only fires when an `init` account
@@ -219,16 +226,13 @@ pub struct AuthState {
     cache: DashMap<String, CacheEntry>,
     /// Per-process random key for the cache HMAC.
     server_secret: [u8; 32],
-    /// Optional installed policy validator, consulted before any
-    /// authoritative snapshot (initial build cannot run it — it is
-    /// installed post-build; `reload_with_validation`, `reload` and the
-    /// TOFU `resolve_init` write-back all run it before publishing or
-    /// saving). A rejected candidate leaves the previous snapshot
-    /// untouched.
-    route_validator: OnceLock<RouteValidator>,
     /// Where to persist the registry when an `init` account is
     /// resolved. `None` disables write-back (used in tests).
     users_path: Option<PathBuf>,
+    /// Publication gate shared by every publication site (initial,
+    /// poll/reload, TOFU). `None` for unmanaged states; the server sets
+    /// it once at startup, after the effective egress is known.
+    publication_validator: Option<PublicationValidator>,
     /// Test-only hook invoked just before the registry save inside
     /// `resolve_init`, letting tests block a save or inject a save
     /// failure to force deterministic interleavings and error paths.
@@ -273,8 +277,8 @@ impl AuthState {
             gate: Arc::new(AsyncRwLock::new(())),
             cache: DashMap::new(),
             server_secret,
-            route_validator: OnceLock::new(),
             users_path,
+            publication_validator: None,
             #[cfg(test)]
             save_hook: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -307,15 +311,32 @@ impl AuthState {
         let _ = self.lock_hook.set(f);
     }
 
-    /// Install the process-lifetime policy validator. Returns `Err` if
-    /// one is already installed (no replacement, ever).
-    pub fn set_route_validator(
-        &self,
-        f: impl Fn(&UsersConfig) -> anyhow::Result<()> + Send + Sync + 'static,
-    ) -> Result<()> {
-        self.route_validator.set(Box::new(f)).map_err(|_| {
-            anyhow::anyhow!("route validator is already installed and cannot be replaced")
-        })
+    /// Install the shared publication validator on this authenticator.
+    /// The CURRENT snapshot is validated through the same path used by
+    /// poll/reload and TOFU (the initial publication check). Call this
+    /// once at startup, after the effective egress has been determined;
+    /// on validation failure the error is returned and the validator is
+    /// NOT installed.
+    pub fn with_publication_validator(mut self, validator: PublicationValidator) -> Result<Self> {
+        validator(
+            &self
+                .users
+                .get_mut()
+                .expect("auth users lock poisoned")
+                .config,
+        )?;
+        self.publication_validator = Some(validator);
+        Ok(self)
+    }
+
+    /// The single validation path: run the installed validator (if any)
+    /// against a candidate registry before it may be published — or, for
+    /// TOFU, persisted to disk.
+    fn validate_candidate(&self, config: &UsersConfig) -> Result<()> {
+        match self.publication_validator.as_ref() {
+            Some(validator) => validator(config),
+            None => Ok(()),
+        }
     }
 
     /// Number of users known to this authenticator.
@@ -395,35 +416,55 @@ impl AuthState {
     /// concurrency gate lives inside `verify_hash` and is exercised
     /// exactly as for a real user.
     pub fn verify_proof(&self, name: &str, password: &str) -> Option<CredentialProof> {
+        self.verify_proof_from(name, password, None).ok().flatten()
+    }
+
+    /// Verify credentials and enforce peer policy before any init-account
+    /// provisioning. The caller's transport peer is optional for legacy
+    /// non-network callers; SDK login must provide it.
+    pub fn verify_proof_from(
+        &self,
+        name: &str,
+        password: &str,
+        peer: Option<IpAddr>,
+    ) -> Result<Option<CredentialProof>, PeerPolicyDenied> {
         let lookup = {
             let guard = self.users.read().expect("auth users lock poisoned");
-            guard
-                .find(name)
-                .filter(|u| u.is_enabled)
-                .map(|u| (u.hash.clone(), guard.generation.clone()))
-        };
-        let generation = match lookup {
-            Some((hash, _)) if hash == INIT_SENTINEL => self.resolve_init(name, password)?,
-            Some((hash, generation)) => {
-                if self.verify_with_cache(name, password, &hash) {
-                    generation
-                } else {
-                    return None;
+            match guard.find(name).filter(|user| user.is_enabled) {
+                Some(user) => {
+                    if peer.is_some_and(|ip| {
+                        user.allowed_clients
+                            .as_ref()
+                            .is_some_and(|policy| !policy.allows(ip))
+                    }) {
+                        return Err(PeerPolicyDenied);
+                    }
+                    Some((user.hash.clone(), guard.generation.clone()))
                 }
-            }
-            None => {
-                // Unknown or disabled: equalise the cost, then refuse.
-                let _ = verify_hash(DUMMY_PHC, password);
-                #[cfg(test)]
-                DUMMY_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
-                return None;
+                None => None,
             }
         };
-        Some(CredentialProof {
+        let Some((hash, generation)) = lookup else {
+            let _ = verify_hash(DUMMY_PHC, password);
+            #[cfg(test)]
+            DUMMY_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
+            return Ok(None);
+        };
+        let generation = if hash == INIT_SENTINEL {
+            self.resolve_init(name, password, peer)?
+        } else if self.verify_with_cache(name, password, &hash) {
+            Some(generation)
+        } else {
+            return Ok(None);
+        };
+        let Some(generation) = generation else {
+            return Ok(None);
+        };
+        Ok(Some(CredentialProof {
             issuer: self.issuer.clone(),
             generation,
             name: name.to_owned(),
-        })
+        }))
     }
 
     /// Cache the credential only if the CURRENT snapshot still names
@@ -449,15 +490,10 @@ impl AuthState {
         }
     }
 
-    /// Same as [`reload`](Self::reload), but `validate` — and any
-    /// installed route validator — must accept the freshly read config
-    /// before it is published. Runs under the existing PathLock + gate
-    /// (PathLock → gate → users order is unchanged); on any rejection
-    /// the previous snapshot stays active and the gates are released.
-    pub fn reload_with_validation(
-        &self,
-        validate: impl FnOnce(&UsersConfig) -> Result<()>,
-    ) -> Result<()> {
+    /// Перечитывает диск только в блокирующем потоке: PathLock → gate → users.
+    /// Чтение выполняется под обоими замками; ошибка не меняет снимок.
+    /// Отсутствующий путь — ошибка; отсутствующий файл означает пустой реестр.
+    pub fn reload(&self) -> Result<()> {
         let path = self
             .users_path
             .as_ref()
@@ -465,31 +501,42 @@ impl AuthState {
         let _file_lock = PathLock::acquire(path)?;
         let _gate = self.gate.blocking_write();
         let config = UsersConfig::load(path)?;
-        if let Some(v) = self.route_validator.get() {
-            v(&config)?;
-        }
-        validate(&config)?;
-        // Unchanged snapshot: keep the existing generation (no
-        // republish) so in-flight proofs stay bound.
-        if self
-            .users
-            .read()
-            .expect("auth users lock poisoned")
-            .config
-            .users
-            == config.users
-        {
+        self.publish_validated(config)?;
+        Ok(())
+    }
+
+    /// Reload with the stored publication validator applied to the loaded
+    /// candidate before publication, without re-reading the disk beyond
+    /// the single candidate load. Validation runs while the
+    /// cross-process transaction lock and the in-process write gate are
+    /// held, so a rejected candidate never becomes visible; a failed
+    /// validation preserves the current snapshot and its cache. A candidate
+    /// equal to the live snapshot is not re-published (and not
+    /// re-validated), so in-flight proofs issued against that snapshot
+    /// stay admitted.
+    /// Only for blocking threads, like [`reload`](Self::reload).
+    pub fn reload_with_validation(&self) -> Result<()> {
+        let path = self
+            .users_path
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("registry path is not set"))?;
+        let _file_lock = PathLock::acquire_bounded(path, persist_lock::CLI_LOCK_WAIT)?;
+        let _gate = self.gate.blocking_write();
+        let config = UsersConfig::load(path)?;
+        let unchanged = self.users.read().expect("auth users lock poisoned").users == config.users;
+        if unchanged {
             return Ok(());
         }
+        self.validate_candidate(&config)?;
         self.publish(config);
         Ok(())
     }
 
-    /// Перечитывает диск только в блокирующем потоке: PathLock → gate → users.
-    /// Чтение выполняется под обоими замками; ошибка не меняет снимок.
-    /// Отсутствующий путь — ошибка; отсутствующий файл означает пустой реестр.
-    pub fn reload(&self) -> Result<()> {
-        self.reload_with_validation(|_| Ok(()))
+    /// Publish a candidate through the single validation path. A rejected
+    /// candidate is never made visible; the live snapshot is preserved.
+    fn publish_validated(&self, config: UsersConfig) -> Result<Arc<()>> {
+        self.validate_candidate(&config)?;
+        Ok(self.publish(config))
     }
 
     #[cfg(test)]
@@ -589,34 +636,26 @@ impl AuthState {
     }
 
     /// TOFU: PathLock, gate, users; только блокирующий поток.
-    fn resolve_init(&self, name: &str, password: &str) -> Option<Arc<()>> {
-        // TOFU accepts only non-empty passwords up to 255 bytes (the
-        // same bound the rest of the credential tooling enforces);
-        // validated BEFORE hashing so an overlong probe does not win an
-        // Argon2id slot or claim the account.
+    fn resolve_init(
+        &self,
+        name: &str,
+        password: &str,
+        peer: Option<IpAddr>,
+    ) -> Result<Option<Arc<()>>, PeerPolicyDenied> {
+        // TOFU accepts only non-empty passwords up to 255 bytes; validate
+        // before hashing so invalid input cannot claim an account.
         let pw_len = password.len();
         if !(1..=255).contains(&pw_len) {
             tracing::debug!(name = %name, pw_len, "auth: init account rejected password of invalid length");
-            return None;
+            return Ok(None);
         }
-        // Compute the Argon2id hash before taking the write-lock. The
-        // fsync below DOES now run inside the critical section — that is
-        // intentional: init provisioning is a rare one-off event, and
-        // serializing transition+save is exactly what makes concurrent
-        // inits monotonic.
         let new_hash = match compute_hash(password) {
-            Ok(h) => h,
-            Err(e) => {
-                tracing::error!(name = %name, error = %e, "auth: hashing init password failed");
-                return None;
+            Ok(hash) => hash,
+            Err(error) => {
+                tracing::error!(name = %name, error = %error, "auth: hashing init password failed");
+                return Ok(None);
             }
         };
-        // Cross-process transaction lock: held from the authoritative
-        // re-read below through the save, so no CLI mutation in another
-        // process can slip between our read and our publish (TS17-07).
-        // Acquired BEFORE the in-process write lock; every registry
-        // writer follows the same order, so the two lock domains cannot
-        // cycle. Blocking acquire on purpose: see the doc comment.
         let file_lock = match &self.users_path {
             Some(path) => {
                 #[cfg(test)]
@@ -625,26 +664,21 @@ impl AuthState {
                 }
                 match PathLock::acquire_unbounded(path) {
                     Ok(lock) => Some(lock),
-                    Err(e) => {
-                        tracing::warn!(name = %name, error = %e, "auth: could not take the users registry transaction lock; refusing init login");
-                        return None;
+                    Err(error) => {
+                        tracing::warn!(name = %name, error = %error, "auth: could not take the users registry transaction lock; refusing init login");
+                        return Ok(None);
                     }
                 }
             }
             None => None,
         };
         let gate = self.gate.blocking_write();
-
-        // Build the authoritative "current" snapshot: the on-disk
-        // registry when we persist, otherwise the in-memory one. Re-reading
-        // picks up concurrent CLI edits made after this process started.
         let mut current = match &self.users_path {
             Some(path) => match UsersConfig::load(path) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    // Never clobber a file we could not read.
-                    tracing::warn!(name = %name, error = %e, "auth: could not re-read users registry; refusing init login");
-                    return None;
+                Ok(config) => config,
+                Err(error) => {
+                    tracing::warn!(name = %name, error = %error, "auth: could not re-read users registry; refusing init login");
+                    return Ok(None);
                 }
             },
             None => self
@@ -654,78 +688,65 @@ impl AuthState {
                 .config
                 .clone(),
         };
-
-        // Validate the authoritative on-disk snapshot BEFORE any save or
-        // publish; rejection is logged without the validator's error text
-        // (it may reference route/policy details) and the login is
-        // refused, leaving memory and disk untouched.
-        if self
-            .route_validator
-            .get()
-            .is_some_and(|v| v(&current).is_err())
-        {
-            tracing::warn!(name = %name, "auth: registry rejected by route policy; refusing init login");
-            return None;
-        }
-
-        // Checks on `current`, not on our possibly stale memory.
         match current.find(name) {
             None => {
                 tracing::debug!(name = %name, "auth: init user vanished from registry");
-                return None;
+                return Ok(None);
             }
-            Some(u) if !u.is_enabled => {
+            Some(user) if !user.is_enabled => {
                 tracing::debug!(name = %name, "auth: disabled user");
-                return None;
+                return Ok(None);
             }
-            Some(u) if u.hash != INIT_SENTINEL => {
-                // Lost the race: another connection in this process
-                // provisioned the account, or a CLI `set-password` landed
-                // meanwhile. Sync memory to the newer disk state and
-                // verify against whatever credential won.
-                let h = u.hash.clone();
-                let generation = self.publish(current);
+            Some(user)
+                if peer.is_some_and(|ip| {
+                    user.allowed_clients
+                        .as_ref()
+                        .is_some_and(|policy| !policy.allows(ip))
+                }) =>
+            {
+                return Err(PeerPolicyDenied);
+            }
+            Some(user) if user.hash != INIT_SENTINEL => {
+                let hash = user.hash.clone();
+                let Ok(generation) = self.publish_validated(current) else {
+                    return Ok(None);
+                };
                 drop(gate);
-                // Release the registry before the (potentially expensive) verify.
                 drop(file_lock);
-                return self
-                    .verify_with_cache(name, password, &h)
-                    .then_some(generation);
+                return Ok(self
+                    .verify_with_cache(name, password, &hash)
+                    .then_some(generation));
             }
             Some(_) => {}
         }
-
-        // Transition on the authoritative snapshot.
-        if let Some(u) = current.find_mut(name) {
-            // Clone: the same snapshot string must go into the cache
-            // entry below, bound to the hash committed to memory.
-            u.hash = new_hash.clone();
+        if let Some(user) = current.find_mut(name) {
+            user.hash = new_hash.clone();
         }
-
-        // Persist FIRST; commit to memory and cache only after the save
-        // is confirmed.
+        if self.validate_candidate(&current).is_err() {
+            tracing::warn!(name = %name, "auth: init candidate rejected by publication validator; refusing login so the account stays claimable");
+            return Ok(None);
+        }
         if let Some(path) = &self.users_path {
             #[cfg(test)]
             if let Some(hook) = self.save_hook.get() {
-                if let Err(e) = hook() {
-                    tracing::warn!(name = %name, error = %e, "auth: init password NOT persisted; rejecting login so the account stays claimable");
-                    return None;
+                if let Err(error) = hook() {
+                    tracing::warn!(name = %name, error = %error, "auth: init password NOT persisted; rejecting login so the account stays claimable");
+                    return Ok(None);
                 }
             }
-            if let Err(e) = current.save(path) {
-                tracing::warn!(name = %name, error = %e, "auth: init password NOT persisted; rejecting login so the account stays claimable");
-                // Ошибка сохранения не меняет снимок в памяти.
-                return None;
+            if let Err(error) = current.save(path) {
+                tracing::warn!(name = %name, error = %error, "auth: init password NOT persisted; rejecting login so the account stays claimable");
+                return Ok(None);
             }
-            tracing::info!(name = %name, "auth: init password accepted and persisted");
+            tracing::info!(name = %name, peer = ?peer, "auth: init account accepted and persisted");
         } else {
-            tracing::info!(name = %name, "auth: init password accepted (no persistence configured)");
+            tracing::info!(name = %name, peer = ?peer, "auth: init account accepted (no persistence configured)");
         }
         let generation = self.publish(current);
         drop(gate);
         drop(file_lock);
         self.cache_if_current(name, &new_hash, self.hmac(name, password));
-        Some(generation)
+        Ok(Some(generation))
     }
 
     fn hmac(&self, name: &str, password: &str) -> [u8; 32] {

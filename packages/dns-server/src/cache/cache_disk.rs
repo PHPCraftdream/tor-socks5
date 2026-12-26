@@ -4,7 +4,7 @@
 //! Bad framed packets are skipped; a truncated frame stops parsing safely.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -26,18 +26,46 @@ pub(super) fn save(path: &Path, entries: &[Entry]) -> io::Result<()> {
         })
         .map_err(|_| io::Error::other("cache save sequence exhausted"))?;
     let mut temp = persist_lock::TempFileGuard::create(path, sequence)?;
-    temp.write_all(MAGIC)?;
-    for entry in entries {
-        temp.write_all(&entry.resolved_at.unix_timestamp_nanos().to_be_bytes())?;
-        temp.write_all(&entry.ttl.as_secs().to_be_bytes())?;
-        temp.write_all(&entry.ttl.subsec_nanos().to_be_bytes())?;
-        let length = u32::try_from(entry.packet.len())
-            .map_err(|_| io::Error::other("cache packet exceeds length field"))?;
-        temp.write_all(&length.to_be_bytes())?;
-        temp.write_all(&entry.packet)?;
-    }
+    write_snapshot(|bytes| temp.write_all(bytes), entries)?;
     temp.fsync()?;
     temp.rename_into_target()
+}
+
+pub(super) fn write_snapshot(
+    write: impl FnOnce(&[u8]) -> io::Result<()>,
+    entries: &[Entry],
+) -> io::Result<()> {
+    let mut encoded = Vec::with_capacity(encoded_len(entries)?);
+    write_entries(&mut encoded, entries)?;
+    write(&encoded)
+}
+
+fn encoded_len(entries: &[Entry]) -> io::Result<usize> {
+    entries.iter().try_fold(MAGIC.len(), |size, entry| {
+        if entry.packet.len() > MAX_PACKET {
+            return Err(io::Error::other("cache packet exceeds file bound"));
+        }
+        let _ = u32::try_from(entry.packet.len())
+            .map_err(|_| io::Error::other("cache packet exceeds length field"))?;
+        size.checked_add(FRAME_HEADER)
+            .and_then(|size| size.checked_add(entry.packet.len()))
+            .filter(|size| *size <= MAX_FILE)
+            .ok_or_else(|| io::Error::other("cache file exceeds size bound"))
+    })
+}
+
+fn write_entries(writer: &mut impl Write, entries: &[Entry]) -> io::Result<()> {
+    writer.write_all(MAGIC)?;
+    for entry in entries {
+        writer.write_all(&entry.resolved_at.unix_timestamp_nanos().to_be_bytes())?;
+        writer.write_all(&entry.ttl.as_secs().to_be_bytes())?;
+        writer.write_all(&entry.ttl.subsec_nanos().to_be_bytes())?;
+        let length = u32::try_from(entry.packet.len())
+            .map_err(|_| io::Error::other("cache packet exceeds length field"))?;
+        writer.write_all(&length.to_be_bytes())?;
+        writer.write_all(&entry.packet)?;
+    }
+    Ok(())
 }
 
 pub(super) fn load(path: &Path, now: OffsetDateTime, instant: Instant) -> Entries {

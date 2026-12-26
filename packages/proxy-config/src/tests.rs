@@ -566,6 +566,7 @@ fn conn_health_roundtrip_preserves_fields() {
 fn auth_defaults_to_enabled_with_no_explicit_users_file() {
     let cfg = Config::default();
     assert!(cfg.auth.enabled);
+    assert!(!cfg.auth.allow_anonymous_non_loopback);
     assert!(cfg.auth.users_file.is_empty());
 }
 
@@ -576,6 +577,7 @@ fn auth_falls_back_to_defaults_when_absent() {
     let src = "listen: 127.0.0.1:1080\n";
     let cfg: Config = ktav::from_str(src).expect("ktav parses without auth section");
     assert!(cfg.auth.enabled);
+    assert!(!cfg.auth.allow_anonymous_non_loopback);
     assert!(cfg.auth.users_file.is_empty());
 }
 
@@ -585,6 +587,7 @@ fn parses_auth_section() {
 listen: 127.0.0.1:1080
 
 auth.enabled: true
+auth.allow_anonymous_non_loopback: false
 auth.users_file: /data/data/org.torproject.android/files/tor-socks5.users.ktav
 "#;
     let cfg: Config = ktav::from_str(src).expect("ktav parses");
@@ -606,10 +609,12 @@ fn auth_can_be_explicitly_disabled() {
 fn auth_roundtrip_preserves_fields() {
     let mut cfg = Config::default();
     cfg.auth.enabled = false;
+    cfg.auth.allow_anonymous_non_loopback = true;
     cfg.auth.users_file = "/tmp/custom.users.ktav".into();
     let serialized = ktav::to_string(&cfg).expect("serialize");
     let deserialized: Config = ktav::from_str(&serialized).expect("deserialize");
     assert!(!deserialized.auth.enabled);
+    assert!(deserialized.auth.allow_anonymous_non_loopback);
     assert_eq!(deserialized.auth.users_file, "/tmp/custom.users.ktav");
 }
 
@@ -711,6 +716,8 @@ fn from_file_spares_malformed_temp_names() {
 fn dns_server_defaults_to_disabled_on_loopback_15353() {
     let cfg = DnsServerConfig::default();
     assert!(!cfg.enabled);
+    assert!(cfg.history_enabled);
+    assert!(cfg.prefetch_enabled);
     assert_eq!(cfg.listen, vec!["127.0.0.1:15353"]);
     assert!(!cfg.disable_builtin_providers);
     assert!(cfg.custom_doh_providers.is_empty());
@@ -958,3 +965,5 @@ fn dns_server_override_requires_explicit_resolver() {
 
 #[path = "tests/client_access.rs"]
 mod client_access;
+#[path = "tests/dns_options.rs"]
+mod dns_options;

@@ -116,7 +116,13 @@ pub fn run(
     prompt: &mut dyn PasswordPrompt,
 ) -> Result<()> {
     let config_path = crate::config::Config::resolve_path(config_path);
-    let users_path = UsersConfig::resolve_path(&config_path);
+    let cfg = if config_path.exists() {
+        crate::config::Config::load_with_override(Some(&config_path))
+            .map(|loaded| loaded.into_config())?
+    } else {
+        crate::config::Config::default()
+    };
+    let users_path = UsersConfig::resolve_configured_path(&config_path, &cfg.auth.users_file);
     match action {
         UsersAction::Add {
             name,

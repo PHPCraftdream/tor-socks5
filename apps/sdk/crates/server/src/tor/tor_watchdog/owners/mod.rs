@@ -104,7 +104,10 @@ pub(super) struct OwnerRegistry {
     cancel: CancellationToken,
     close_failed: std::sync::atomic::AtomicBool,
     /// Rotation state of the pre pools in use; owners are its members' clients.
-    pre_scopes: route_pool::ScopeMap,
+    /// Shared with the server's publication validator via
+    /// [`Self::with_shared_pre_scopes`] so late-bound validation sees the
+    /// retained scopes.
+    pre_scopes: Arc<route_pool::ScopeMap>,
     #[cfg(test)]
     storage_quarantine: Arc<std::sync::Mutex<Vec<std::fs::File>>>,
     #[cfg(test)]
@@ -147,7 +150,7 @@ impl OwnerRegistry {
             joins: Mutex::new(Vec::new()),
             cancel: CancellationToken::new(),
             close_failed: std::sync::atomic::AtomicBool::new(false),
-            pre_scopes: route_pool::ScopeMap::new(),
+            pre_scopes: Arc::new(route_pool::ScopeMap::new()),
             #[cfg(test)]
             retry_interval: START_RETRY_INTERVAL,
             #[cfg(test)]
@@ -174,6 +177,15 @@ impl OwnerRegistry {
 
     pub(super) fn pre_scopes(&self) -> &route_pool::ScopeMap {
         &self.pre_scopes
+    }
+
+    /// Builder: replace the registry's pre-scope map with a shared one so
+    /// the server's publication validator can late-bind to the same retained
+    /// scopes. Preserves the existing constructors; call right after
+    /// `new_with_template` (or `new`).
+    pub(super) fn with_shared_pre_scopes(mut self, pre_scopes: Arc<route_pool::ScopeMap>) -> Self {
+        self.pre_scopes = pre_scopes;
+        self
     }
 
     pub(super) fn is_closing(&self) -> bool {
@@ -260,14 +272,13 @@ impl OwnerRegistry {
                 .await;
             let _ = done_tx.send(());
         });
-        let handle = tokio::spawn(async move {
-            let _ = done_rx.await;
-        });
         joins.push(task);
         drop(joins);
         drop(state);
         self.schedule_start_retries(failed).await;
-        Some(handle)
+        Some(tokio::spawn(async move {
+            let _ = done_rx.await;
+        }))
     }
 
     /// Schedules an indefinite, deduplicated retry loop for owners whose

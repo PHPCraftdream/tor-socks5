@@ -289,7 +289,7 @@ impl TorTunnel {
         obfs4_iat_mode: Option<u8>,
     ) -> Result<Self> {
         tracing::info!("bootstrapping Tor client...");
-        let client = tor_builder(config)
+        let client = tor_builder(config)?
             .create_bootstrapped()
             .await
             .map_err(TorError::Bootstrap)?;
@@ -300,19 +300,26 @@ impl TorTunnel {
             pre_endpoint: None,
         })
     }
-    /// Forward this client's bootstrap events to `on_event` from a background
-    /// Tokio task: the current status is emitted synchronously first (a
-    /// subscriber always sees at least one `Progress` immediately), then one
-    /// `Progress` (+ `Blocked` when arti reports a blockage) per observed
-    /// status change, and a final `Ready` once the client can carry traffic —
-    /// after which the task exits. This is a *bootstrap* channel, not an
-    /// ongoing health monitor: post-ready status changes (e.g. losing the
-    /// network later) are not delivered; use the watchdog for that.
+    /// Forward this client's bootstrap events to `on_event`. The current status
+    /// is emitted synchronously first: `Ready` alone if the client can already
+    /// carry traffic, otherwise `Progress` (+ `Blocked` when arti reports a
+    /// blockage). A background Tokio task then emits the same per observed
+    /// status change and a final `Ready`, after which it exits. This is a
+    /// *bootstrap* channel, not an ongoing health monitor: post-ready status
+    /// changes (e.g. losing the network later) are not delivered; use the
+    /// watchdog for that.
     ///
-    /// Never fails bootstrap and never blocks. The spawned task deliberately
-    /// holds only the event stream and the callback — NOT a client clone —
-    /// so it cannot keep the `TorClient` (and its runtime tasks) alive
-    /// forever after the tunnel is dropped.
+    /// The initial callbacks run on the caller's thread. If the client is
+    /// already ready, no task is spawned; otherwise subsequent callbacks run
+    /// on the forwarding Tokio task. The task holds the event stream and
+    /// callback, not a client clone.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the forwarding task needs to be spawned but no Tokio runtime
+    /// is currently entered when this method is called. The synchronous
+    /// callback may also panic itself;
+    /// neither is caught or recovered here.
     pub fn forward_bootstrap_events(&self, on_event: BootstrapEventCallback) {
         use futures::StreamExt as _;
         let mut events = self.inner.bootstrap_events();
@@ -537,6 +544,9 @@ impl TorTunnel {
 
     /// Construct a `TorClient` without waiting for network bootstrap.
     ///
+    /// Requires the caller to already be inside an entered Tokio runtime:
+    /// construction looks up the current runtime, and running outside one
+    /// returns `TorError::BuildConfig` (it does not panic).
     /// Synchronous — no `.await` inside, so nothing external can cancel it
     /// mid-construction; it either returns a fully owned client or an error,
     /// atomically. Pair with [`wait_bootstrapped`](Self::wait_bootstrapped)
@@ -555,11 +565,12 @@ impl TorTunnel {
         obfs4_iat_mode: Option<u8>,
     ) -> Result<Self> {
         // `tor_builder` mirrors `TorClient::create_bootstrapped`'s own runtime
-        // lookup, including its panic-on-no-runtime `.expect(...)` semantics
-        // — this app always runs inside a tokio runtime, so that's consistent,
-        // not a new risk — and additionally installs the fatal-shutdown
-        // observability hook (see `fatal_protocol_error_hook`).
-        let client = tor_builder(config)
+        // lookup, but surfaces a missing/entered Tokio runtime as a
+        // `TorError::BuildConfig` error instead of panicking — this app always
+        // runs inside a tokio runtime, so that's consistent, not a new risk —
+        // and additionally installs the fatal-shutdown observability hook
+        // (see `fatal_protocol_error_hook`).
+        let client = tor_builder(config)?
             .create_unbootstrapped()
             .map_err(TorError::Bootstrap)?;
         Ok(Self {
@@ -590,7 +601,7 @@ impl TorTunnel {
     pub fn create_manual_with(settings: Settings) -> Result<Self> {
         let iat_mode = settings.obfs4_iat_mode;
         let config = build_config(&settings)?;
-        let client = tor_builder(config)
+        let client = tor_builder(config)?
             .bootstrap_behavior(BootstrapBehavior::Manual)
             .create_unbootstrapped()
             .map_err(TorError::Bootstrap)?;
@@ -742,18 +753,21 @@ pub struct BridgeCheckSettings {
     pub state_dir: PathBuf,
 }
 
-// tor-socks5 local patch: build every `TorClient` through this helper so the
-// intentional protocol-mismatch shutdown (Tor proposal 266) is observable.
-fn tor_builder(config: TorClientConfig) -> arti_client::TorClientBuilder<PreferredRuntime> {
-    let runtime = PreferredRuntime::current().expect(
-        "TorClient could not get an asynchronous runtime; are you running in the right context?",
-    );
-    TorClient::with_runtime(runtime)
+fn tor_builder(
+    config: TorClientConfig,
+) -> Result<arti_client::TorClientBuilder<PreferredRuntime>, TorError> {
+    let runtime = PreferredRuntime::current().map_err(|error| {
+        TorError::BuildConfig(format!(
+            "an entered Tokio runtime is required to create a Tor client: {error}"
+        ))
+    })?;
+    let builder = TorClient::with_runtime(runtime)
         .config(config)
         // Surface the otherwise-silent intentional shutdown as a structured
         // log line before arti calls `std::process::exit(1)`. The shutdown
         // itself is deliberately NOT disabled — it is a security measure.
-        .fatal_protocol_error_handler(fatal_protocol_error_hook)
+        .fatal_protocol_error_handler(fatal_protocol_error_hook);
+    Ok(builder)
 }
 
 // tor-socks5 local patch: structured marker emitted immediately before arti's
@@ -960,3 +974,33 @@ fn build_config(settings: &Settings) -> Result<TorClientConfig> {
 
 #[cfg(test)]
 mod tests;
+
+// Offline, in-file tests: outside any `#[tokio::test]`, there is no entered
+// Tokio runtime, so every constructor must fail with `BuildConfig` instead of
+// panicking.
+#[cfg(test)]
+#[test]
+fn create_unbootstrapped_without_tokio_runtime_returns_build_config() {
+    assert!(matches!(
+        TorTunnel::create_unbootstrapped(TorClientConfig::default()),
+        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn create_unbootstrapped_with_without_tokio_runtime_returns_build_config() {
+    assert!(matches!(
+        TorTunnel::create_unbootstrapped_with(Settings::default()),
+        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn create_manual_with_without_tokio_runtime_returns_build_config() {
+    assert!(matches!(
+        TorTunnel::create_manual_with(Settings::default()),
+        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
+    ));
+}

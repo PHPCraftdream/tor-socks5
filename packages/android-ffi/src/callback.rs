@@ -187,16 +187,23 @@ thread_local! {
 }
 
 /// May the calling context run `nativeStart`? Called with the ENGINE lock
-/// held: an external thread is rejected while any callback delivery is in
-/// flight (a start racing through delivery); the delivery thread itself is
-/// allowed, so an `onFailed` handler can restart synchronously.
+/// held. Only current-generation deliveries block: a stale reservation is a
+/// previous engine's `onFailed` handler still in-flight across the reentrant
+/// `nativeStart` it triggered, and must not block the new engine's own
+/// restart.
 pub(crate) fn start_permitted() -> bool {
+    start_permitted_for(crate::current_engine_generation())
+}
+
+/// [`start_permitted`] against an explicit current generation, so tests can
+/// pin the generation instead of reading the global.
+fn start_permitted_for(current: u64) -> bool {
     let caller = std::thread::current().id();
     !ACTIVE_DELIVERIES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .any(|delivery| delivery.thread != caller)
+        .any(|delivery| delivery.thread != caller && delivery.generation == current)
 }
 
 /// May the calling context run `nativeStop`? A delivery thread whose
@@ -465,8 +472,64 @@ mod detached_tests {
         })
     }
 
-    fn external_start_permitted() -> bool {
-        std::thread::spawn(start_permitted).join().unwrap()
+    fn external_start_permitted(current: u64) -> bool {
+        std::thread::spawn(move || start_permitted_for(current))
+            .join()
+            .unwrap()
+    }
+
+    /// Serializes tests in this module: `ACTIVE_DELIVERIES` is process-global.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Regression test (finding #758.3): a previous generation's still-active
+    /// `onFailed` reservation must not block a restart from the current
+    /// generation's own `onFailed`; external starts stay refused during a
+    /// current-generation delivery and the stale thread stays stop-refused.
+    /// Fails unfixed: `start_permitted` used to reject on ANY other thread's
+    /// reservation, stale or not.
+    #[test]
+    fn stale_reservation_does_not_block_current_generation_failed_restart() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = 8u64;
+
+        // Sends a release signal when dropped — including on panic — so the
+        // scoped worker always drains and joins.
+        struct ReleaseOnDrop(mpsc::Sender<()>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+
+        let (reserved_tx, reserved_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let release_on_exit = ReleaseOnDrop(release_tx);
+            let worker = scope.spawn(move || {
+                let reservation = reserve_delivery(7, true, || 7)
+                    .expect("stale reservation admitted while its generation was current");
+                assert!(!stop_permitted_for(8));
+                reserved_tx.send(()).expect("test harness alive");
+                release_rx.recv().expect("release signalled");
+                drop(reservation);
+            });
+            reserved_rx
+                .recv()
+                .expect("stale delivery took its reservation");
+
+            let _reservation =
+                reserve_delivery(current, true, || current).expect("terminal delivery admitted");
+            assert!(
+                start_permitted_for(current),
+                "stale reservation must not block a restart from the current generation's onFailed"
+            );
+            assert!(!external_start_permitted(current));
+
+            drop(release_on_exit);
+            worker.join().expect("worker panicked");
+        });
     }
 
     /// One deterministic scenario over a local slot: a Ready delivery keeps
@@ -476,6 +539,9 @@ mod detached_tests {
     /// reentrant start; a stale event is suppressed.
     #[test]
     fn detached_delivery_gate_ready_failed_stale() {
+        let _guard = TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let local = Mutex::new(running_handle(true));
         let generation = 7;
 
@@ -488,7 +554,7 @@ mod detached_tests {
                 assert!(matches!(event, BootstrapEvent::Ready));
                 assert!(stop_permitted_for(7));
                 assert!(!stop_permitted_for(8));
-                assert!(!external_start_permitted());
+                assert!(!external_start_permitted(generation));
                 let mut slot = local.try_lock().expect("ENGINE lock released for callback");
                 match begin_engine_stop(&mut slot) {
                     StopHandoff::Checkout(handle) => {
@@ -521,14 +587,14 @@ mod detached_tests {
             generation,
             || generation,
             |_| {
-                assert!(start_permitted());
-                assert!(!external_start_permitted());
+                assert!(start_permitted_for(generation));
+                assert!(!external_start_permitted(generation));
                 assert!(matches!(*local.try_lock().unwrap(), EngineSlot::Idle));
                 let mut slot = local.try_lock().unwrap();
                 acquire_engine_slot_for_start(&mut slot)
                     .expect("reentrant start permitted after Failed");
             }
         ));
-        assert!(start_permitted());
+        assert!(start_permitted_for(generation));
     }
 }

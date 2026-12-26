@@ -6,7 +6,8 @@
 //!
 //! 1. [`install_crypto_provider`] — rustls 0.23 requires an explicit
 //!    process-wide crypto provider; without it arti's TLS (and the fresh
-//!    empty `state_dir` bootstrap path) fails.
+//!    empty `state_dir` bootstrap path) fails. Safe to call repeatedly:
+//!    an already-installed provider is preserved, never replaced.
 //! 2. [`bind_child_processes_to_self`] — OS-level guarantee that spawned
 //!    children (the lyrebird PT) do not outlive the host process.
 //!
@@ -20,12 +21,12 @@ pub mod logging;
 ///
 /// rustls 0.23 requires picking a process-wide crypto provider explicitly;
 /// arti's TLS — and a fresh empty `state_dir` bootstrap path — fails without
-/// it. Call this **once**, before any Tor client is built. The host calls it
+/// it. Call this before any Tor client is built. The host calls it
 /// explicitly: the SDK never installs process state on its own (R1).
+///
+/// If a provider is already installed, it is preserved; repeated calls are safe.
 pub fn install_crypto_provider() {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("CryptoProvider must be installed exactly once");
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 /// Install OS-level guarantees that our child processes do not outlive us.
@@ -106,3 +107,24 @@ pub fn bind_child_processes_to_self() {
 // Not currently a supported target.
 #[cfg(not(windows))]
 pub fn bind_child_processes_to_self() {}
+
+#[cfg(test)]
+mod tests {
+    use super::install_crypto_provider;
+
+    #[test]
+    fn repeated_calls_preserve_installed_provider() {
+        install_crypto_provider();
+        let before = rustls::crypto::CryptoProvider::get_default()
+            .expect("crypto provider must be installed after first call");
+
+        install_crypto_provider();
+        let after = rustls::crypto::CryptoProvider::get_default()
+            .expect("crypto provider must remain installed after second call");
+
+        // No reset API exists, so identity comparison is deterministic even
+        // if any other test in this binary installed a provider first: the
+        // same provider pointer must be preserved across repeated calls.
+        assert!(std::ptr::eq(before, after));
+    }
+}

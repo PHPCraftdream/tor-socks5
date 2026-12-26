@@ -276,7 +276,8 @@ async fn acl_default_allows_loopback_full_handshake() {
 }
 
 // --- Per-user client ACL (`User.allowed_clients`) на user-gate в
-// `handle_client`: после успешного RFC1929/Basic, до любого egress. ---
+// `handle_client`: отказ ДО успешной аутентификации (RFC1929 nonzero
+// статус / HTTP 407), до любого CONNECT и egress. ---
 
 /// Учётка с реальным Argon2id-хешем «pw» и опциональной per-user политикой.
 fn acl_user(name: &str, policy: Option<&str>) -> auth::User {
@@ -295,15 +296,22 @@ fn acl_auth(users: Vec<auth::User>) -> Arc<AuthState> {
     Arc::new(AuthState::build(&UsersConfig { users }).unwrap())
 }
 
-/// Полный SOCKS5 handshake с RFC1929 (alice/pw) до и включая успешную
-/// аутентификацию. Возвращает сокет, готовый к CONNECT-запросу.
-async fn socks5_authenticate(addr: SocketAddr) -> TcpStream {
+/// Полный SOCKS5 greeting до выбора метода; возвращает сокет после того,
+/// как сервер выбрал RFC1929 (метод 0x02), но ДО отправки учётных данных —
+/// кадр для pre-auth проверки отказа на стадии аутентификации.
+async fn socks5_negotiate_rfc1929(addr: SocketAddr) -> TcpStream {
     let mut client = TcpStream::connect(addr).await.unwrap();
     client.set_nodelay(true).unwrap();
     client.write_all(&[5, 1, 2]).await.unwrap();
     let mut method = [0; 2];
     client.read_exact(&mut method).await.unwrap();
     assert_eq!(method, [5, 2], "server must select RFC1929");
+    client
+}
+
+/// Отправляет RFC1929 учётные данные (alice/pw) и читает статус
+/// аутентификации: Ok(()) при `[1, 0]`, иначе Err со статусом.
+async fn socks5_submit_credentials(client: &mut TcpStream) -> Result<(), u8> {
     let mut creds = vec![1u8, 5];
     creds.extend_from_slice(b"alice");
     creds.push(2);
@@ -311,18 +319,22 @@ async fn socks5_authenticate(addr: SocketAddr) -> TcpStream {
     client.write_all(&creds).await.unwrap();
     let mut auth_reply = [0; 2];
     client.read_exact(&mut auth_reply).await.unwrap();
-    assert_eq!(auth_reply, [1, 0], "RFC1929 auth must succeed");
-    client
+    if auth_reply[1] == 0 {
+        Ok(())
+    } else {
+        Err(auth_reply[1])
+    }
 }
 
-/// CONNECT 1.2.3.4:80 поверх уже аутентифицированного сокета; возвращает
-/// REP-код из ответа сервера.
-async fn socks5_connect(client: &mut TcpStream) -> u8 {
-    let request = vec![5u8, 1, 0, 1, 1, 2, 3, 4, 0, 80];
-    client.write_all(&request).await.unwrap();
-    let mut reply = [0; 10];
-    client.read_exact(&mut reply).await.unwrap();
-    reply[1]
+/// Отказ RFC1929 до полного аутентификационного ответа: учётные данные
+/// отправлены, сервер отвечает ненулевым статусом (внутри `[1, status]`),
+/// после чего соединение закрывается — до любого CONNECT и egress.
+async fn socks5_authenticate(addr: SocketAddr) -> TcpStream {
+    let mut client = socks5_negotiate_rfc1929(addr).await;
+    socks5_submit_credentials(&mut client)
+        .await
+        .expect("RFC1929 auth must succeed");
+    client
 }
 
 // Отрицательный контроль для user-gate: gate убран — сервер пошёл бы в
@@ -361,10 +373,10 @@ async fn user_gate_not_reached_when_global_gate_denies_first() {
 }
 
 /// Тест 2: глобальный allow + per-user deny (политика `192.0.2.1`, коннект
-/// с 127.0.0.1). RFC1929-аутентификация УСПЕШНА (сервер не выдаёт отказ
-/// авторизации), затем CONNECT получает REP=0x02 Forbidden, egress == 0.
+/// с 127.0.0.1). Отказ происходит НА СТАДИИ АУТЕНТИФИКАЦИИ: RFC1929
+/// отвечает ненулевым статусом, CONNECT никогда не начинается, egress == 0.
 #[tokio::test]
-async fn user_acl_denies_after_successful_rfc1929_before_egress() {
+async fn user_acl_denies_at_rfc1929_auth_before_egress() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -378,11 +390,13 @@ async fn user_acl_denies_after_successful_rfc1929_before_egress() {
         )
         .await;
 
-        let mut client = socks5_authenticate(addr).await;
-        let rep = socks5_connect(&mut client).await;
-        assert_eq!(rep, 0x02, "CONNECT must be answered with Forbidden");
+        let mut client = socks5_negotiate_rfc1929(addr).await;
+        let status = socks5_submit_credentials(&mut client)
+            .await
+            .expect_err("RFC1929 auth must be rejected with a nonzero status");
+        assert_ne!(status, 0, "denied user must not receive auth success");
 
-        // Отказ — конец соединения: сервер закрыл сокет без relay.
+        // Отказ — конец соединения: сервер закрыл сокет до любого CONNECT.
         let mut rest = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
             .await
@@ -500,11 +514,12 @@ async fn user_acl_absent_keeps_pre_gate_behavior() {
 }
 
 /// Тест 4: HTTP Basic CONNECT с той же верифицированной личностью
-/// (глобально allow, per-user deny): CONNECT отклоняется 403 после
-/// успешной Basic-аутентификации, egress == 0. Ответ читается bounded —
-/// до конца заголовков, не одним TCP-read.
+/// (глобально allow, per-user deny): отказ происходит НА СТАДИИ
+/// АУТЕНТИФИКАЦИИ — сервер отвечает `HTTP/1.1 407 Proxy Authentication
+/// Required` и закрывает соединение, до любого CONNECT и egress. Ответ
+/// читается bounded — до конца заголовков, не одним TCP-read.
 #[tokio::test]
-async fn http_connect_user_acl_denies_after_basic_auth() {
+async fn http_connect_user_acl_denies_at_basic_auth() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -520,7 +535,8 @@ async fn http_connect_user_acl_denies_after_basic_auth() {
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client.set_nodelay(true).unwrap();
-        // Base64("alice:pw") — валидные креды: личность верифицируется.
+        // Base64("alice:pw") — валидные креды: личность верифицируется,
+        // но peer-ACL отклоняет её на стадии аутентификации.
         client
             .write_all(
                 b"CONNECT example.com:443 HTTP/1.1\r\n\
@@ -529,24 +545,27 @@ async fn http_connect_user_acl_denies_after_basic_auth() {
             .await
             .unwrap();
 
-        // Bounded-чтение: накапливаем заголовки до пустой строки-разделителя.
+        // Bounded-чтение: накапливаем заголовки до пустой строки-разделителя
+        // (или закрытия соединения — отказ может закончиться FIN).
         let mut raw = Vec::new();
         let mut chunk = [0u8; 64];
         loop {
             assert!(raw.len() < 1024, "HTTP response exceeded header bound");
-            let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut chunk))
+            let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut chunk))
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(n > 0, "server closed before a complete HTTP response");
-            raw.extend_from_slice(&chunk[..n]);
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..read]);
             if raw.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
             }
         }
         assert!(
-            raw.starts_with(b"HTTP/1.1 403 "),
-            "HTTP CONNECT must be refused with 403, got: {:?}",
+            raw.starts_with(b"HTTP/1.1 407 "),
+            "denied user must be refused at auth with 407, got: {:?}",
             raw
         );
 

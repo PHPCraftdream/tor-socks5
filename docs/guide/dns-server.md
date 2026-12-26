@@ -23,7 +23,13 @@ dns_server.enabled: true
 dns_server.listen: [
     127.0.0.1:15353
 ]
-## drop the built-in provider list; the pool becomes the custom entries only
+## Collect payload-free query popularity history (default true); false bypasses
+## history-file access/collection and also disables prefetch.
+dns_server.history_enabled: true
+## Background refresh of popular cache entries (default true); false keeps
+## history collection/publication but disables background refresh exchanges.
+dns_server.prefetch_enabled: true
+## Drop the built-in provider list; pool then contains custom entries only (default false)
 dns_server.disable_builtin_providers: false
 ## operator-added DoH providers, merged after the built-ins
 dns_server.custom_doh_providers: [
@@ -94,13 +100,22 @@ not monitored or rebound.
 
 ## Query popularity and background refresh
 
+`dns_server.history_enabled` and `dns_server.prefetch_enabled` both default to
+`true`. When history is disabled, history-file access and collection are bypassed,
+and prefetch is also disabled. Existing history files are left untouched; this
+setting does not purge them. When history remains enabled but prefetch is disabled,
+query collection and statistics maintenance/publication continue, while background
+refresh exchanges are disabled. Neither setting disables ordinary foreground DNS
+resolution or the answer cache; the answer cache may still store names and packets.
+
 `onion` and all descendants return local NXDOMAIN before overrides, cache lookup
 or statistics, whether or not accounting is active. No new onion questions are
 recorded. Existing onion history is not purged by this policy, but is excluded
 from popularity publication and prefetch.
 
-UDP and TCP serve requests while the separate payload-free statistics store
-opens. Early requests are not counted or replayed. If opening fails, DNS
+When history is enabled, the separate payload-free statistics store opens before
+accounting starts. UDP and TCP keep serving while it opens, without accounting
+or prefetch; early requests are not counted or replayed. If opening fails, DNS
 continues without accounting or prefetch. Shutdown releases both sockets
 before waiting for a pending open and closing any returned worker, without
 starting prefetch.
@@ -138,12 +153,15 @@ prefetch; evaluation repeats every two hours independently of a running cycle.
 One sequential cycle is active at a time, paging immutable generations in groups
 of at most 128 tuples rather than collecting the entire history in memory.
 
-Between scans, the worker revisits up to **4,096 targets** serially based on
+Between scans, when prefetch is enabled, the worker revisits up to **4,096 targets** serially based on
 TTL, with at least **60 seconds** between revisits to a target. This limit
-applies only to revisit scheduling, not to popularity publication. Refresh
+applies only to revisit scheduling, not to popularity publication. The same
+60-second completion-to-next-attempt floor covers **every** prefetch attempt of
+a target — primary scans, deferred attempts and revisits alike, including
+failed lookups and zero-TTL answers — so a target exchanged seconds before a
+new scan starts waits out the floor first. Refresh
 skips entries with **more than 60 seconds** of TTL remaining. The scheduling
-floor never extends a TTL; stale answers are never served. No new settings
-are needed.
+floor never extends a TTL; stale answers are never served.
 
 Refresh repeats current local preflight. When an upstream lookup is needed,
 it uses the ordinary miss route: first matching override or the current Tor
@@ -315,22 +333,26 @@ entry left with no usable mask.
 
 ## Caching
 
-The cache uses an index without changing its limits.
-Answers are cached on disk in a sibling file of the main config: same directory, same file
-stem, fixed `.dns-cache` suffix (`/etc/tor-socks5.ktav` → `/etc/tor-socks5.dns-cache`;
-`./tor-socks5.dns-cache` when the config has no path on disk). The cache is TTL-aware —
-a fresh hit is answered inline in the receive loop, with no Tor round-trip. It is flushed
-every 5 minutes and saved once more, best-effort, at shutdown. Periodic publication
-is polled concurrently with listeners, with at most one save outstanding; shutdown
-closes socket work and joins cancelled prefetch, drains accepted statistics and
-final popularity publication, drains any active cache publication, then performs
-the serialized final save. The synchronized owned-lifecycle regression drives
-101 real UDP/TCP queries, observes network drop and TCP EOF/listener closure,
-and holds the statistics-drain gate while asserting the final cache-save callback
-has not started. It then releases the gate and observes durable counts/popularity
-and the real cache save through the production save helper. The separate
-precancelled-startup regression checks restored popularity and cache output only,
-not their relative publication order.
+The cache uses an index without changing its limits. Cache writes are buffered and
+bounded. Answers are cached on disk in a sibling file of the main config: same
+directory, same file stem, fixed `.dns-cache` suffix (`/etc/tor-socks5.ktav` → `/etc/tor-socks5.dns-cache`;
+`./tor-socks5.dns-cache` when the config has no path on disk). The cache is TTL-aware:
+a fresh hit is answered inline in the receive loop, with no Tor round-trip. Cache
+publication is checked every 5 minutes and at shutdown, best effort. An unchanged
+snapshot to the same target is skipped; changed cache data is written atomically.
+That unchanged check assumes the last published file is not edited, deleted, or
+replaced while the service is running; a subsequent cache change publishes it
+again.
+Periodic publication is polled concurrently with listeners, with at most one save
+outstanding; shutdown closes socket work and joins cancelled prefetch, drains
+accepted statistics and final popularity publication, drains any active cache
+publication, then performs the serialized final save. The synchronized
+owned-lifecycle regression drives 101 real UDP/TCP queries, observes network drop
+and TCP EOF/listener closure, and holds the statistics-drain gate while asserting
+the final cache-save callback has not started. It then releases the gate and
+observes durable counts/popularity and the real cache save through the production
+save helper. The separate precancelled-startup regression checks restored
+popularity and cache output only, not their relative publication order.
 Positive answers and
 SOA-backed NXDOMAIN/NODATA results are cached with their remaining lifetimes;
 failures are not negative DNS answers. Legacy address-only cache data is not a

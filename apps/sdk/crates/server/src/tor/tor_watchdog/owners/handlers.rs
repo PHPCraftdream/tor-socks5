@@ -1,3 +1,4 @@
+use super::auth_controls::{LoginSecurity, WarningReason};
 use super::*;
 use anyhow::bail;
 use std::collections::HashMap;
@@ -120,6 +121,7 @@ impl Drop for PeerSlot {
 
 pub(super) struct HandlerTasks {
     peers: PeerCounts,
+    security: Arc<LoginSecurity>,
     last_warning: Mutex<Option<tokio::time::Instant>>,
     #[cfg(test)]
     waiting: tokio::sync::Notify,
@@ -129,8 +131,13 @@ pub(super) struct HandlerTasks {
 
 impl HandlerTasks {
     pub(super) fn new() -> Self {
+        Self::with_security(Arc::new(LoginSecurity::default()))
+    }
+
+    pub(super) fn with_security(security: Arc<LoginSecurity>) -> Self {
         Self {
             peers: PeerCounts::default(),
+            security,
             last_warning: Mutex::new(None),
             #[cfg(test)]
             waiting: tokio::sync::Notify::new(),
@@ -299,6 +306,8 @@ impl HandlerTasks {
                 };
                 // Глобальный ingress-ACL: deny до permit/spawn — drop без ответных байт.
                 if !security.client_access.allowed_clients.allows(peer.ip()) {
+                    self.security
+                        .warn(peer.ip(), WarningReason::GlobalClientAcl);
                     debug!(%peer, "client rejected by security.client_access.allowed_clients");
                     drop(client);
                     continue;
@@ -336,6 +345,10 @@ impl HandlerTasks {
                 };
                 let egress = egress.clone();
                 let auth = auth.clone();
+                let login_security = Arc::clone(&self.security);
+                // Clone before the Arc is moved into `handle_client_with_security`, so
+                // the failure path can emit the throttled auth warning.
+                let login_security_warn = Arc::clone(&login_security);
                 let conn_health = conn_health.clone();
                 self.spawn(async move {
                     debug!(conn_id, %peer, "new connection");
@@ -343,13 +356,14 @@ impl HandlerTasks {
                     // wherever the task ends — error, success, or panic.
                     let pending_guard = conn_health.record_started();
                     // Defer handler-future construction to the supervised worker task.
-                    if let Err(e) = Box::pin(handle_client(
+                    if let Err(e) = Box::pin(handle_client_with_security(
                         client,
                         egress,
                         auth,
                         conn_health.clone(),
                         security.block_onion,
                         conn_id,
+                        login_security,
                     ))
                     .await
                     {
@@ -357,7 +371,20 @@ impl HandlerTasks {
                         // preserving the original record ordering.
                         let (stage, kind) = classify_conn_failure(&e);
                         conn_health.record_failure(stage, kind);
-                        log_connection_error(conn_id, peer, accepted_at, &e, stage, kind);
+                        // Authentication failures are expected noise: the unthrottled
+                        // final WARN would let one client flood the log. Route them
+                        // through the per-reason rate-limited security gate; everything
+                        // else keeps its normal warning.
+                        if matches!(
+                            e.downcast_ref::<resocks5_net::server::ServerError>(),
+                            Some(resocks5_net::server::ServerError::Authentication(_))
+                        ) {
+                            login_security_warn
+                                .warn(peer.ip(), WarningReason::ProtocolAuthentication);
+                            debug!(conn_id, %peer, "authentication failed");
+                        } else {
+                            log_connection_error(conn_id, peer, accepted_at, &e, stage, kind);
+                        }
                     }
                     drop(peer_slot);
                     drop(permit);

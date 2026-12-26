@@ -72,9 +72,9 @@ pub use ::arti_wrapper as tor;
 pub use ::bridge_fetcher as fetch;
 
 /// Install the process-wide rustls crypto provider. rustls 0.23 requires an
-/// explicit provider; call this once, before any Tor client bootstraps —
-/// a fresh state dir fails its TLS setup without it. The SDK never installs
-/// process state on its own (R1): the host does.
+/// explicit provider; call this before Tor bootstraps. Repeated calls are
+/// safe and leave any already-installed provider unchanged. The SDK never
+/// installs process state on its own (R1): the host does.
 #[cfg(feature = "runtime")]
 pub use ::tor_socks5_runtime::host::install_crypto_provider;
 

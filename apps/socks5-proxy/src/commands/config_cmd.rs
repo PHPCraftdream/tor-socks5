@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
 
 use tor_socks5::auth::UsersConfig;
@@ -39,8 +39,29 @@ fn check(config_override: Option<&Path>) -> Result<()> {
         path.display()
     );
     let loaded = Config::load_with_override(Some(&path))?;
-    let users = UsersConfig::load(&UsersConfig::resolve_path(&path))?;
-    tor_socks5_server::validate_config_route_pools(&loaded.into_config(), &users)?;
+    let cfg = loaded.into_config();
+    // Same registry load as startup (phase 2): only read the users file when
+    // auth is enabled; a disabled auth section behaves like an empty registry.
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&UsersConfig::resolve_configured_path(
+            &path,
+            &cfg.auth.users_file,
+        ))
+        .context("loading users registry")?
+    } else {
+        UsersConfig::default()
+    };
+    // Same owner-aware validation as startup (phase 2): the actual config
+    // path and the CLI's default `PtBinary::Environment` policy, so the
+    // restricted owner template is checked exactly like at startup. The hook
+    // also applies the startup auth-exposure guard with the CLI's
+    // `require_auth_for_non_loopback = true`.
+    tor_socks5_server::validate_config_route_pools(
+        &cfg,
+        &users,
+        &path,
+        &tor_socks5_server::PtBinary::Environment,
+    )?;
     println!("{}: route configuration is valid", path.display());
     Ok(())
 }
