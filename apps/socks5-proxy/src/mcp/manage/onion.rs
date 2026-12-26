@@ -8,6 +8,9 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 
+use tor_socks5::auth::UsersConfig;
+use tor_socks5_server::{validate_startup_config, PtBinary};
+
 use super::Action;
 use crate::config::{Config, OnionServiceEntry, OnionServicePort};
 
@@ -18,6 +21,7 @@ pub(super) fn run(
     active_mcp: SocketAddr,
 ) -> Result<Value, &'static str> {
     let fields = args.as_object().ok_or("Expected object arguments")?;
+    let main_cfg = main_snapshot(path)?;
     match action {
         Action::OnionList => {
             exact(fields, &[])?;
@@ -73,6 +77,9 @@ pub(super) fn run(
                     bridges,
                     ports,
                 });
+                let mut prospective = main_cfg.clone();
+                prospective.onion_services = services.clone();
+                validate_prospective(&prospective, path)?;
                 Ok(())
             })
             .map_err(|_| {
@@ -136,12 +143,44 @@ pub(super) fn run(
                 if let Some(value) = hops { service.circuit_hops = value; }
                 if let Some(value) = group { service.bridge_group = value; }
                 if let Some(value) = bridges { service.bridges = value; }
+                let mut prospective = main_cfg.clone();
+                prospective.onion_services = services.clone();
+                validate_prospective(&prospective, path)?;
                 Ok(())
             }).map_err(|_| "Unable to change onion service; replace non-loopback ports before enabling and check cross-service settings")?;
             Ok(json!({"restart_required": true}))
         }
         _ => Err("Unsupported action"),
     }
+}
+
+/// Load the main-config snapshot that prospective onion edits are validated
+/// against. A missing file is only tolerated under `cfg(test)`; production
+/// callers always have a config on disk.
+fn main_snapshot(path: &Path) -> Result<Config, &'static str> {
+    let loaded = Config::load_with_override(Some(path))
+        .ok()
+        .map(|loaded| loaded.into_config());
+    #[cfg(test)]
+    let loaded = loaded.or_else(|| Some(Config::default()));
+    loaded.ok_or("Unable to read MCP config")
+}
+
+/// Reject a prospective whole configuration the server would refuse to start
+/// with (for example global `pre_proxies` combined with an enabled onion
+/// service) before the change is written. Raw validator details are not
+/// surfaced to MCP callers.
+fn validate_prospective(cfg: &Config, path: &Path) -> Result<(), &'static str> {
+    let users = UsersConfig::load(&UsersConfig::resolve_path(path))
+        .map_err(|_| "Unable to read the users file; refusing to change onion services")?;
+    validate_startup_config(
+        cfg,
+        &users,
+        path,
+        cfg.upstream.enabled,
+        &PtBinary::Environment,
+    )
+    .map_err(|_| "Change would leave the server unable to start; check service and global settings")
 }
 
 fn exact(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'static str> {
@@ -318,6 +357,58 @@ mod tests {
         assert!(invoke(&path, Action::OnionList, json!({"key":1})).is_err());
     }
     #[test]
+    fn add_rejected_when_global_pre_proxies_configured() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        let mut cfg = Config::default();
+        cfg.pre_proxies = Some(
+            "127.0.0.1:1080"
+                .parse::<tor_socks5::config::Socks5Endpoint>()
+                .unwrap()
+                .into(),
+        );
+        cfg.write(&path).unwrap();
+        std::fs::write(Config::onion_path(&path), "services: []\n").unwrap();
+        // An enabled service is incompatible with global pre_proxies: the
+        // prospective startup validation must refuse it and leave the file.
+        let err = invoke(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web", "ports":["80=127.0.0.1:8080"]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("unable to start"), "{err}");
+        assert_eq!(
+            std::fs::read(Config::onion_path(&path)).unwrap(),
+            b"services: []\n"
+        );
+        // The enable path is covered too: a disabled service cannot be
+        // switched on while global pre_proxies is configured.
+        Config::write_onion_services(
+            &path,
+            &[OnionServiceEntry {
+                nickname: "off".into(),
+                enabled: false,
+                address: None,
+                key: None,
+                circuit_hops: 3,
+                bridge_group: None,
+                bridges: None,
+                ports: vec!["80=127.0.0.1:8080".parse().unwrap()],
+            }],
+        )
+        .unwrap();
+        let before = std::fs::read(Config::onion_path(&path)).unwrap();
+        let err = invoke(
+            &path,
+            Action::OnionChange,
+            json!({"nickname":"off", "enabled":true}),
+        )
+        .unwrap_err();
+        assert!(err.contains("unable to start"), "{err}");
+        assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
+    }
+    #[test]
     fn add_success_and_invalid_unchanged() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.ktav");
@@ -406,6 +497,8 @@ mod tests {
     fn add_rejects_ports_colliding_with_active_listener() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.ktav");
+        // assert_unchanged reads the onion file, so seed a valid empty one.
+        std::fs::write(Config::onion_path(&path), "services: []\n").unwrap();
         assert_unchanged(
             &path,
             Action::OnionAdd,

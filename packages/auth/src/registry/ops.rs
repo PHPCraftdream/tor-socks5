@@ -48,6 +48,12 @@ pub enum RegistryError {
     /// The endpoints do not form a valid pool.
     #[error("{0}")]
     InvalidPool(String),
+    /// The removal would leave the registry empty.
+    #[error("cannot remove the last user")]
+    LastAccount,
+    /// The prospective registry failed the caller's pre-commit check.
+    #[error(transparent)]
+    Prospective(anyhow::Error),
     /// The password exceeded the 255-byte limit.
     #[error("password too long ({} bytes, max 255)", .0)]
     PasswordTooLong(usize),
@@ -269,9 +275,7 @@ impl Registry {
                 return Err(RegistryError::NotFound(name.to_string()));
             }
             if users.users.len() <= 1 {
-                return Err(RegistryError::Storage(anyhow::anyhow!(
-                    "cannot remove the last user"
-                )));
+                return Err(RegistryError::LastAccount);
             }
             users.users.retain(|user| user.name != name);
             Ok(())
@@ -304,16 +308,39 @@ impl Registry {
     }
 
     /// Set the pool of one hop; `None` inherits the global pool.
+    ///
+    /// `check` runs on the edited registry after the attribute change and
+    /// before the save is published, still under the registry lock, so a
+    /// vetoed edit leaves the file untouched.
+    pub fn set_proxies_checked(
+        &self,
+        name: &str,
+        hop: Hop,
+        setting: Option<PoolOverride>,
+        check: impl FnOnce(&UsersConfig) -> anyhow::Result<()>,
+    ) -> Result<(), RegistryError> {
+        validate_name(name)?;
+        self.transact(|users| {
+            let user = users
+                .find_mut(name)
+                .ok_or_else(|| RegistryError::NotFound(name.to_string()))?;
+            match hop {
+                Hop::Pre => user.pre_proxies = setting,
+                Hop::Post => user.post_proxies = setting,
+            }
+            check(users).map_err(RegistryError::Prospective)?;
+            Ok(())
+        })
+    }
+
+    /// Set the pool of one hop; `None` inherits the global pool.
     pub fn set_proxies(
         &self,
         name: &str,
         hop: Hop,
         setting: Option<PoolOverride>,
     ) -> Result<(), RegistryError> {
-        self.with_user(name, |user| match hop {
-            Hop::Pre => user.pre_proxies = setting,
-            Hop::Post => user.post_proxies = setting,
-        })
+        self.set_proxies_checked(name, hop, setting, |_| Ok(()))
     }
 
     /// Set per-account client ACL; `None` inherits the unrestricted default.
@@ -326,8 +353,30 @@ impl Registry {
     }
 
     /// Enable or disable an account without removing it.
+    ///
+    /// `check` runs on the edited registry after the flag change and before
+    /// the save is published, still under the registry lock, so a vetoed
+    /// edit leaves the file untouched.
+    pub fn set_enabled_checked(
+        &self,
+        name: &str,
+        enabled: bool,
+        check: impl FnOnce(&UsersConfig) -> anyhow::Result<()>,
+    ) -> Result<(), RegistryError> {
+        validate_name(name)?;
+        self.transact(|users| {
+            let user = users
+                .find_mut(name)
+                .ok_or_else(|| RegistryError::NotFound(name.to_string()))?;
+            user.is_enabled = enabled;
+            check(users).map_err(RegistryError::Prospective)?;
+            Ok(())
+        })
+    }
+
+    /// Enable or disable an account without removing it.
     pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), RegistryError> {
-        self.with_user(name, |user| user.is_enabled = enabled)
+        self.set_enabled_checked(name, enabled, |_| Ok(()))
     }
 
     /// Allow or deny an account's `.onion` connections.

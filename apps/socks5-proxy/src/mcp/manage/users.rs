@@ -4,7 +4,9 @@ use std::path::Path;
 
 use serde_json::{json, Map, Value};
 use tor_socks5::acl::PoolOverride as ClientPoolOverride;
-use tor_socks5::auth::{parse_pool_override, Hop, NewUser, Registry, UsersConfig};
+use tor_socks5::auth::{parse_pool_override, Hop, NewUser, Registry, RegistryError, UsersConfig};
+use tor_socks5::config::Config;
+use tor_socks5_server::{validate_startup_config, PtBinary};
 
 const MAX_POOL_ITEMS: usize = 64;
 const MAX_POOL_ITEM_BYTES: usize = 1024;
@@ -43,21 +45,21 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
                     },
                     password,
                 )
-                .map_err(|_| "User operation failed")?;
+                .map_err(user_error)?;
             Ok(done())
         }
         super::Action::UserRemove => {
             exact_fields(object, &["name"])?;
             registry
                 .remove_unless_last(string(object, "name")?)
-                .map_err(|_| "User operation failed")?;
+                .map_err(user_error)?;
             Ok(done())
         }
         super::Action::UserSetPassword => {
             exact_fields(object, &["name", "password"])?;
             registry
                 .set_password(string(object, "name")?, string(object, "password")?)
-                .map_err(|_| "User operation failed")?;
+                .map_err(user_error)?;
             Ok(done())
         }
         super::Action::UserSetEnabled | super::Action::UserSetOnion => {
@@ -65,11 +67,16 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
             let name = string(object, "name")?;
             let value = boolean(object, "enabled")?;
             match action {
-                super::Action::UserSetEnabled => registry.set_enabled(name, value),
+                // Checked write: the prospective registry must still satisfy
+                // startup validation (e.g. disabling the last account of a
+                // required route is refused).
+                super::Action::UserSetEnabled => {
+                    registry.set_enabled_checked(name, value, startup_check(path))
+                }
                 super::Action::UserSetOnion => registry.set_onion(name, value),
                 _ => unreachable!(),
             }
-            .map_err(|_| "User operation failed")?;
+            .map_err(user_error)?;
             Ok(done())
         }
         super::Action::UserSetClients => {
@@ -94,7 +101,7 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
             };
             registry
                 .set_allowed_clients(name, acl)
-                .map_err(|_| "User operation failed")?;
+                .map_err(user_error)?;
             Ok(done())
         }
         super::Action::UserSetPool => {
@@ -108,11 +115,62 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
             let values = string_array(object, "values")?;
             let setting = parse_pool_override(&values).map_err(|_| "Invalid arguments")?;
             registry
-                .set_proxies(name, hop, setting)
-                .map_err(|_| "User operation failed")?;
+                .set_proxies_checked(name, hop, setting, startup_check(path))
+                .map_err(user_error)?;
             Ok(done())
         }
         _ => Err("Unsupported action"),
+    }
+}
+
+/// Startup validation against the prospective users registry, run inside
+/// the registry transaction after the edit and before the save. The main
+/// config is only read (no config lock is taken, so no registry/config
+/// lock inversion is possible). In production a missing or unreadable
+/// main config is a hard error; under `cfg(test)` a missing file falls
+/// back to defaults so the redaction tests can exercise standalone users
+/// registries. Limitation: CLI-override settings are not captured —
+/// only the on-disk configuration is validated.
+fn startup_check(config_path: &Path) -> impl Fn(&UsersConfig) -> anyhow::Result<()> + '_ {
+    move |users| {
+        let cfg = if config_path.exists() {
+            Config::load_with_override(Some(config_path))
+                .map_err(|error| anyhow::anyhow!("main config unavailable: {error}"))?
+                .into_config()
+        } else if cfg!(test) {
+            Config::default()
+        } else {
+            return Err(anyhow::anyhow!(
+                "main config missing at {}",
+                config_path.display()
+            ));
+        };
+        validate_startup_config(
+            &cfg,
+            users,
+            config_path,
+            cfg.upstream.enabled,
+            &PtBinary::Environment,
+        )
+    }
+}
+
+/// Collapse a registry error into the coarse MCP error vocabulary.
+fn user_error(error: RegistryError) -> &'static str {
+    match error {
+        RegistryError::AlreadyExists(_) => "User already exists",
+        RegistryError::NotFound(_) => "User not found",
+        RegistryError::EmptyPassword => "Password must not be empty",
+        RegistryError::PasswordTooLong(_) => "Password too long",
+        RegistryError::InvalidHop
+        | RegistryError::InvalidEndpoint
+        | RegistryError::InvalidPool(_) => "Invalid arguments",
+        RegistryError::LastAccount => "Cannot remove the last user",
+        // Storage and stale-password failures stay collapsed: the
+        // underlying storage/parser detail is internal.
+        RegistryError::StalePassword => "User operation failed",
+        RegistryError::Storage(_) => "User registry unavailable",
+        RegistryError::Prospective(_) => "Change would make the startup configuration invalid",
     }
 }
 
@@ -190,6 +248,10 @@ mod tests {
     use serde_json::{json, Value};
     use tempfile::tempdir;
 
+    fn registry(path: &std::path::Path) -> tor_socks5::auth::Registry {
+        tor_socks5::auth::Registry::new(tor_socks5::auth::UsersConfig::resolve_path(path))
+    }
+
     fn call(action: Action, args: Value) -> Result<Value, &'static str> {
         let dir = tempdir().expect("tempdir");
         run(&dir.path().join("users.json"), action, args)
@@ -264,26 +326,19 @@ mod tests {
         )
         .expect("acl clear");
 
-        // pool: disable pre hop ("none") and clear post hop.
+        // pool: DNS is off (defaults), so a custom post pool is accepted...
         run(
             &path,
             Action::UserSetPool,
             json!({"name":"alice","hop":"pre","values":["none"]}),
         )
         .expect("pool pre");
-        run(
-            &path,
-            Action::UserSetPool,
-            json!({"name":"alice","hop":"post","values":[]}),
-        )
-        .expect("pool post");
         let cfg = registry.load().expect("load");
         let alice = cfg.find("alice").unwrap();
         assert!(matches!(
             alice.pre_proxies.as_ref(),
             Some(tor_socks5::acl::PoolOverride::Disabled)
         ));
-        assert!(alice.post_proxies.is_none());
 
         // password change: hash must differ, old secret never echoed.
         run(
@@ -312,12 +367,89 @@ mod tests {
         let bytes_before = std::fs::read(users_path).expect("read");
         assert!(matches!(
             run(&path, Action::UserRemove, json!({"name":"alice"})),
-            Err("User operation failed")
+            Err("Cannot remove the last user")
         ));
         let bytes_after =
             std::fs::read(tor_socks5::auth::UsersConfig::resolve_path(&path)).expect("read");
         assert_eq!(bytes_before, bytes_after);
         assert!(registry.load().unwrap().find("alice").is_some());
+    }
+
+    #[test]
+    fn set_pool_with_dns_enabled_main_config_rejects_custom_post_pool() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.ktav");
+        // Deterministic main config: global DNS listener enabled, everything
+        // else defaults. The users file lives beside it (`config.users.ktav`).
+        std::fs::write(&path, "dns_server.enabled: true\n").expect("write config");
+        run(
+            &path,
+            Action::UserAdd,
+            json!({"name":"alice","password":"pw"}),
+        )
+        .expect("seed user");
+        let before = std::fs::read(tor_socks5::auth::UsersConfig::resolve_path(&path))
+            .expect("read users file");
+
+        // A custom post pool cannot be combined with the DNS listener:
+        // the checked write is vetoed inside the transaction; the
+        // prospective error is collapsed to the generic safe message.
+        assert!(matches!(
+            run(
+                &path,
+                Action::UserSetPool,
+                json!({"name":"alice","hop":"post","values":["127.0.0.1:1080"]}),
+            ),
+            Err("Change would make the startup configuration invalid")
+        ));
+        let after = std::fs::read(tor_socks5::auth::UsersConfig::resolve_path(&path))
+            .expect("read users file");
+        assert_eq!(before, after);
+        assert!(registry(&path)
+            .load()
+            .expect("load")
+            .find("alice")
+            .expect("alice present")
+            .post_proxies
+            .is_none());
+
+        // Disabling an account still passes startup validation with the
+        // same DNS-enabled config (a checked write may succeed).
+        run(
+            &path,
+            Action::UserSetEnabled,
+            json!({"name":"alice","enabled":false}),
+        )
+        .expect("set enabled");
+    }
+
+    #[test]
+    fn missing_main_config_falls_back_to_defaults_in_the_test_fixture() {
+        // cfg(test)-only fixture: a missing main config validates against
+        // defaults (DNS off), so the checked write succeeds. In production
+        // the same situation is a hard load error (see startup_check).
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.ktav");
+        run(
+            &path,
+            Action::UserAdd,
+            json!({"name":"alice","password":"pw"}),
+        )
+        .expect("seed user");
+        run(
+            &path,
+            Action::UserSetEnabled,
+            json!({"name":"alice","enabled":false}),
+        )
+        .expect("fixture fallback allows the write");
+        assert!(
+            !registry(&path)
+                .load()
+                .expect("load")
+                .find("alice")
+                .unwrap()
+                .is_enabled
+        );
     }
 
     #[test]

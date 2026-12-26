@@ -46,6 +46,7 @@ enum Tool {
     ConfigSet,
     DnsOverridesSet,
     McpSettingsSet,
+    BridgeSettingsSet,
 }
 
 const TOOLS: &[Tool] = &[
@@ -71,6 +72,7 @@ const TOOLS: &[Tool] = &[
     Tool::ConfigSet,
     Tool::DnsOverridesSet,
     Tool::McpSettingsSet,
+    Tool::BridgeSettingsSet,
 ];
 
 impl Tool {
@@ -98,6 +100,7 @@ impl Tool {
             Self::ConfigSet => "config_set",
             Self::DnsOverridesSet => "dns_overrides_set",
             Self::McpSettingsSet => "mcp_settings_set",
+            Self::BridgeSettingsSet => "bridge_settings_set",
         }
     }
     fn allowed(self, identity: &VerifiedIdentity) -> bool {
@@ -124,6 +127,7 @@ impl Tool {
             Self::ConfigSet => ConfigSet,
             Self::DnsOverridesSet => DnsOverridesSet,
             Self::McpSettingsSet => McpSettingsSet,
+            Self::BridgeSettingsSet => BridgeSettingsSet,
             _ => return None,
         })
     }
@@ -143,7 +147,7 @@ impl Tool {
             Self::UserSetPool => "Replace a hop pool for a proxy user.",
             Self::OnionList => "List onion services.",
             Self::OnionAdd => "Add an onion service.",
-            Self::OnionRemove => "Request removal of an onion service; verify the result with the local CLI before relying on it.",
+            Self::OnionRemove => "Removal is refused remotely; stop the proxy, then run tor-socks5 onion remove <nickname> --yes locally.",
             Self::OnionChange => "Modify an onion service.",
             Self::BridgeList => "List configured bridge identifiers.",
             Self::BridgeAdd => "Add a bridge line.",
@@ -151,6 +155,7 @@ impl Tool {
             Self::ConfigSet => "Set a proxy configuration key.",
             Self::DnsOverridesSet => "Replace the DNS overrides.",
             Self::McpSettingsSet => "Disable the MCP management endpoint; accepts only enabled=false.",
+            Self::BridgeSettingsSet => "Set a bridge pool setting by allowlisted bridges.* key.",
         };
         let required: &[&str] = match self {
             Self::UserAdd | Self::UserSetPassword => &["name", "password"],
@@ -165,6 +170,7 @@ impl Tool {
             Self::ConfigSet => &["key", "value"],
             Self::DnsOverridesSet => &["overrides"],
             Self::McpSettingsSet => &["enabled"],
+            Self::BridgeSettingsSet => &["key", "value"],
             _ => &[],
         };
         let props = match self {
@@ -194,6 +200,7 @@ impl Tool {
             Self::ConfigSet => json!({"key":{"type":"string"},"value":{}}),
             Self::DnsOverridesSet => json!({"overrides":{"type":"array"}}),
             Self::McpSettingsSet => json!({"enabled":{"enum":[false]}}),
+            Self::BridgeSettingsSet => json!({"key":{"type":"string"},"value":{}}),
             Self::LogTail | Self::LogSearch => {
                 return json!({"name":self.name(),"description":description,"inputSchema":logs::schema(matches!(self, Self::LogTail))})
             }

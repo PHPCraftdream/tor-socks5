@@ -2,8 +2,12 @@
 //! Fixed keys, clock and nonces are test-only; each fixture owns a fresh store.
 
 use super::*;
-use mcp_jack::client::{sign_request, InMemorySigner, Signer};
+use mcp_jack::client::{
+    sign_request, EncryptingTransport, HttpRequest, HttpResponse, InMemorySigner, SigningTransport,
+    Transport, TransportError,
+};
 use mcp_jack::encoding::encode_b64url;
+use mcp_jack::encryption::Encryption;
 use mcp_jack::server::http::HandlerBuilder;
 use mcp_jack::server::native::{Native, NativeOptions};
 use mcp_jack::server::state::{MemoryState, RegistryEntry, StateStore};
@@ -33,6 +37,26 @@ fn signed_fixture_with(
     config_path: std::path::PathBuf,
     audit: Arc<manage::Audit>,
 ) -> (Service<Body>, InMemorySigner) {
+    let (signed, signer, _) = fixture_with(admin, Encryption::Off, config_path, audit);
+    (signed, signer)
+}
+
+/// Same fixture with the `enc1` server layer enabled; the third element is the
+/// public key the encrypted client must pin (`ServerSigningKey::from_seed`).
+fn encrypted_fixture(
+    admin: bool,
+    config_path: std::path::PathBuf,
+    audit: Arc<manage::Audit>,
+) -> (Service<Body>, InMemorySigner, [u8; 32]) {
+    fixture_with(admin, Encryption::Required, config_path, audit)
+}
+
+fn fixture_with(
+    admin: bool,
+    encryption: Encryption,
+    config_path: std::path::PathBuf,
+    audit: Arc<manage::Audit>,
+) -> (Service<Body>, InMemorySigner, [u8; 32]) {
     let signer = InMemorySigner::from_seed(&[1; 32]).unwrap();
     let registry = MemoryState::new();
     registry
@@ -53,7 +77,10 @@ fn signed_fixture_with(
         .try_build()
         .unwrap();
     let server = ServerSigningKey::from_seed(&[2; 32]).unwrap();
-    let layer = HandlerBuilder::new(Arc::new(verifier), server).build();
+    let server_key = *server.verifying_key().as_bytes();
+    let layer = HandlerBuilder::new(Arc::new(verifier), server)
+        .encryption(encryption)
+        .build();
     let (_, status) = watch::channel(ServerStatus::Starting);
     let tools = tools::Tools::new(
         Config::default(),
@@ -160,6 +187,7 @@ async fn non_admin_is_denied_every_management_tool() {
         "bridge_list",
         "bridge_add",
         "bridge_remove",
+        "bridge_settings_set",
         "config_set",
         "dns_overrides_set",
         "mcp_settings_set",
@@ -257,6 +285,39 @@ async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
     let rendered = denied.to_string();
     assert!(!rendered.contains(secret));
     assert_eq!(std::fs::read(&audit_path).unwrap(), audited);
+
+    // A rejected mutation still audits intent and a failure outcome, and the
+    // configuration file stays byte-for-byte unchanged.
+    let config_before_rejection = std::fs::read(&config_path).unwrap();
+    let rejected = send(
+        &service,
+        request(
+            call_with(
+                "config_set",
+                json!({"key": "security.block_onion", "value": false}),
+            ),
+            &signer,
+            3,
+        ),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    let lines = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2]["tool"], "config_set");
+    assert_eq!(events[2]["phase"], "intent");
+    assert_eq!(events[2]["status"], "pending");
+    assert_eq!(events[3]["phase"], "outcome");
+    assert_eq!(events[3]["status"], "failure");
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        config_before_rejection
+    );
 
     // Regression for #744: when the audit sink is not writable, the mutation
     // must be refused and the configuration file left byte-for-byte intact.

@@ -1,5 +1,6 @@
 //! MCP management wiring and the shared redacted action audit writer.
 
+mod bridge_settings;
 mod bridges;
 mod onion;
 mod settings;
@@ -34,6 +35,7 @@ pub(super) enum Action {
     ConfigSet,
     DnsOverridesSet,
     McpSettingsSet,
+    BridgeSettingsSet,
 }
 
 #[derive(Serialize)]
@@ -129,5 +131,6 @@ pub(super) fn run(
         Action::ConfigSet | Action::DnsOverridesSet | Action::McpSettingsSet => {
             settings::run(path, action, args)
         }
+        Action::BridgeSettingsSet => bridge_settings::run(path, args),
     }
 }

@@ -30,6 +30,13 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
                 | "log.default"
                 | "log.ansi"
                 | "dns_server.overrides"
+                | "dns_server.enabled"
+                | "dns_server.disable_builtin_providers"
+                | "log.output"
+                | "tor.guard_spread"
+                | "watchdog.check_interval_secs"
+                | "watchdog.stale_after_secs"
+                | "watchdog.rebuild_cooldown_secs"
                 | "mcp.enabled"
         ),
         "unsupported setting"

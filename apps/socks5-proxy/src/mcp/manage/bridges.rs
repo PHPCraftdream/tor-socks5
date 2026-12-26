@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 use tor_socks5::config::Config;
 use tor_socks5::persist::{PathLock, CLI_LOCK_WAIT};
+use tor_socks5::probe::bridge_identity;
 use tor_socks5::runtime::BridgeLine;
 
 const MAX_LINE_BYTES: usize = 4096;
@@ -20,12 +21,10 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
                 .bridges
                 .parsed()
                 .map_err(|_| "Bridge configuration unavailable")?;
-            let ids: Vec<Value> = cfg
+            let ids: Vec<Value> = parsed
                 .bridges
-                .lines
                 .iter()
-                .filter(|line| line.parse::<BridgeLine>().is_ok())
-                .map(|line| json!(line_id(line)))
+                .map(|bridge| json!(line_id(&bridge.to_string())))
                 .collect();
             Ok(json!({
                 "configured_count": parsed.bridges.len(),
@@ -67,38 +66,41 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
             }
             let _lock = lock(path)?;
             let mut cfg = load(path)?;
-            let target = if by_id {
+            let parsed_cfg = cfg
+                .bridges
+                .parsed()
+                .map_err(|_| "Bridge configuration unavailable")?;
+            let identities: Vec<_> = parsed_cfg.bridges.iter().map(bridge_identity).collect();
+            let target_identity = if by_id {
                 let id = object
                     .get("id")
                     .and_then(Value::as_str)
                     .ok_or("Invalid arguments")?;
-                let mut matches: Vec<&String> = cfg
+                let mut matches = parsed_cfg
                     .bridges
-                    .lines
                     .iter()
-                    .filter(|line| line.parse::<BridgeLine>().is_ok() && line_id(line) == id)
-                    .collect();
-                matches.dedup();
-                if matches.len() > 1 {
+                    .filter(|bridge| line_id(&bridge.to_string()) == id);
+                let target = matches.next().ok_or("Bridge not configured")?;
+                if matches.next().is_some() {
                     return Err("Ambiguous bridge id");
                 }
-                matches.pop().map(|line| line.clone())
+                bridge_identity(target)
             } else {
                 let line = line(object)?;
                 let parsed: BridgeLine = line.parse().map_err(|_| "Invalid bridge line")?;
-                cfg.bridges
-                    .lines
-                    .iter()
-                    .find(|existing| {
-                        existing
-                            .parse::<BridgeLine>()
-                            .is_ok_and(|bridge| bridge == parsed)
-                    })
-                    .cloned()
+                let target = bridge_identity(&parsed);
+                if !identities.contains(&target) {
+                    return Err("Bridge not configured");
+                }
+                target
             };
-            let target = target.ok_or("Bridge not configured")?;
             let before = cfg.bridges.lines.len();
-            cfg.bridges.lines.retain(|existing| *existing != target);
+            cfg.bridges.lines.retain(|existing| {
+                existing
+                    .parse::<BridgeLine>()
+                    .map(|bridge| bridge_identity(&bridge) != target_identity)
+                    .unwrap_or(true)
+            });
             if cfg.bridges.lines.len() == before {
                 return Err("Bridge not configured");
             }
@@ -305,6 +307,42 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&bridges).unwrap(), before);
+    }
+
+    #[test]
+    fn remove_by_id_drops_nonadjacent_duplicate_copies() {
+        let (_dir, path) = setup();
+        run(
+            &path,
+            super::super::Action::BridgeAdd,
+            json!({"line": LINE}),
+        )
+        .unwrap();
+        run(
+            &path,
+            super::super::Action::BridgeAdd,
+            json!({"line": LINE2}),
+        )
+        .unwrap();
+        // Seed a nonadjacent duplicate of LINE plus a documentation-range
+        // bridge that add() would reject; both are written directly.
+        let mut seeded = Config::load_with_override(Some(&path))
+            .unwrap()
+            .into_config();
+        seeded.bridges.lines.push(LINE.to_string());
+        seeded.bridges.lines.push(
+            "obfs4 192.0.2.1:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=DOC iat-mode=0"
+                .to_string(),
+        );
+        seeded.write_bridges(&path).unwrap();
+        let listed = run(&path, super::super::Action::BridgeList, json!({})).unwrap();
+        let count = listed["configured_count"].as_u64().unwrap();
+        assert_eq!(listed["ids"].as_array().unwrap().len(), count);
+        let id = listed["ids"][0].as_str().unwrap().to_string();
+        run(&path, super::super::Action::BridgeRemove, json!({"id": id})).unwrap();
+        let listed = run(&path, super::super::Action::BridgeList, json!({})).unwrap();
+        assert_eq!(listed["configured_count"], 1);
+        assert_eq!(listed["ids"].as_array().unwrap().len(), 1);
     }
 
     #[test]

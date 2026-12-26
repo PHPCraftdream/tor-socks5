@@ -88,7 +88,7 @@ Authenticated admins can call the following mutation tools. These tools make **p
 
 Bridge identifiers are process-local strings; they are not stable across restarts, so list the pool again after a restart before removing. `bridge_remove` requires an encrypted connection, as before.
 
-User mutations (`user_add`, `user_remove`, `user_set_*`) are persisted and take effect after a restart, like the other tools in this lane. Onion *target* ports are checked against the active MCP listen port and any configured MCP port across address families (IPv4 and IPv6); matching target ports are refused.
+User mutations (`user_add`, `user_remove`, `user_set_*`) are persisted and take effect after a restart, like the other tools in this lane; the running proxy does not refresh its user registry until then. `user_set_enabled` and `user_set_pool` additionally run startup validation on the edited registry, inside the save transaction, before anything is written — a vetoed edit (for example disabling the last account of a required route) leaves the users file untouched. This check reads the on-disk main configuration (defaults when no config file exists); settings supplied as command-line overrides at launch are **not** captured, so a change that validates against the file could still conflict with CLI overrides at the next startup. Onion *target* ports are checked against the active MCP listen port and any configured MCP port across address families (IPv4 and IPv6); matching target ports are refused.
 
 | Tool | Effect |
 |---|---|
@@ -111,7 +111,31 @@ User mutations (`user_add`, `user_remove`, `user_set_*`) are persisted and take 
 | `onion_remove` | Refused remotely. Stop the proxy, then run `tor-socks5 onion remove <nickname> --yes` locally |
 | `onion_change` | Change an onion service (persisted) |
 
-`config_set` accepts an exact `{"key": ..., "value": ...}` pair. If the key's leaf or its containing section is absent from the on-disk configuration, it is inserted. Supported keys: `security.block_onion` (only `true`), `conn_health.enabled` (boolean), `conn_health.interval_secs` (integer 5–86400), `dns.doh_enabled` (boolean), `dns.system_fallback` (boolean), `tor.circuit_hops` (integer 2–3), `warm_pool.enabled` (only `false`), `log.default` (`info`, `warn` or `error`), and `log.ansi` (boolean).
+`config_set` accepts a `{"key": ..., "value": ...}` pair. If the key's leaf or its containing section is absent from the on-disk configuration, it is inserted. Supported keys:
+
+- `security.block_onion` — only `true` (unblocking is local-only)
+- `conn_health.enabled` — boolean; `conn_health.interval_secs` — integer 5–86400
+- `dns.doh_enabled` — boolean; `dns.system_fallback` — boolean
+- `dns_server.enabled` — only `false`. Disabling the local DNS listener is always safe; enabling it opens a new listener and stays local-only
+- `dns_server.disable_builtin_providers` — only `false`. Enabling it would remotely empty the live resolver pool once the built-in providers are dropped, so it stays false-only
+- `tor.circuit_hops` — integer 2–3; `tor.guard_spread` — integer 1, 2 or 3
+- `warm_pool.enabled` — only `false` (enabling stays local-only)
+- `log.default` — `info`, `warn` or `error`; `log.ansi` — boolean; `log.output` — only `stderr` or `stdout`. `file` is refused: it would redirect (and silently truncate or rotate) logs into an operator-controlled path
+- `watchdog.check_interval_secs` — integer 5–3600; `watchdog.stale_after_secs` — integer 10–86400; `watchdog.rebuild_cooldown_secs` — integer 10–86400
+
+Excluded keys and why: `dns_server.listen` (a bind address; enabling the DNS server or changing its bind is a network-exposure decision — any listener, and port 53 in particular, needs a privileged port and widens the network surface — left to the operator), `dns_server.custom_doh_providers` (caller-authored network endpoints — each entry carries an IP, hostname and path and would route DNS queries off-machine), `dns_server.client_access`, `dns_server.overrides` (use `dns_overrides_set` instead), all `mcp.*` fields (protected MCP settings — bind address, encryption, audience, directory, admin credentials — are local-only), authentication and file paths (`auth.*`, the users file and `log.file`/`log.output: file`, which point writes and credential material at operator-chosen paths), upstream and global pre/post proxy pools (`upstream.*`, `pre_proxies`, `post_proxies` — remote routing changes), the Windows security ACL and any other security setting beyond `security.block_onion`, and any watchdog or warm-pool tuning key outside the bounds listed above. Every key not listed is refused with `Setting or value is not allowlisted`.
+
+`bridge_settings_set` writes into the sibling bridges file (`<config-stem>.bridges.ktav`), not the main configuration, and like the other mutation tools only takes effect after a restart; it does not trigger a bridge refresh or re-fetch, and no duplicate refresh occurs — any refresh still happens through the existing bridge-management path. Supported keys:
+
+- `bridges.use_seeds`, `bridges.auto_fetch` — boolean, but only `false` while a global pre route (`pre_proxies`) is configured: seed bootstrap and background fetching connect directly, bypassing the pre proxy, so switching them on under a pre route is refused. Without a pre route both directions are allowed
+- `bridges.transport` — `any`, `obfs4` or `webtunnel`
+- `bridges.iat_mode` — integer 0–2 (obfs4 ignores higher values)
+- `bridges.min_alive` — integer 0–128; `bridges.max_body_mib` — integer 1–64
+- `bridges.max_fails`, `bridges.max_circuit_fails` — integer 1–100000
+- `bridges.fail_window_mins`, `bridges.circuit_observation_window_mins` — integer 1–10080; `bridges.recheck_interval_mins` — integer 0–10080 (`0` disables the periodic re-probe task)
+- `bridges.sources` — an array of `{"label": ..., "url": ...}` objects selecting which fetch sources stay enabled. A caller may only *select* sources that already exist — an exact `label` + `url` match of a locally configured source, or an exact match of a built-in collector default. Callers cannot author new sources: headers, cookies and cross-origin redirect credentials (bearer tokens sent to whatever the URL resolves to) are never accepted from the remote side; the persisted source keeps its on-disk credential fields. At least one source must remain selected, up to 16
+
+Every write is validated in a locked transaction against the freshly loaded on-disk configuration and then re-validated with the full startup validator (which also covers per-user custom pre/post routes the scalar checks cannot see) before anything is written; like the shared checks above, this validation reads the on-disk main configuration and users file, not command-line launch overrides, so a change valid on disk could still conflict with CLI overrides at the next startup. Bridge raw lines (`bridges.lines`) are bridge material, not a setting, and are never writable.
 
 Onion-service targets added through the admin interface are literal loopback addresses, so a trusted admin can publish services pointing back into the local machine; the corresponding keys remain local. Onion *target* ports are checked against the active MCP listen port and any configured MCP port — including a wildcard port — and refused on match; other proxy bind ports are not considered. Other MCP fields, including `mcp.allow_non_loopback`, are also local-only.
 
