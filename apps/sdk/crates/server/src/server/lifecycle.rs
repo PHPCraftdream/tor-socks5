@@ -19,6 +19,7 @@ pub(crate) struct ServerArgs {
     pub no_upstream: bool,
     pub pt_binary: tor_socks5_runtime::pt::PtBinary,
     pub dns_startup_policy: DnsStartupPolicy,
+    pub require_auth_for_non_loopback: bool,
     /// Injectable test seam; always `None` outside test builds (the hook
     /// type is an empty struct there), so production behaviour is unchanged.
     pub test_hooks: Option<Arc<super::global_init::TestRunHooks>>,
@@ -222,6 +223,7 @@ mod tests {
             no_upstream: false,
             pt_binary: tor_socks5_runtime::pt::PtBinary::Environment,
             dns_startup_policy: DnsStartupPolicy::Required,
+            require_auth_for_non_loopback: false,
             test_hooks,
         }
     }

@@ -78,17 +78,32 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     V: ProofVerifier + ?Sized + 'static,
 {
-    let configured = auth.is_some();
+    let Some(auth) = auth else {
+        // Анонимный путь: без Arc<Mutex>, слотов и capture — отклоняем любой
+        // неожиданный запрос учётных данных, подтверждение не создаётся.
+        let request =
+            super::backend::accept_checked(stream, deadline, false, |_, _| async { false })
+                .await
+                .map_err(VerifiedError::Handshake)?;
+        if request.username().is_some() {
+            return Err(VerifiedError::IdentityMismatch);
+        }
+        return Ok(VerifiedRequest {
+            request,
+            proof: None,
+        });
+    };
+    #[cfg(test)]
+    note_capture_construction();
     let capture = Arc::new(Mutex::new(None));
     let callback_capture = Arc::clone(&capture);
     let slots = super::verification_slots();
     let request =
-        super::backend::accept_checked(stream, deadline, configured, move |username, password| {
-            let auth = auth.clone();
+        super::backend::accept_checked(stream, deadline, true, move |username, password| {
+            let verifier = Arc::clone(&auth);
             let slots = Arc::clone(&slots);
             let callback_capture = Arc::clone(&callback_capture);
             async move {
-                let Some(verifier) = auth else { return false };
                 let Ok(permit) = slots.try_acquire_owned() else {
                     return false;
                 };
@@ -122,10 +137,127 @@ where
         .lock()
         .map_err(|_| VerifiedError::IdentityMismatch)?
         .take();
-    let proof = match (configured, request.username(), captured) {
-        (false, None, None) => None,
-        (true, Some(username), Some((verified, proof))) if username == verified => Some(proof),
+    let proof = match (request.username(), captured) {
+        (Some(username), Some((verified, proof))) if username == verified => Some(proof),
         _ => return Err(VerifiedError::IdentityMismatch),
     };
     Ok(VerifiedRequest { request, proof })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only deterministic counter: how many capture Arc<Mutex<..>>
+    /// constructors the auth branch of `accept_verified` has run.
+    static CAPTURE_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_capture_construction() {
+    CAPTURE_CONSTRUCTIONS.with(|counter| counter.set(counter.get() + 1));
+}
+
+#[cfg(test)]
+fn capture_constructions() -> usize {
+    CAPTURE_CONSTRUCTIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+
+    struct YesVerifier;
+
+    impl ProofVerifier for YesVerifier {
+        type Proof = String;
+
+        fn verify_proof(&self, username: &str, _: &str) -> Option<Self::Proof> {
+            Some(username.to_owned())
+        }
+
+        fn username<'a>(&self, proof: &'a Self::Proof) -> &'a str {
+            proof
+        }
+    }
+
+    #[tokio::test]
+    async fn anonymous_path_allocates_no_capture_or_slots() {
+        let (mut server, mut client) = duplex(256);
+        // SOCKS5 anonymous handshake + CONNECT.
+        client.write_all(&[5, 1, 0]).await.unwrap();
+        client
+            .write_all(&[5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
+            .await
+            .unwrap();
+        let before = capture_constructions();
+        let verified = accept_verified(
+            &mut server,
+            Instant::now() + Duration::from_secs(30),
+            None::<Arc<YesVerifier>>,
+        )
+        .await
+        .unwrap();
+        let after = capture_constructions();
+        assert_eq!(after, before);
+        let (request, proof) = verified.into_parts();
+        assert!(proof.is_none());
+        assert_eq!(request.username(), None);
+        drop(server);
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        // No premature tunnel success beyond the method + request replies.
+        assert_eq!(&replies[..2], &[5, 0]);
+    }
+
+    #[tokio::test]
+    async fn anonymous_rejects_credentials_with_no_capture_allocation() {
+        let (mut server, mut client) = duplex(256);
+        // Client offers the username/password method; server must refuse it.
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        let before = capture_constructions();
+        let result = accept_verified(
+            &mut server,
+            Instant::now() + Duration::from_secs(30),
+            None::<Arc<YesVerifier>>,
+        )
+        .await;
+        let after = capture_constructions();
+        assert!(matches!(result, Err(VerifiedError::Handshake(_))));
+        assert_eq!(after, before);
+        drop(server);
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        assert_eq!(replies, [5, 255]);
+    }
+
+    #[tokio::test]
+    async fn auth_path_still_constructs_capture_once_per_handshake() {
+        let (mut server, mut client) = duplex(1024);
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        // username "alice", password "public".
+        client
+            .write_all(&[
+                1, 5, b'a', b'l', b'i', b'c', b'e', 6, b'p', b'u', b'b', b'l', b'i', b'c',
+            ])
+            .await
+            .unwrap();
+        client
+            .write_all(&[5, 1, 0, 1, 1, 2, 3, 4, 0, 80])
+            .await
+            .unwrap();
+        let before = capture_constructions();
+        let verified = accept_verified(
+            &mut server,
+            Instant::now() + Duration::from_secs(30),
+            Some(Arc::new(YesVerifier)),
+        )
+        .await
+        .unwrap();
+        let after = capture_constructions();
+        assert!(after > before);
+        let (request, proof) = verified.into_parts();
+        assert_eq!(request.username(), Some("alice"));
+        assert_eq!(proof.as_deref(), Some("alice"));
+    }
 }

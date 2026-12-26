@@ -212,6 +212,7 @@ impl Server {
             no_upstream: false,
             pt_binary: PtBinary::default(),
             dns_startup_policy: DnsStartupPolicy::default(),
+            require_auth_for_non_loopback: false,
             cancellation_token: CancellationToken::new(),
             test_hooks: None,
             status,
@@ -231,6 +232,7 @@ pub struct ServerBuilder {
     no_upstream: bool,
     pt_binary: PtBinary,
     dns_startup_policy: DnsStartupPolicy,
+    require_auth_for_non_loopback: bool,
     cancellation_token: CancellationToken,
     /// Test-only seam (`ServerBuilder::test_hooks`); never set in production.
     test_hooks: Option<std::sync::Arc<crate::server::TestRunHooks>>,
@@ -297,6 +299,14 @@ impl ServerBuilder {
     /// Defaults to [`DnsStartupPolicy::Required`].
     pub fn dns_startup_policy(mut self, policy: DnsStartupPolicy) -> Self {
         self.dns_startup_policy = policy;
+        self
+    }
+
+    /// Require CLI-configured non-loopback listeners to have a non-empty
+    /// users registry unless `auth.allow_anonymous_non_loopback` is enabled.
+    /// Defaults to false for embedded SDK compatibility.
+    pub fn require_auth_for_non_loopback(mut self, required: bool) -> Self {
+        self.require_auth_for_non_loopback = required;
         self
     }
 
@@ -455,6 +465,7 @@ impl ServerBuilder {
             no_upstream: self.no_upstream,
             pt_binary: self.pt_binary,
             dns_startup_policy: self.dns_startup_policy,
+            require_auth_for_non_loopback: self.require_auth_for_non_loopback,
             test_hooks: self.test_hooks.clone(),
         };
 

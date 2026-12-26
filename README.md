@@ -815,8 +815,30 @@ tor-socks5 users list
 tor-socks5 users disable alice
 ```
 
-When at least one user exists, the CLI listener requires RFC 1929 username/password
-or HTTP Proxy-Authorization Basic, with no anonymous downgrade. The authenticated
+The CLI honors `auth.enabled` and `auth.users_file`. A relative users-file path is
+resolved from the main config directory; an empty `auth.users_file` uses the
+`<config-stem>.users.ktav` sibling of that config. The `users` commands above use the
+same resolved file.
+
+Password authentication is required only when authentication is enabled and the
+startup registry has at least one account; such listeners require RFC 1929
+username/password or HTTP Proxy-Authorization Basic, with no anonymous downgrade.
+With the default (missing or empty) registry, an anonymous loopback start is
+allowed; an explicit `auth.enabled: false` stays anonymous. Anonymous access on a
+non-loopback IP or hostname bind is refused unless
+`auth.allow_anonymous_non_loopback: true`; loopback remains backward-compatible.
+Enabling authentication after starting anonymously requires a restart to activate it.
+
+Only one password verification per source IP can be in flight. After a failure,
+that source's attempts are refused for one second. The cooldown is shared by SOCKS
+and HTTP, and IPv4-mapped IPv6 shares the IPv4 bucket; clients behind the same NAT
+therefore share a cooldown. There is no setting for this behavior.
+
+An account's `allowed_clients` IP policy is checked before password verification or
+first-login provisioning. Security warnings use fixed reasons and peer IP and are
+globally throttled per reason. A first-login (TOFU) claim records the peer IP.
+The live authenticated-user registry applies account disablement and password
+rotation to future logins, but does not revoke existing tunnels. The authenticated
 username drives CLI account policy; JNI uses the global destination policy. See
 [docs/guide/auth.md](docs/guide/auth.md).
 

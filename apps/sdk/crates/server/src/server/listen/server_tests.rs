@@ -104,6 +104,7 @@ async fn shutdown_is_polled_before_validating_config() {
         no_upstream: false,
         pt_binary: tor_socks5_runtime::pt::PtBinary::Environment,
         dns_startup_policy: crate::api::DnsStartupPolicy::Required,
+        require_auth_for_non_loopback: false,
         test_hooks: None,
     };
     assert!(run_server(args, std::future::ready(())).await.is_ok());

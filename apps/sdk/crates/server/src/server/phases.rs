@@ -49,6 +49,7 @@ pub(super) struct RunContext<'a> {
     pub(super) no_upstream: bool,
     pub(super) pt_binary: PtBinary,
     pub(super) dns_startup_policy: crate::api::DnsStartupPolicy,
+    pub(super) require_auth_for_non_loopback: bool,
     /// Injected test hooks; always `None` in production (empty type outside
     /// test builds).
     pub(super) hooks: Option<Arc<crate::server::global_init::TestRunHooks>>,
@@ -127,14 +128,30 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     // Load the users registry (sits next to the main config). A missing file
     // is warned about once; when absent or empty, the SOCKS5 listener falls
     // back to the legacy NO_AUTH path.
-    let users_path = UsersConfig::resolve_path(&ctx.config_path);
-    if !users_path.exists() {
-        tracing::warn!(
-            path = %users_path.display(),
-            "no users file — SOCKS5 will accept anonymous clients"
-        );
+    let users_path = UsersConfig::resolve_configured_path(&ctx.config_path, &cfg.auth.users_file);
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&users_path).context("loading users registry")?
+    } else {
+        UsersConfig::default()
+    };
+    validate_auth_exposure(
+        &cfg,
+        ctx.require_auth_for_non_loopback,
+        users.users.is_empty(),
+    )?;
+    if cfg.auth.enabled && users.users.is_empty() {
+        if users_path.exists() {
+            info!(
+                path = %users_path.display(),
+                "no users configured — SOCKS5 will accept anonymous clients"
+            );
+        } else {
+            tracing::warn!(
+                path = %users_path.display(),
+                "no users file — SOCKS5 will accept anonymous clients"
+            );
+        }
     }
-    let users = UsersConfig::load(&users_path).context("loading users registry")?;
     let config_ref = &ctx.config_path;
     tor_socks5_runtime::tor_setup::validate_owner_routes(&cfg, &users, config_ref, &ctx.pt_binary)?;
     let owner_template =
@@ -147,14 +164,6 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
         false,
     )?;
     let auth_state = if users.users.is_empty() {
-        // A missing file was already warned about above; keep the info line
-        // for an existing-but-empty registry.
-        if users_path.exists() {
-            info!(
-                path = %users_path.display(),
-                "no users configured — SOCKS5 will accept anonymous clients"
-            );
-        }
         None
     } else {
         let state = AuthState::build_persistent(&users, users_path.clone())
@@ -218,6 +227,64 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     ctx.owner_template = Some(owner_template);
     ctx.auth_state = auth_state;
     Ok(())
+}
+
+fn validate_auth_exposure(cfg: &Config, required: bool, registry_empty: bool) -> Result<()> {
+    if cfg.auth.enabled && !cfg.auth.users_file.is_empty() && registry_empty {
+        bail!("configured auth.users_file is missing or empty; provision at least one user or clear auth.users_file");
+    }
+    if required
+        && registry_empty
+        && !cfg.auth.allow_anonymous_non_loopback
+        && cfg.listen.iter().any(|addr| !is_loopback_listener(addr))
+    {
+        bail!("non-loopback SOCKS5 listener requires at least one user; add a user or explicitly set auth.allow_anonymous_non_loopback: true");
+    }
+    Ok(())
+}
+
+fn is_loopback_listener(address: &str) -> bool {
+    use std::net::SocketAddr;
+    address
+        .parse::<SocketAddr>()
+        .is_ok_and(|socket| socket.ip().to_canonical().is_loopback())
+}
+
+#[cfg(test)]
+mod auth_exposure_tests {
+    use super::{is_loopback_listener, validate_auth_exposure};
+    use crate::config::Config;
+
+    #[test]
+    fn auth_exposure_guard_requires_registry_for_non_loopback_listener() {
+        let mut cfg = Config::default();
+        cfg.listen = vec!["127.0.0.1:1080".into()];
+        assert!(validate_auth_exposure(&cfg, true, true).is_ok());
+        cfg.listen = vec!["0.0.0.0:1080".into()];
+        assert!(validate_auth_exposure(&cfg, true, true).is_err());
+        assert!(validate_auth_exposure(&cfg, true, false).is_ok());
+        cfg.auth.users_file = "configured.ktav".into();
+        cfg.listen = vec!["127.0.0.1:1080".into()];
+        assert!(validate_auth_exposure(&cfg, true, true).is_err());
+        cfg.auth.enabled = false;
+        assert!(validate_auth_exposure(&cfg, true, true).is_ok());
+        cfg.auth.users_file.clear();
+        cfg.auth.enabled = true;
+        cfg.auth.allow_anonymous_non_loopback = true;
+        assert!(validate_auth_exposure(&cfg, true, true).is_ok());
+        assert!(validate_auth_exposure(&cfg, false, true).is_ok());
+    }
+
+    #[test]
+    fn loopback_classification_handles_only_literal_addresses() {
+        assert!(is_loopback_listener("127.0.0.1:1080"));
+        assert!(is_loopback_listener("[::1]:1080"));
+        assert!(is_loopback_listener("[::ffff:127.0.0.1]:1080"));
+        assert!(!is_loopback_listener("0.0.0.0:1080"));
+        assert!(!is_loopback_listener("[::]:1080"));
+        assert!(!is_loopback_listener("localhost:1080"));
+        assert!(!is_loopback_listener("example.invalid:1080"));
+    }
 }
 
 /// Phase 3: bootstrap Tor (skipped on the upstream egress path), install the
@@ -391,6 +458,34 @@ pub(super) async fn phase_launch_producers(
     producer_owner: &Arc<super::producers::ProducerTasks>,
     producer_token: &CancellationToken,
 ) {
+    if let Some(auth) = ctx.auth_state.clone() {
+        let cfg = ctx.cfg.clone();
+        let config_path = ctx.config_path.clone();
+        let pt_binary = ctx.pt_binary.clone();
+        let upstream = matches!(ctx.egress.as_ref(), Some(super::Egress::Upstream(_)));
+        let validator: crate::user_registry_refresh::Validator = Arc::new(move |users| {
+            tor_socks5_runtime::tor_setup::validate_owner_routes(
+                &cfg,
+                users,
+                &config_path,
+                &pt_binary,
+            )?;
+            validate_account_routes(
+                users,
+                cfg.pre_proxies.as_ref(),
+                cfg.post_proxies.as_ref(),
+                cfg.dns_server.enabled && !upstream,
+                upstream,
+            )
+        });
+        producer_owner.add(crate::user_registry_refresh::spawn(
+            auth,
+            Duration::from_secs(3),
+            validator,
+            producer_token.clone(),
+        ));
+    }
+
     let Some(super::Egress::Tor(tor)) = &ctx.egress else {
         return;
     };

@@ -1,10 +1,25 @@
 # Authentication
 
-Both CLI and Android JNI accept SOCKS5 CONNECT and HTTP CONNECT on the same port
-(no ordinary HTTP forwarding). Credentials use RFC 1929 username/password for
-SOCKS5 or Proxy-Authorization Basic for HTTP CONNECT. The CLI enables
-authentication when at least one user exists; Android requires a nonempty registry
-when `auth.enabled` is true and permits anonymous access only when explicitly disabled.
+Both the CLI and Android JNI accept SOCKS5 and HTTP CONNECT on the same port. SOCKS5
+uses RFC 1929 username/password and HTTP CONNECT uses Proxy-Authorization Basic.
+The CLI loads its account registry from `auth.users_file` when set (absolute or
+relative to the main configuration file); when empty it uses the conventional
+`<config-stem>.users.ktav` sibling. CLI `users` commands and server startup use
+the same path. `auth.enabled: false` disables the registry and permits anonymous
+access only on loopback by default.
+
+The CLI refuses to start with an empty or disabled registry when any SOCKS5
+listener is configured on a non-loopback IP literal. To deliberately expose an
+anonymous listener, set `auth.allow_anonymous_non_loopback: true`. Prefer
+configuring an account instead. Hostnames are treated as non-loopback rather
+than resolved during the precheck, avoiding a second DNS lookup before bind;
+IPv4-mapped IPv6 loopback literals are recognized. This setting applies only
+to the SOCKS5 listener, not the separate optional DNS listener
+(`dns_server.listen`), which has its own client access policy.
+
+`auth.enabled: false` disables the registry for server startup and permits anonymous
+access subject to the non-loopback guard; `auth.users_file` may still select the
+file used by `users` commands to provision accounts for later startup.
 
 `resocks5-net` обрабатывает входящий протокол и ответы аутентификации. Android
 использует `socks5_proto::accept` с `PasswordVerifier`; CLI применяет политику
@@ -16,11 +31,12 @@ when `auth.enabled` is true and permits anonymous access only when explicitly di
 ## Storage
 
 Accounts live in `tor-socks5.users.ktav`, next to the main config (same directory, same stem,
-`.users.ktav` suffix). The CLI derives this path from `--config`; it does not
-use `auth.users_file` to select a different registry. The `auth` fields described
-in the Android section below do not replace this CLI convention. A missing or
-empty CLI registry means anonymous access, so confirm the startup message
-`SOCKS5 will require USER/PASS authentication` before testing account routes.
+`.users.ktav` suffix). The CLI derives this path from `--config` unless `auth.users_file` is set; relative
+paths are anchored to the main config directory. CLI `users` commands and startup
+use the same selected registry. An explicitly selected file that is missing or empty
+fails startup when auth is enabled; the inferred default sibling can be missing or
+empty on loopback for compatibility. A non-loopback bind requires a user unless
+`auth.allow_anonymous_non_loopback: true`.
 Each record:
 
 ```ktav
@@ -149,8 +165,10 @@ arguments or shell history.
 The CLI also accepts `users set-proxies <name> <pre|post> <inherit|none|endpoint...>`.
 `inherit` removes the account override; `none` disables just the selected hop;
 one or more endpoints replace the pool. The endpoint format above also applies to
-`users add --pre-proxies` / `--post-proxies`. Apply running CLI configuration
-changes by restarting; there is no automatic users-file watcher.
+`users add --pre-proxies` / `--post-proxies`. Authentication policy is loaded at startup. An
+anonymous CLI listener does not begin requiring authentication until the server is restarted
+after provisioning. Existing authenticated tunnels are not revoked. There is no automatic
+users-file watcher.
 
 The pre proxy supplies the carrier before the existing bundled WebTunnel TLS/PT
 handshake; it does not replace that transport. Post negotiation runs inside a
@@ -232,15 +250,21 @@ case-insensitively and with trailing-dot tolerance.
 
 ## Контроль доступа клиентов
 
+`auth.allow_anonymous_non_loopback` disables the CLI startup exposure guard; it is not an
+ACL. The default global client gate allows all peers (`*`); configuring a narrower
+allow-list restricts exposure, while a broader one is an intentional exposure and should
+be paired with authentication and per-account restrictions.
+
 Кроме per-account флага `allowed_onion`, действуют две политики
 IP-allow-списков:
 
 1. **Глобальный шлюз** — `security.client_access.allowed_clients`
    проверяется по реальному IP пира до handshake, до аутентификации и до
    любого разбора запроса; отклонённому пиру соединение тихо закрывается.
-2. **Per-account шлюз** — после успешного логина (RFC 1929 / HTTP Basic)
-   необязательное поле `allowed_clients` аккаунта проверяется до любого
-   исходящего трафика или трафика Tor; отклонённому аккаунту —
+2. **Per-account шлюз** — необязательное поле `allowed_clients` аккаунта
+   проверяется до проверки пароля и до первого TOFU-входа; отклонённому пиру
+   возвращается тот же отказ, что при неверном пароле (RFC 1929 rejection /
+   HTTP 407). Запрет `.onion` остаётся отдельной post-auth политикой с
    Forbidden/403.
 
 Запись пользователя с полем (поле опционально: если оно опущено —
@@ -252,6 +276,10 @@ users: [
     { name: alice, hash: init, is_enabled: true, allowed_onion: false, allowed_clients: 127.0.0.1 }
 ]
 ```
+
+Only one password verification per peer IP runs at a time; after a failed attempt that
+peer is refused for one second. Security warnings use fixed reason categories, name the
+peer IP, and are globally rate-limited. A successful TOFU claim records the claiming peer IP.
 
 В примере `hash: init` включает TOFU: первый разрешённый вход задаёт пароль
 учётки. Для уже настроенного пользователя сохраните действующий хеш.
@@ -280,16 +308,23 @@ handshake, идентичностью `AuthState` и опубликованны�
 блокирующая проверка или TOFU могут завершиться и сохранить данные после отмены
 сокета.
 
-Правки users-файла видны загруженному auth state только после reload или
-публикации TOFU. API reload — блокирующий backend; автоматического watcher и
-CLI hot reload нет. Перезапуск сервера также применяет изменения конфига и
-users-файла.
+While the proxy is running, the authenticated registry polls the users file roughly every
+three seconds under normal conditions and keeps the last valid snapshot on a failed read.
+Changing `auth.enabled` or the selected path requires restart. Existing established tunnels
+are not revoked by login-policy changes.
+
 
 When CLI authentication is disabled because its registry has no users, only the
 global client gate applies. The Android `auth.enabled` switch is described below;
-it is not a CLI override for the sibling users registry. With authentication
+for the CLI, `auth.enabled` controls startup authentication exactly as described
+at the top of this manual (including the non-loopback guard). With authentication
 active, unknown and disabled accounts are rejected. The shared listener policies
 apply to SOCKS5 and HTTP CONNECT; this does not extend CLI pre/post routing to JNI.
+
+When authentication is enabled, an explicitly configured `auth.users_file` that is
+missing or empty fails startup even on loopback. The inferred sibling registry keeps
+legacy compatibility: missing or empty is anonymous on loopback, but a non-loopback
+bind requires at least one user unless `auth.allow_anonymous_non_loopback: true`.
 
 ## Trust on first use (`--init`)
 

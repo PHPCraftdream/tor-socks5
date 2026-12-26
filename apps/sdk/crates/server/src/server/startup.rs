@@ -69,13 +69,76 @@ async fn ensure_bridges_file_with_wait(
 }
 
 // Подтверждение выдаётся только после проверки учётных данных.
-pub(crate) struct AuthStateVerifier(pub(crate) std::sync::Arc<auth::AuthState>);
+//
+// Verification is guarded by the shared per-source login controls: each
+// synchronous proof check reserves the peer IP before any Argon2 work and
+// finishes it with the outcome, so concurrent, cooled-down or at-capacity
+// sources are rejected before touching credentials. Every denial and every
+// failed or ACL-rejected login emits a rate-limited security warning
+// containing only the peer IP and a fixed reason.
+pub(crate) struct AuthStateVerifier {
+    pub(crate) state: std::sync::Arc<auth::AuthState>,
+    pub(crate) peer: std::net::IpAddr,
+    pub(crate) security: std::sync::Arc<crate::server::auth_controls::LoginSecurity>,
+}
+
+impl AuthStateVerifier {
+    /// Run one guarded verification; `clock` is injected so the begin and
+    /// finish instants are sampled separately and cooldown windows are
+    /// testable deterministically. Cooldown is armed at finish — after the
+    /// expensive credential work — never at begin.
+    fn verify_proof_with(
+        &self,
+        username: &str,
+        password: &str,
+        clock: impl Fn() -> std::time::Instant,
+    ) -> Option<auth::CredentialProof> {
+        use crate::server::auth_controls::{BeginError, WarningReason};
+
+        let permit = match self.security.begin(self.peer, clock()) {
+            Ok(permit) => permit,
+            Err(BeginError::Busy) => {
+                self.security.warn(self.peer, WarningReason::InFlight);
+                return None;
+            }
+            Err(BeginError::CoolingDown) => {
+                self.security.warn(self.peer, WarningReason::Cooldown);
+                return None;
+            }
+            Err(BeginError::Full) => {
+                self.security.warn(self.peer, WarningReason::Capacity);
+                return None;
+            }
+        };
+
+        let result = self
+            .state
+            .verify_proof_from(username, password, Some(self.peer));
+        match &result {
+            Ok(Some(_)) => {}
+            // Unknown or disabled account: keep identical timing and reply.
+            Ok(None) => {
+                self.security
+                    .warn(self.peer, WarningReason::InvalidCredentials);
+            }
+            // Peer-level client ACL rejection before credential work.
+            Err(_) => {
+                self.security
+                    .warn(self.peer, WarningReason::AccountClientAcl);
+            }
+        }
+
+        let proof = result.ok().flatten();
+        permit.finish(proof.is_some(), clock());
+        proof
+    }
+}
 
 impl socks5_proto::ProofVerifier for AuthStateVerifier {
     type Proof = auth::CredentialProof;
 
     fn verify_proof(&self, username: &str, password: &str) -> Option<Self::Proof> {
-        self.0.verify_proof(username, password)
+        self.verify_proof_with(username, password, std::time::Instant::now)
     }
 
     fn username<'a>(&self, proof: &'a Self::Proof) -> &'a str {
@@ -205,6 +268,81 @@ pub(crate) fn classify_conn_failure(err: &anyhow::Error) -> (ConnStage, ConnErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooldown_arms_at_finish_expires_after_one_second_and_peers_are_independent() {
+        use std::cell::Cell;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.ktav");
+        auth::UsersConfig {
+            users: vec![auth::User {
+                name: "cooldown-test".into(),
+                hash: auth::compute_hash("good-password").unwrap(),
+                is_enabled: true,
+                allowed_onion: false,
+                allowed_clients: None,
+                pre_proxies: None,
+                post_proxies: None,
+            }],
+        }
+        .save(&path)
+        .unwrap();
+        let state = Arc::new(
+            auth::AuthState::build_persistent(
+                &auth::UsersConfig::load(&path).unwrap(),
+                path.clone(),
+            )
+            .unwrap(),
+        );
+        let security = Arc::new(crate::server::auth_controls::LoginSecurity::default());
+        let peer_one = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        let peer_two = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+        let verifier_one = AuthStateVerifier {
+            state: state.clone(),
+            peer: peer_one,
+            security: security.clone(),
+        };
+        let verifier_two = AuthStateVerifier {
+            state: state.clone(),
+            peer: peer_two,
+            security: security.clone(),
+        };
+
+        // Synthetic advancing clock; begin and finish are sampled separately.
+        let t0 = std::time::Instant::now();
+        let now = Cell::new(t0);
+        let clock = || now.get();
+
+        // A failed attempt against the real account arms the cooldown at
+        // finish (t0 here), never at begin.
+        now.set(t0);
+        assert!(verifier_one
+            .verify_proof_with("cooldown-test", "bad-password", clock)
+            .is_none());
+
+        // Just before expiry: valid credentials from the same source are
+        // rejected without reaching the credential work.
+        now.set(t0 + Duration::from_millis(999));
+        assert!(verifier_one
+            .verify_proof_with("cooldown-test", "good-password", clock)
+            .is_none());
+
+        // A different peer is not affected by peer one's cooldown.
+        now.set(t0 + Duration::from_millis(500));
+        assert!(verifier_two
+            .verify_proof_with("cooldown-test", "good-password", clock)
+            .is_some());
+
+        // Exactly one second after finish: the same source is accepted.
+        now.set(t0 + Duration::from_millis(1000));
+        assert!(verifier_one
+            .verify_proof_with("cooldown-test", "good-password", clock)
+            .is_some());
+    }
 
     #[test]
     fn bridges_file_is_created_once_and_never_overwritten() {

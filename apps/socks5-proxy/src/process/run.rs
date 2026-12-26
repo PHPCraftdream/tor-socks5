@@ -215,6 +215,7 @@ pub(crate) async fn run_server_process(
             // Keep the CLI's legacy non-fatal DNS listener behavior. Embedded SDK
             // callers default to requiring DNS bind readiness.
             .dns_startup_policy(DnsStartupPolicy::Background)
+            .require_auth_for_non_loopback(true)
             .run_until(stop)
             .await
     })
