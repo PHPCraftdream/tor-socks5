@@ -322,6 +322,39 @@ pub(crate) fn set_active_bridges(
     };
     if let Err(e) = write() {
         warn!(path = %path.display(), error = %e, "could not persist active bridges");
+        return;
+    }
+    // A warm-up or watchdog write can land after teardown removed the snapshot.
+    let closed = closed_snapshot()
+        .as_ref()
+        .is_some_and(|(generation, closed)| {
+            *generation == current_engine_generation() && *closed == path
+        });
+    if closed {
+        remove_snapshot(&path);
+    }
+}
+
+/// Snapshot closed by the latest teardown: engine generation and file path.
+static CLOSED_SNAPSHOT: Mutex<Option<(u64, std::path::PathBuf)>> = Mutex::new(None);
+
+fn closed_snapshot() -> std::sync::MutexGuard<'static, Option<(u64, std::path::PathBuf)>> {
+    CLOSED_SNAPSHOT.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Remove the snapshot for `generation` and keep its late writers from
+/// republishing it. The guard is not held across filesystem calls.
+pub(crate) fn close_active_bridges(config_path: Option<&std::path::Path>, generation: u64) {
+    let path = active_bridges_path(config_path);
+    *closed_snapshot() = Some((generation, path.clone()));
+    remove_snapshot(&path);
+}
+
+fn remove_snapshot(path: &std::path::Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(path = %path.display(), error = %e, "could not remove active bridges file"),
     }
 }
 

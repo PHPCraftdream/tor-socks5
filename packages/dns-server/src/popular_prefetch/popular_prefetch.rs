@@ -28,6 +28,10 @@ const MIN_REVISIT_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_LEAD: Duration = Duration::from_secs(30);
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+// Upper bound on simultaneously tracked per-target cooldowns. Real workload is
+// bounded by the scan's own target set, so this only guards scan-row growth.
+const COOLDOWN_CAP: usize = MAX_REVISITS;
+
 // Private RPITIT + Send interfaces: narrow IO seams, not public extension APIs.
 // The production adapter and tests drive exactly the same scheduler/cycle.
 trait Snapshot: Send + 'static {
@@ -112,9 +116,13 @@ pub(crate) async fn maintain(
 #[derive(Default)]
 struct Plan {
     due: BTreeMap<(Instant, usize), Query>,
-    // Only revisits can populate this; each of the bounded slots can
-    // cross the boundary at most once, even on failure or zero TTL.
+    // Any completed exchange (primary, deferred or revisit) can populate
+    // this; each of the bounded slots can cross the boundary at most once,
+    // even on failure or zero TTL.
     cooldowns: BTreeMap<(hickory_proto::rr::Name, u16, u16), Instant>,
+    // Saturation barrier: the newest floor that did not fit. Honored once by
+    // the next cycle before its first page; never drops a live floor.
+    overflow: Option<Instant>,
 }
 
 impl Plan {
@@ -124,6 +132,27 @@ impl Plan {
             u16::from(question.query_type()),
             u16::from(question.query_class()),
         )
+    }
+
+    /// Every completed exchange — primary, deferred, or revisit; success,
+    /// failure, zero TTL, or a full revisit plan — owes at least one rest
+    /// interval before the same target is attempted again. Recording is
+    /// unconditional: the next scan can start the moment any cycle completes
+    /// (including several boundaries later), not only at the next tick, so a
+    /// boundary comparison cannot prove the floor is already satisfied.
+    fn record_cooldown(&mut self, key: (hickory_proto::rr::Name, u16, u16)) {
+        let until = Instant::now() + MIN_REVISIT_INTERVAL;
+        if self.cooldowns.len() >= COOLDOWN_CAP && !self.cooldowns.contains_key(&key) {
+            // Saturated: forgetting any live keyed floor would break the
+            // completion-to-attempt guarantee, so the new deadline becomes a
+            // conservative barrier the next cycle waits out once, up front.
+            self.overflow = Some(match self.overflow {
+                Some(current) => current.max(until),
+                None => until,
+            });
+            return;
+        }
+        self.cooldowns.insert(key, until);
     }
 
     async fn lookup<Refresh, Exchange>(
@@ -139,13 +168,16 @@ impl Plan {
         if crate::doh_client::is_onion(&question) {
             return;
         }
+        let key = Plan::key(&question);
         let Some(answer) = refresh(question.clone()).await else {
             tracing::warn!("DNS popular prefetch lookup failed");
+            self.record_cooldown(key);
             return;
         };
         // Cache hits report remaining TTL. Recompute after every exchange;
         // the lead stays inside the server's 60-second bypass window.
         let ttl = answer.ttl;
+        self.record_cooldown(key);
         if ttl.is_zero() || self.due.len() >= MAX_REVISITS {
             return;
         }
@@ -175,7 +207,15 @@ where
 {
     // Match only fresh snapshot members. Removing each match bounds the
     // deferred scan independently of the new generation's TTL slot usage.
+    // Deadlines left from older cycles that already expired are dropped up
+    // front; still-future floors survive for the targets they protect.
+    let now = Instant::now();
     let mut cooldowns = std::mem::take(&mut plan.cooldowns);
+    cooldowns.retain(|_, until| *until > now);
+    // Overflow is paid once, before the first page; never mid-scan.
+    if let Some(barrier) = plan.overflow.take().filter(|barrier| *barrier > now) {
+        tokio::time::sleep_until(barrier).await;
+    }
     let mut deferred = Vec::new();
     let mut after = None;
     loop {
@@ -278,12 +318,7 @@ where
                 let (mut refresh, mut plan) = idle.take().unwrap();
                 let ((_, slot), question) = plan.due.pop_first().unwrap();
                 active = Some(Box::pin(async move {
-                    let key = Plan::key(&question);
                     plan.lookup(&mut refresh, question, slot, boundary).await;
-                    let until = Instant::now() + MIN_REVISIT_INTERVAL;
-                    if until > boundary {
-                        plan.cooldowns.insert(key, until);
-                    }
                     tokio::task::yield_now().await;
                     (refresh, plan)
                 }));
