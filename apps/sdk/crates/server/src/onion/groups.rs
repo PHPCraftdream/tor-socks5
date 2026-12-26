@@ -1,17 +1,8 @@
-//! Bridge groups: the services that name a `bridge_group` are hosted by a Tor
-//! client of their own, limited to the group's bridges, instead of the
-//! process-wide client that carries every bridge.
-//!
-//! A group's client keeps its guard state and its onion keystore under
-//! `<arti base>/group-<name>/` and reads the process client's directory cache,
-//! so it starts without downloading the consensus again. Its bridges are
-//! claimed from the process client's working list, under one lock hold so two
-//! groups never take the same free bridge: a bridge the process drops is
-//! replaced before the next bootstrap attempt and on every maintenance tick,
-//! and a client that stops hosting the group's services is re-created on a set
-//! with half of its bridges swapped for free ones. Both
-//! repairs stay inside the group: nothing here writes the process client's
-//! bridge file, bridge store or slots.
+//! Group clients use isolated state and keystores, sharing the process client's
+//! directory cache. They claim bridges from its working list; dropped bridges
+//! are replaced on bootstrap and maintenance ticks, and stopped groups restart
+//! with half their bridges swapped for free ones. Repairs never alter the
+//! process client's bridge file, store, or slots.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -27,7 +18,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tor_socks5_onion::host::{
-    OnionHost, OnionHostConfig, OnionHostStatus, ServiceFailure, ServiceStatus,
+    GroupActivity, OnionHost, OnionHostConfig, OnionHostStatus, ServiceFailure, ServiceStatus,
 };
 use tor_socks5_runtime::tor_watchdog::TorHandle;
 use tracing::{error, info, warn, Instrument};
@@ -196,12 +187,8 @@ fn retry_delay(failures: u32) -> Duration {
         .min(BOOTSTRAP_MAX_DELAY)
 }
 
-/// Run `attempt` until it succeeds or `token` is cancelled, and return what it
-/// produced (`None` on cancellation). A failed attempt, and one that misses
-/// [`BOOTSTRAP_ATTEMPT_LIMIT`], is logged and followed by a [`retry_delay`]
-/// pause, so the services of a group wait for a working client instead of
-/// staying unhosted until a restart. Both the attempt and the pause are cut by
-/// `token`. The attempt is injected, so the loop is testable without Tor.
+/// Retry failures with capped exponential backoff. Attempts and pauses are
+/// cancellable; an injected attempt keeps the loop testable without Tor.
 async fn bootstrap_until_ready<F, Fut, T, E>(mut attempt: F, token: &CancellationToken) -> Option<T>
 where
     F: FnMut() -> Fut,
@@ -254,6 +241,11 @@ const GROUP_START_WINDOW: Duration = Duration::from_secs(600);
 /// with half of its bridges swapped, until free bridges run out.
 const GROUP_START_WINDOW_MAX: Duration = Duration::from_secs(1800);
 
+/// Minimum time without service publication before restarting a previously
+/// reachable generation. Covers the service's 5-minute forwarding idle timeout.
+const GROUP_STALE_MINIMUM: Duration = Duration::from_secs(330);
+/// A healthy generation this long clears accumulated restart budgets.
+const GROUP_SUCCESS_RESET: Duration = Duration::from_secs(600);
 /// How many further clients a group whose host failed every service is given
 /// before it is left stopped: an all-`Failed` host is usually a spent
 /// address-wait budget, which a new client can still fix, but it can also be a
@@ -275,6 +267,17 @@ pub(crate) fn start_window(restarts: u32) -> Duration {
     GROUP_START_WINDOW
         .saturating_mul(factor)
         .min(GROUP_START_WINDOW_MAX)
+}
+
+/// Effective stale threshold includes enough time for the host to recover.
+fn stale_window(configured: Duration) -> Duration {
+    configured.max(GROUP_STALE_MINIMUM)
+}
+
+#[derive(Debug, Default)]
+struct RestartBudgets {
+    restarts: u32,
+    failed_restarts: u32,
 }
 
 /// What the host's services say about one group client.
@@ -587,21 +590,30 @@ enum GenerationEnd {
 /// place of the process client's stale-channel watchdog. `retries_left` says
 /// whether a host that failed every service for a retryable reason may still be
 /// tried with a new client. `token` belongs to the client of this run.
+/// `activity` is the group's forwarding activity: it delays the deadline of a
+/// re-creation while traffic still flows. `budgets` are the `(restarts,
+/// failed_restarts)` counters of the run: sustained reachability clears them
+/// without closing the generation.
 async fn supervise(
     status: &mut watch::Receiver<OnionHostStatus>,
     token: &CancellationToken,
     start: Duration,
     reachable: Duration,
     retries_left: bool,
+    activity: &GroupActivity,
+    budgets: &mut RestartBudgets,
 ) -> GenerationEnd {
     let mut since = tokio::time::Instant::now();
+    let mut retries_left = retries_left;
     let mut was_reachable = false;
+    let mut reachable_since = None;
     let mut previous = GroupHealth::Starting;
     loop {
         let health = group_health(&status.borrow_and_update());
         let now = tokio::time::Instant::now();
         if health == GroupHealth::Reachable {
             was_reachable = true;
+            reachable_since.get_or_insert(now);
         }
         // A group that has just stopped being reachable starts its clock
         // here; while its health keeps one class the clock keeps running.
@@ -609,9 +621,32 @@ async fn supervise(
             since = now;
         }
         previous = health;
-        let window = if was_reachable { reachable } else { start };
+        let window = if was_reachable {
+            stale_window(reachable)
+        } else {
+            start
+        };
+        let active = activity.recent(now, window);
+        // Sustained reachability clears the restart budgets without closing
+        // the generation: a client that has kept a service reachable for
+        // [`GROUP_SUCCESS_RESET`] has proven itself, so a later failure
+        // starts from a fresh budget instead of spending an old one. The
+        // reset also re-arms the clock, so the budgets are cleared again only
+        // after another sustained stretch.
+        if health != GroupHealth::Reachable
+            && reachable_since
+                .take()
+                .is_some_and(|since| now.duration_since(since) >= GROUP_SUCCESS_RESET)
+        {
+            budgets.restarts = 0;
+            budgets.failed_restarts = 0;
+            retries_left = true;
+        }
         match verdict(health, now.duration_since(since), window, retries_left) {
             GenerationVerdict::Running => {}
+            GenerationVerdict::Restart if active => {
+                // Activity delays the deadline; wait for a change or its expiry.
+            }
             GenerationVerdict::Restart if health == GroupHealth::Retryable => {
                 return GenerationEnd::AllFailed
             }
@@ -639,7 +674,11 @@ async fn supervise(
                     return GenerationEnd::Stop;
                 }
             }
-            () = tokio::time::sleep_until(since + window) => {}
+            () = tokio::time::sleep_until(if active {
+                tokio::time::Instant::now() + Duration::from_secs(5)
+            } else {
+                since + window
+            }) => {}
         }
     }
 }
@@ -751,7 +790,6 @@ pub(crate) struct GroupRun {
     pub(crate) groups: Arc<GroupBridges>,
     /// The process client's `[watchdog]` section: a group follows it.
     pub(crate) watchdog: WatchdogConfig,
-    pub(crate) config_path: PathBuf,
     pub(crate) token: CancellationToken,
 }
 
@@ -769,7 +807,6 @@ pub(crate) async fn run_group(run: GroupRun) {
         pool,
         groups,
         watchdog,
-        config_path,
         token,
     } = run;
     let span = tracing::info_span!("bridge_group", group = %name);
@@ -840,10 +877,11 @@ pub(crate) async fn run_group(run: GroupRun) {
             let handle = TorHandle::new_with_settings(tunnel, &prepared.settings);
             // The host of this run stops with the server's token as well.
             let generation = token.child_token();
+            let activity = GroupActivity::default();
             let host_config =
                 OnionHostConfig::new(handle.clone(), prepared.keystore_dir, generation.clone())
                     .with_entries(plan.entries.clone())
-                    .with_config_path(Some(config_path.clone()));
+                    .with_activity(activity.clone());
             let host = OnionHost::new(host_config).start();
             let mut status = host.subscribe();
             let producer = GroupTask::new(host.detach());
@@ -863,15 +901,26 @@ pub(crate) async fn run_group(run: GroupRun) {
             } else {
                 None
             };
+            let mut budgets = RestartBudgets {
+                restarts,
+                failed_restarts,
+            };
             let end = if maintenance {
-                supervise(
+                let end = supervise(
                     &mut status,
                     &generation,
                     start_window(restarts),
                     Duration::from_secs(watchdog.stale_after_secs),
                     failed_restarts < MAX_FAILED_RESTARTS,
+                    &activity,
+                    &mut budgets,
                 )
-                .await
+                .await;
+                // Sustained reachability cleared the budgets inside the
+                // generation; carry them back for the next one.
+                restarts = budgets.restarts;
+                failed_restarts = budgets.failed_restarts;
+                end
             } else if wait_for_stop(&mut status, &generation).await {
                 GenerationEnd::Cancelled
             } else {

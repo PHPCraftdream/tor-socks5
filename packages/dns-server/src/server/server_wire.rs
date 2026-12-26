@@ -1,7 +1,7 @@
 //! DNS packet projection and finite TCP framing stages.
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::RecordType;
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -109,7 +109,7 @@ pub(super) async fn read_framed_message<R: AsyncRead + Unpin>(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns frame deadline"))?
 }
 
-/// cancel-safe: NO for resumable use — write_all may have emitted a prefix.
+/// cancel-safe: NO for resumable use — a partial frame may already be on the wire.
 /// On error/timeout the caller closes the socket; it never restarts this frame.
 pub(super) async fn write_framed_message<W: AsyncWrite + Unpin>(
     writer: &mut W,
@@ -122,15 +122,132 @@ pub(super) async fn write_framed_message<W: AsyncWrite + Unpin>(
             "dns message exceeds 65535 bytes",
         )
     })?;
-    // One contiguous write: a separate 2-byte prefix write lets Nagle hold the
-    // body until the peer's delayed ACK (about 40 ms on Linux) per response.
-    let mut frame = Vec::with_capacity(2 + body.len());
-    frame.extend_from_slice(&length.to_be_bytes());
-    frame.extend_from_slice(body);
+    let prefix = length.to_be_bytes();
     timeout(budget, async {
-        writer.write_all(&frame).await?;
+        if writer.is_write_vectored() {
+            let mut slices = [IoSlice::new(&prefix), IoSlice::new(body)];
+            let mut remaining = &mut slices[..];
+            while !remaining.is_empty() {
+                let written = writer.write_vectored(remaining).await?;
+                if written == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "failed to write dns frame",
+                    ));
+                }
+                IoSlice::advance_slices(&mut remaining, written);
+            }
+        } else {
+            // A separate prefix write can let Nagle delay the body until the peer's ACK.
+            let mut frame = Vec::with_capacity(2 + body.len());
+            frame.extend_from_slice(&prefix);
+            frame.extend_from_slice(body);
+            writer.write_all(&frame).await?;
+        }
         writer.flush().await
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns write deadline"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    #[derive(Default)]
+    struct FrameWriter<'a> {
+        vectored_body: Option<&'a [u8]>,
+        limits: &'a [usize],
+        bytes: Vec<u8>,
+        flushed: bool,
+    }
+
+    impl AsyncWrite for FrameWriter<'_> {
+        fn is_write_vectored(&self) -> bool {
+            self.vectored_body.is_some()
+        }
+
+        fn poll_write_vectored(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bufs: &[IoSlice<'_>],
+        ) -> Poll<io::Result<usize>> {
+            let body = self.vectored_body.expect("unexpected vectored write");
+            let offset = self.bytes.len().saturating_sub(2);
+            let last = bufs.last().expect("missing body");
+            assert!(std::ptr::eq(&**last, &body[offset..]));
+            let (&limit, rest) = self.limits.split_first().expect("unexpected retry");
+            self.limits = rest;
+            let mut written = 0;
+            for buf in bufs {
+                let n = buf.len().min(limit - written);
+                self.bytes.extend_from_slice(&buf[..n]);
+                written += n;
+            }
+            Poll::Ready(Ok(written))
+        }
+
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            assert!(!self.is_write_vectored());
+            assert_eq!(buf, &b"\0\x04data"[self.bytes.len()..]);
+            let n = buf.len().min(3);
+            self.bytes.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushed = true;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            panic!("unexpected shutdown")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn partial_vectored_writes_borrow_the_original_body() -> io::Result<()> {
+        let body = *b"data";
+        let mut writer = FrameWriter {
+            vectored_body: Some(&body),
+            // Split the prefix, cross into the body, then finish in two writes.
+            limits: &[1, 2, 1, 2],
+            ..Default::default()
+        };
+        write_framed_message(&mut writer, &body, Duration::from_secs(1)).await?;
+        assert_eq!(writer.bytes.as_slice(), b"\0\x04data");
+        assert!(writer.flushed);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vectored_write_zero_stops_without_flushing() {
+        let body = b"data";
+        let mut writer = FrameWriter {
+            vectored_body: Some(body),
+            limits: &[2, 0],
+            ..Default::default()
+        };
+        let err = write_framed_message(&mut writer, body, Duration::from_secs(1))
+            .await
+            .expect_err("zero progress must fail");
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(writer.bytes, [0, 4]);
+        assert!(!writer.flushed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fallback_offers_one_contiguous_frame_and_retries_short_writes() -> io::Result<()> {
+        let mut writer = FrameWriter::default();
+        write_framed_message(&mut writer, b"data", Duration::from_secs(1)).await?;
+        assert_eq!(writer.bytes.as_slice(), b"\0\x04data");
+        assert!(writer.flushed);
+        Ok(())
+    }
 }
