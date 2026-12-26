@@ -57,6 +57,65 @@ fn retry_jitter_ms(attempt_index: usize) -> u64 {
     RandomState::new().hash_one(attempt_index) % 200
 }
 
+/// Human-facing diagnostic cap, shared with the service diagnostic writer.
+const DETAIL_MAX_CHARS: usize = 240;
+
+fn sanitize_line(text: &str) -> String {
+    text.chars()
+        .take(DETAIL_MAX_CHARS)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+const BOOTSTRAP_CONTEXT: &str = "failed to bootstrap Tor";
+const FALLBACK_CAUSE: &str = "initialization failed";
+
+/// Fixed allowlist of SDK startup-cause messages safe to echo verbatim;
+/// everything else in the chain collapses to `FALLBACK_CAUSE` so config,
+/// bridge or credential text is never reproduced.
+const SAFE_STARTUP_CAUSES: [&str; 4] = [
+    "global Tor startup timed out",
+    "global Tor startup wait timed out",
+    "settings preparation recovery timed out",
+    "DNS listener exited before reporting startup readiness",
+];
+
+/// Secret-safe diagnostic string for a server error. For the retryable
+/// `Startup`/`Bind` variants the sanitized anyhow detail of the inner error
+/// is used; anything else keeps its top-level message only.
+fn server_detail(err: &ServerError) -> String {
+    match err {
+        ServerError::Startup(inner) | ServerError::Bind(inner) => diagnostic_detail(inner),
+        _ => sanitize_line(&err.to_string()),
+    }
+}
+
+/// Secret-safe diagnostic string for an anyhow error: top message only,
+/// except for the exact `failed to bootstrap Tor` context, where a sanitized
+/// cause (allowlisted SDK startup message, typed io kind/raw code, or the
+/// fixed fallback) is appended. Capped at 240 chars, control chars replaced.
+pub(crate) fn diagnostic_detail(err: &anyhow::Error) -> String {
+    let top = err.to_string();
+    if top == BOOTSTRAP_CONTEXT {
+        let cause = err
+            .chain()
+            .skip(1)
+            .map(|cause| cause.to_string())
+            .find(|msg| SAFE_STARTUP_CAUSES.contains(&msg.as_str()))
+            .unwrap_or_else(|| {
+                err.chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map(|io| match io.raw_os_error() {
+                        Some(code) => format!("io error: {} (raw os error {code})", io.kind()),
+                        None => format!("io error: {}", io.kind()),
+                    })
+                    .unwrap_or_else(|| FALLBACK_CAUSE.to_owned())
+            });
+        return sanitize_line(&format!("{BOOTSTRAP_CONTEXT}: {cause}"));
+    }
+    sanitize_line(&top)
+}
+
 /// Run `attempt` until it succeeds, the shutdown future resolves, or a
 /// non-retryable failure occurs.
 ///
@@ -99,7 +158,7 @@ async fn retry(
         tracing::warn!(
             attempt = attempt_index + 1,
             retry_in_ms = delay.as_millis() as u64,
-            error = %last_error,
+            error = server_detail(&last_error),
             "server startup failed; retrying"
         );
         attempt_index += 1;
@@ -166,7 +225,11 @@ pub(crate) async fn run_server_process(
     match result {
         Ok(()) => Ok(()),
         Err(err) => {
-            tracing::error!(error = %err, "proxy server terminated with an error");
+            tracing::error!(
+                error = server_detail(&err),
+                "proxy server terminated with an error"
+            );
+            // Preserve the original error verbatim for the caller.
             Err(err.into_anyhow())
         }
     }
@@ -265,5 +328,56 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(attempts, 1);
+    }
+
+    // Two different underlying causes under the same bootstrap wrapper must
+    // yield different sanitized details, without leaking chain payload text.
+    #[test]
+    fn bootstrap_wrapper_uses_sanitized_cause() {
+        let timeout = anyhow::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "tor tunnel wait_bootstrapped: <opaque sdk payload>",
+        ))
+        .context("global Tor startup timed out")
+        .context(BOOTSTRAP_CONTEXT);
+        assert_eq!(
+            server_detail(&ServerError::Startup(timeout)),
+            "failed to bootstrap Tor: global Tor startup timed out"
+        );
+
+        let opaque = anyhow!("<config file echo with secret=...>").context(BOOTSTRAP_CONTEXT);
+        assert_eq!(
+            diagnostic_detail(&opaque),
+            "failed to bootstrap Tor: initialization failed"
+        );
+
+        let io = anyhow::Error::from(std::io::Error::from_raw_os_error(10048))
+            .context(BOOTSTRAP_CONTEXT);
+        let detail = diagnostic_detail(&io);
+        assert!(detail.starts_with("failed to bootstrap Tor: io error:"));
+        assert!(detail.contains("10048"));
+    }
+
+    // Non-bootstrap errors keep top message only; config-load failures never
+    // expose inner source text that can echo secrets, and long/ctrl input is
+    // sanitized and capped.
+    #[test]
+    fn config_load_failure_stays_top_level_only() {
+        let err = anyhow!("socket mode 0777 is group/world writable")
+            .context("loading proxy configuration");
+        assert_eq!(diagnostic_detail(&err), "loading proxy configuration");
+
+        let secret = anyhow!("users registry secret=hunter2");
+        let wrapped = secret.context(BOOTSTRAP_CONTEXT);
+        assert_eq!(
+            diagnostic_detail(&wrapped),
+            "failed to bootstrap Tor: initialization failed"
+        );
+
+        let ctrl = "a".repeat(400);
+        let long = format!("\u{7}\n{ctrl}");
+        let detail = diagnostic_detail(&anyhow!(long));
+        assert_eq!(detail.chars().count(), DETAIL_MAX_CHARS);
+        assert!(detail.chars().all(|ch| !ch.is_control()));
     }
 }

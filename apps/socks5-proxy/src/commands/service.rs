@@ -224,10 +224,28 @@ pub mod windows_runtime {
         }));
     }
 
+    /// Render a `windows_service` error without arbitrary payload text:
+    /// a Winapi cause keeps its `io::ErrorKind` and raw OS code; anything
+    /// else degrades to the top-level message only.
+    fn service_error_detail(err: &windows_service::Error) -> String {
+        match err {
+            windows_service::Error::Winapi(io) => match io.raw_os_error() {
+                Some(code) => format!("io error: {} (raw os error {code})", io.kind()),
+                None => format!("io error: {}", io.kind()),
+            },
+            other => other.to_string(),
+        }
+    }
+
     /// Hand control to the SCM dispatcher. Blocks until the service stops.
     pub fn dispatch() -> anyhow::Result<()> {
         service_dispatcher::start(SERVICE_LABEL, ffi_service_main)
-            .map_err(|e| anyhow::anyhow!("windows service dispatcher failed: {e}"))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "windows service dispatcher failed: {}",
+                    service_error_detail(&e)
+                )
+            })
             .inspect_err(|err| persist("fatal", &err.to_string()))
     }
 
@@ -237,21 +255,14 @@ pub mod windows_runtime {
         // Panics must never unwind across the `extern "system"` boundary;
         // any panic is already persisted by the hook.
         if let Ok(Err(err)) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_service)) {
-            persist("fatal", &err.to_string());
+            persist("fatal", &service_error_detail(&err));
         }
     }
 
     fn run_service() -> windows_service::Result<()> {
         let notify = Arc::new(tokio::sync::Notify::new());
         let handler_notify = Arc::clone(&notify);
-        let event_handler = move |control| match control {
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            ServiceControl::Stop | ServiceControl::Shutdown => {
-                handler_notify.notify_one();
-                ServiceControlHandlerResult::NoError
-            }
-            _ => ServiceControlHandlerResult::NotImplemented,
-        };
+        let event_handler = move |control| handle_control(control, &handler_notify);
         let status_handle = service_control_handler::register(SERVICE_LABEL, event_handler)?;
         status_handle.set_service_status(running_status())?;
 
@@ -266,10 +277,35 @@ pub mod windows_runtime {
         Ok(())
     }
 
+    /// SCM control handler: grant Interrogate, signal shutdown via the
+    /// shared `Notify` on Stop/Shutdown, refuse anything else.
+    fn handle_control(
+        control: ServiceControl,
+        notify: &tokio::sync::Notify,
+    ) -> ServiceControlHandlerResult {
+        match control {
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                notify.notify_one();
+                ServiceControlHandlerResult::NoError
+            }
+            _ => ServiceControlHandlerResult::NotImplemented,
+        }
+    }
+
+    /// Wait for the SCM Stop/Shutdown signal, then publish StopPending
+    /// (checkpoint 1, [`STOP_PENDING_WAIT_HINT`]) before any cleanup runs.
+    async fn wait_for_shutdown(notify: &tokio::sync::Notify, publish: impl FnOnce(ServiceStatus)) {
+        notify.notified().await;
+        publish(stop_pending_status());
+    }
+
     /// Map a caught `run_proxy` outcome to the retained SCM exit code,
-    /// reporting each failure through `report` (top error context only).
-    /// A caught panic is reported by the panic hook alone, so `Err` maps
-    /// to [`EXIT_PANIC`] without a second write.
+    /// reporting each failure through `report` using the crate-wide
+    /// secret-safe [`crate::process::diagnostic_detail`] rendering (top
+    /// context only, safe bootstrap causes aside). A caught panic is
+    /// reported by the panic hook alone, so `Err` maps to [`EXIT_PANIC`]
+    /// without a second write.
     fn outcome_exit_code(
         outcome: std::thread::Result<anyhow::Result<()>>,
         report: &dyn Fn(&str),
@@ -277,7 +313,7 @@ pub mod windows_runtime {
         match outcome {
             Ok(Ok(())) => EXIT_OK,
             Ok(Err(err)) => {
-                report(&err.to_string());
+                report(&crate::process::diagnostic_detail(&err));
                 EXIT_FAILURE
             }
             Err(_) => EXIT_PANIC,
@@ -292,12 +328,19 @@ pub mod windows_runtime {
         notify: Arc<tokio::sync::Notify>,
     ) -> anyhow::Result<()> {
         let runtime = crate::build_runtime()?;
-        let shutdown = async {
-            notify.notified().await;
-            if let Err(err) = status_handle.set_service_status(stop_pending_status()) {
-                persist("fatal", &format!("reporting StopPending failed: {err}"));
+        // The publisher reports StopPending via the SCM handle; a handle
+        // error is persisted with the same payload-free rendering.
+        let shutdown = wait_for_shutdown(&notify, move |status| {
+            if let Err(err) = status_handle.set_service_status(status) {
+                persist(
+                    "fatal",
+                    &format!(
+                        "reporting StopPending failed: {}",
+                        service_error_detail(&err)
+                    ),
+                );
             }
-        };
+        });
         runtime.block_on(crate::process::run_server_process(
             config_from_image_args(),
             None,
@@ -478,6 +521,101 @@ pub mod windows_runtime {
             // Exactly one report: the error, top context only; the panic is
             // left to the hook.
             assert_eq!(&*reported.borrow(), &["boom".to_string()]);
+        }
+
+        /// The diagnostic for a wrapped bootstrap timeout keeps the
+        /// allowlisted cause; an unrecognized initialization cause collapses
+        /// to the fixed placeholder. Arbitrary inner text is never echoed.
+        #[test]
+        fn outcome_reports_bootstrap_timeout_vs_initialization() {
+            let timeout =
+                anyhow::anyhow!("global Tor startup timed out").context("failed to bootstrap Tor");
+            let init = anyhow::anyhow!("<opaque sdk payload secret=...>")
+                .context("failed to bootstrap Tor");
+
+            let reported: std::cell::RefCell<Vec<String>> = Default::default();
+            let report = |detail: &str| reported.borrow_mut().push(detail.to_string());
+            assert_eq!(outcome_exit_code(Ok(Err(timeout)), &report), EXIT_FAILURE);
+            assert_eq!(outcome_exit_code(Ok(Err(init)), &report), EXIT_FAILURE);
+            assert_eq!(
+                &*reported.borrow(),
+                &[
+                    "failed to bootstrap Tor: global Tor startup timed out".to_string(),
+                    "failed to bootstrap Tor: initialization failed".to_string(),
+                ]
+            );
+        }
+
+        /// Winapi errors keep the OS cause (kind + raw code); two different
+        /// OS codes must render differently. Other variants stay payload-free.
+        #[test]
+        fn service_error_detail_keeps_os_cause_only() {
+            let denied = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(5));
+            let not_found = windows_service::Error::Winapi(std::io::Error::from_raw_os_error(2));
+            let d_denied = service_error_detail(&denied);
+            let d_not_found = service_error_detail(&not_found);
+            assert!(d_denied.contains("raw os error 5"));
+            assert!(d_not_found.contains("raw os error 2"));
+            assert_ne!(d_denied, d_not_found);
+
+            let other = windows_service::Error::ArgumentHasNulByte("label");
+            assert_eq!(service_error_detail(&other), "label contains a nul byte");
+        }
+
+        /// The real control handler grants Interrogate and signals the
+        /// shared `Notify` on both Stop and Shutdown; the notification is
+        /// observed by the manual-poll test below.
+        #[test]
+        fn handle_control_signals_notify_on_stop_and_shutdown() {
+            for control in [ServiceControl::Stop, ServiceControl::Shutdown] {
+                let notify = tokio::sync::Notify::new();
+                assert!(matches!(
+                    handle_control(control, &notify),
+                    ServiceControlHandlerResult::NoError
+                ));
+            }
+            assert!(matches!(
+                handle_control(ServiceControl::Interrogate, &tokio::sync::Notify::new()),
+                ServiceControlHandlerResult::NoError
+            ));
+            assert!(matches!(
+                handle_control(ServiceControl::NetBindAdd, &tokio::sync::Notify::new()),
+                ServiceControlHandlerResult::NotImplemented
+            ));
+        }
+
+        /// Offline: `wait_for_shutdown` stays pending until notified, then
+        /// publishes StopPending exactly once before any cleanup would run.
+        /// Both Stop and Shutdown are driven through the actual handler and
+        /// polled manually with a no-op waker — no runtime, no time.
+        #[test]
+        fn wait_for_shutdown_publishes_stop_pending_after_notification() {
+            use std::future::Future;
+            use std::pin::pin;
+            use std::task::{Context, Poll, Waker};
+
+            for control in [ServiceControl::Stop, ServiceControl::Shutdown] {
+                let notify = tokio::sync::Notify::new();
+                let published: std::cell::RefCell<Vec<ServiceState>> = Default::default();
+                let mut cx = Context::from_waker(Waker::noop());
+
+                let fut = wait_for_shutdown(&notify, |status| {
+                    published.borrow_mut().push(status.current_state)
+                });
+                let mut fut = pin!(fut);
+                assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+                assert!(published.borrow().is_empty());
+
+                handle_control(control, &notify);
+                assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
+
+                // StopPending was published after the signal and before
+                // the (simulated) cleanup that follows completion.
+                assert_eq!(&*published.borrow(), &[ServiceState::StopPending]);
+            }
+            let s = stop_pending_status();
+            assert_eq!(s.checkpoint, 1);
+            assert_eq!(s.wait_hint, STOP_PENDING_WAIT_HINT);
         }
     }
 }

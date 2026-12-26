@@ -50,12 +50,20 @@ is reported exactly once at the end, with the retained exit code.
 
 ## Startup retries
 
-In the CLI — foreground, `--angel`, and Windows SCM runs alike — a retryable
-startup failure (`Bind`/`Startup` of the SDK server) is retried up to 3 more
-times after 5, 10 and 20 seconds, with up to 199 ms of jitter added to
-each delay. Waiting for the next attempt is interrupted by shutdown, so a stop
-during a backoff exits promptly. Configuration, runtime and cleanup failures
-are returned unchanged and are never retried.
+In the CLI — foreground, `--angel`, and Windows SCM runs alike — retries are
+keyed to the SDK failure stage: every plain `Bind`/`Startup` failure of the
+SDK server is retried up to 3 more times after 5, 10 and 20 seconds (35 s
+total backoff), with up to 199 ms of jitter added to each delay. The retry is
+by stage, not by cause: even a permanent setting such as an empty listener
+list or missing bridges still consumes the backoff. Config load/parse and
+SDK `Config`/`Runtime`/`Cleanup` failures are returned unchanged and are
+never retried. Waiting for the next attempt is interrupted by shutdown, so a
+stop during a backoff exits promptly.
+
+For Tor bootstrap failures the diagnostic includes a recognized cause such
+as a timeout, or an I/O error kind and OS code when available. Other nested
+causes are reported as `initialization failed` to avoid copying sensitive
+text. Windows service API errors also include the OS code when available.
 
 This is not automatic restart: it only covers the initial startup window. Once
 a service process exits, whether it is relaunched is decided by the OS

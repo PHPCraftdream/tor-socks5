@@ -162,11 +162,14 @@ automatic recovery for those owners is not implemented here.
 ## Runtime and service behavior
 
 - The console CLI and the Windows service share one Tokio runtime with **32 worker threads**.
-- A retryable startup failure (`Bind`/`Startup` of the SDK server) is retried up to
-  **3 more times** after 5, 10 and 20 seconds (plus up to 199 ms of jitter);
-  the wait is interrupted by shutdown. Config, runtime and cleanup failures are
-  never retried. This is a startup retry, not automatic restart after a crash —
-  whether a stopped service is relaunched depends on the OS supervisor's policy.
+- Retries are keyed to the SDK failure stage, not to the cause: every plain
+  `Bind`/`Startup` failure of the SDK server is retried up to **3 more times**
+  after 5, 10 and 20 seconds (35 s total backoff plus up to 199 ms of jitter
+  per delay), even when the cause is permanent — e.g. an empty listener list
+  or missing bridges. Config load/parse and SDK `Config`/`Runtime`/`Cleanup`
+  failures are never retried. The wait is interrupted by shutdown. This is a
+  startup retry, not automatic restart after a crash — whether a stopped
+  service is relaunched depends on the OS supervisor's policy.
 - On Windows, SCM **Stop** and **Shutdown** controls report `STOP_PENDING` before
   cleanup begins; the 180-second wait hint is a hint to the SCM, not a deadline.
 - Fatal errors and panics of the Windows service are appended, best effort, to
