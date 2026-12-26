@@ -689,7 +689,9 @@ class SourceCompanionTests(unittest.TestCase):
             workflow = stream.read()
 
         def assert_contract(text):
-            self.assertIn("- uses: dtolnay/rust-toolchain@stable\n        with:\n          targets: ${{ matrix.target }}", text)
+            for marker in ("toolchain: ${{ matrix.musl && '1.100.0' || 'stable' }}",
+                           "targets: ${{ matrix.target }}"):
+                self.assertIn(marker, text)
             verify_line = next(line for line in text.splitlines()
                                if "source_companion.py verify" in line)
             self.assertIn("--installed-native", verify_line)
@@ -699,6 +701,10 @@ class SourceCompanionTests(unittest.TestCase):
             assert_contract(workflow.replace("--installed-native", "", 1))
         with self.assertRaises(AssertionError):
             assert_contract(workflow.replace("targets: ${{ matrix.target }}", "targets: wrong", 1))
+        with self.assertRaises(AssertionError):
+            assert_contract(workflow.replace(
+                "toolchain: ${{ matrix.musl && '1.100.0' || 'stable' }}",
+                "toolchain: stable", 1))
 
 
 class NativeMuslSourceTests(unittest.TestCase):

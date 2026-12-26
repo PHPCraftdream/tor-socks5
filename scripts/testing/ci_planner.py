@@ -409,7 +409,7 @@ def header_check(key, old, new):
             for line in lines(text)[1:]:
                 if re.match(r"^  [A-Za-z_-]+:", line):
                     event = line.strip().split(":", 1)[0]
-                    if event not in {"push", "pull_request", "workflow_dispatch"}:
+                    if event not in {"push", "pull_request", "workflow_dispatch", "workflow_call"}:
                         raise MappingError("missing mapping: событие workflow: " + event)
                 elif not line.startswith("    "):
                     raise MappingError("missing mapping: схема событий workflow")
@@ -519,8 +519,8 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
             old, new = blobs(path)
             a = workflow_blocks(old) if old else {}
             b = workflow_blocks(new)
-            nightly = {"full": "rust", "flaky-hunt": "stress", "vendor-extra": "vendor-extra", "features": "features", "report": "fast"}
-            release = {"validate": "release", "build": "release", "release": "release", "license-audit": "license-audit", "origin": "license-offline"}
+            nightly = {"full": "rust", "flaky-hunt": "stress", "vendor-extra": "vendor-extra", "features": "features", "report": "fast", "license-audit": "license-audit"}
+            release = {"validate": "release", "build": "release", "release": "release", "full-ci": "release", "license-audit": "license-audit", "origin": "license-offline"}
             license_jobs = {"offline-tests": "license-offline", "aggregate": "license-offline", "promote": "license-offline", "plan": "fast", "required": "fast", "guard": "fast", "build": "fast", "pr-lifecycle": "fast", "license-producer": "fast"}
             mapping = JOB_SEGMENTS if path.endswith("/ci.yml") else nightly if path.endswith("/nightly.yml") else license_jobs if path.endswith(("/license-bundle.yml", "/license-promote.yml")) else release
             for job in sorted(changed_keys(a, b)):
@@ -574,11 +574,11 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
             seed(graph.members, path)  # lint settings apply to every member
         elif path.startswith(".cargo/"):
             raise MappingError("missing mapping: " + path)
-        elif path.startswith(".github/actions/setup-local-sdk/"):
-            sdk = {i for i, p in graph.packages.items() if p["name"].startswith("resocks5-")}
-            if not sdk:
-                raise MappingError("missing mapping: SDK отсутствует в графе")
-            seed(sdk, path)
+        elif path == ".github/actions/setup-local-sdk/action.yml":
+            old, new = blobs(path)
+            if new:
+                raise MappingError("missing mapping: " + path)
+            add("fast", path)
         elif path in ("scripts/testing/ci_planner.py", "scripts/testing/test_ci_planner.py", "scripts/testing/test_ci_integration.py", "scripts/testing/selftest.sh", "scripts/testing/test-affected.sh", "scripts/check-line-limit.sh", "scripts/check-dir-entries.sh", "scripts/code-files.sh", ".githooks/check-private-paths.sh", ".githooks/pre-push"):
             add("fast", path)
         elif path in ("scripts/testing/real-tor-channel.sh", "scripts/testing/real-tor-mutations.sh"):
@@ -616,6 +616,8 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
                 add("installer-windows", path)
         elif path in LICENSE_DOCS:
             add("fast", path)
+        elif path in ("scripts/license/check_vendor_paths.py", "scripts/license/test_vendor_paths.py"):
+            add("vendor-notices", path)
         elif path.startswith("scripts/license/") or path.startswith(".github/release/license/"):
             add("license-offline", path)
             if license_policy:

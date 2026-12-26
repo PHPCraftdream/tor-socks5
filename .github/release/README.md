@@ -39,6 +39,33 @@ CI. It supports only the exact crates.io source in the current lockfile and
 rejects Git, alternate-registry, and other external sources. Local path crates
 are retained in `project.tar`.
 
+## Release provenance and CI contract
+
+Every release artifact — 28 in total: per target the binary archive, its
+`.sha256`, the `-source.tar.gz` companion and the companion `.sha256` — is
+attested with **keyless GitHub provenance** produced by the release workflow's
+OIDC identity. Verify a downloaded file against the repository, the signing
+workflow and the tag ref:
+
+```bash
+gh attestation verify tor-socks5-v1.2.3-x86_64-unknown-linux-musl.tar.gz \
+  --repo PHPCraftdream/tor-socks5 \
+  --signer-workflow PHPCraftdream/tor-socks5/.github/workflows/release.yml \
+  --source-ref refs/tags/v1.2.3
+```
+
+The release installers verify the **SHA256 checksum only**; they do not check
+attestations. The installers' latest-stable selection also does not consider
+`main` builds or prereleases.
+
+The tag must exactly equal `v` + `[package].version` of
+`apps/socks5-proxy/Cargo.toml`, including any prerelease suffix. A tag build is
+run only after a full sprint run (`mode=sprint-full`) of the reusable CI
+workflow for the tagged commit; an affected-mode run does not substitute for
+it. Both musl targets are built with the pinned Rust **1.100.0** toolchain
+(identity verified before the build, including the Alpine smoke check of the
+static binary); non-musl targets use the stable toolchain.
+
 ## CI real-Cargo smoke hook
 
 Run this in a clean CI checkout with Rust/Cargo installed. It packages GNU and

@@ -27,7 +27,9 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # id обязателен: job.outputs ссылаются на steps.tag.outputs.*.
       - name: Validate tag format
         id: tag
@@ -36,11 +38,11 @@ jobs:
         run: |
           set -euo pipefail
           # stdout вида tag=... / prerelease=... идёт в $GITHUB_OUTPUT.
-          bash .github/release/validate-tag.sh "$GH_REF_NAME" > "$GITHUB_OUTPUT"
+          bash .github/release/validate-tag.sh "$GH_REF_NAME" apps/socks5-proxy/Cargo.toml > "$GITHUB_OUTPUT"
 
   build:
     name: Build (${{ matrix.target }})
-    needs: [validate]
+    needs: [validate, full-ci]
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -72,17 +74,19 @@ jobs:
     env:
       GH_REF_NAME: ${{ needs.validate.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - uses: ./.github/actions/setup-local-sdk
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
         with:
+          toolchain: ${{ matrix.musl && '1.100.0' || 'stable' }}
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.target }}
 
@@ -90,8 +94,20 @@ jobs:
         if: matrix.musl == true
         run: sudo apt-get update && sudo apt-get install --yes musl-tools
 
+      - name: Pinned musl toolchain (identity before build)
+        if: matrix.musl == true
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash .github/release/require-reviewed-toolchain.sh ${{ matrix.target }}
+
       - name: Build
         run: cargo build --locked --release -p socks5-proxy --target ${{ matrix.target }}
+
+      - name: Static ELF guard (musl)
+        if: matrix.musl == true
+        shell: bash
+        run: bash .github/release/check-static-elf.sh target/${{ matrix.target }}/release/socks5-proxy
 
       - name: Alpine smoke (musl)
         if: matrix.musl == true
@@ -146,7 +162,7 @@ jobs:
           python .github/release/source_companion.py package --repo-root . --vendor-root "$VENDOR_ROOT" --artifacts-dir . --tag "$GH_REF_NAME" --commit "$SOURCE_COMMIT" --target "$SOURCE_TARGET"
           python .github/release/source_companion.py verify --repo-root . --artifacts-dir . --tag "$GH_REF_NAME" --commit "$SOURCE_COMMIT" --target "$SOURCE_TARGET" --installed-native
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: tor-socks5-${{ matrix.target }}
           path: |
@@ -158,29 +174,46 @@ jobs:
             tor-socks5-${{ needs.validate.outputs.tag }}-${{ matrix.target }}-source.tar.gz.sha256
           if-no-files-found: error
 
+  full-ci:
+    name: Full CI
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
   release:
     name: Publish GitHub Release
     needs: [validate, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       TAG: ${{ needs.validate.outputs.tag }}
       PRERELEASE: ${{ needs.validate.outputs.prerelease }}
       REMOTE_REPO: ${{ github.repository }}
       SOURCE_COMMIT: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          pattern: tor-socks5-*
           path: artifacts
           merge-multiple: true
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: artifacts/tor-socks5-*
+          create-storage-record: false
 
       - name: Publish (draft -> release)
         env:
