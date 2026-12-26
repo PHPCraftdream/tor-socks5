@@ -162,6 +162,7 @@ fn user_error(error: RegistryError) -> &'static str {
         RegistryError::NotFound(_) => "User not found",
         RegistryError::EmptyPassword => "Password must not be empty",
         RegistryError::PasswordTooLong(_) => "Password too long",
+        RegistryError::InvalidName => "Invalid user name",
         RegistryError::InvalidHop
         | RegistryError::InvalidEndpoint
         | RegistryError::InvalidPool(_) => "Invalid arguments",

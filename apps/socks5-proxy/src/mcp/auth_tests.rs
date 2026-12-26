@@ -2,12 +2,8 @@
 //! Fixed keys, clock and nonces are test-only; each fixture owns a fresh store.
 
 use super::*;
-use mcp_jack::client::{
-    sign_request, EncryptingTransport, HttpRequest, HttpResponse, InMemorySigner, SigningTransport,
-    Transport, TransportError,
-};
+use mcp_jack::client::{sign_request, InMemorySigner, Signer};
 use mcp_jack::encoding::encode_b64url;
-use mcp_jack::encryption::Encryption;
 use mcp_jack::server::http::HandlerBuilder;
 use mcp_jack::server::native::{Native, NativeOptions};
 use mcp_jack::server::state::{MemoryState, RegistryEntry, StateStore};
@@ -37,26 +33,6 @@ fn signed_fixture_with(
     config_path: std::path::PathBuf,
     audit: Arc<manage::Audit>,
 ) -> (Service<Body>, InMemorySigner) {
-    let (signed, signer, _) = fixture_with(admin, Encryption::Off, config_path, audit);
-    (signed, signer)
-}
-
-/// Same fixture with the `enc1` server layer enabled; the third element is the
-/// public key the encrypted client must pin (`ServerSigningKey::from_seed`).
-fn encrypted_fixture(
-    admin: bool,
-    config_path: std::path::PathBuf,
-    audit: Arc<manage::Audit>,
-) -> (Service<Body>, InMemorySigner, [u8; 32]) {
-    fixture_with(admin, Encryption::Required, config_path, audit)
-}
-
-fn fixture_with(
-    admin: bool,
-    encryption: Encryption,
-    config_path: std::path::PathBuf,
-    audit: Arc<manage::Audit>,
-) -> (Service<Body>, InMemorySigner, [u8; 32]) {
     let signer = InMemorySigner::from_seed(&[1; 32]).unwrap();
     let registry = MemoryState::new();
     registry
@@ -76,11 +52,11 @@ fn fixture_with(
         .native_tools(Some(Arc::new(Native::new(NativeOptions::default()))))
         .try_build()
         .unwrap();
-    let server = ServerSigningKey::from_seed(&[2; 32]).unwrap();
-    let server_key = *server.verifying_key().as_bytes();
-    let layer = HandlerBuilder::new(Arc::new(verifier), server)
-        .encryption(encryption)
-        .build();
+    let layer = HandlerBuilder::new(
+        Arc::new(verifier),
+        ServerSigningKey::from_seed(&[2; 32]).unwrap(),
+    )
+    .build();
     let (_, status) = watch::channel(ServerStatus::Starting);
     let tools = tools::Tools::new(
         Config::default(),

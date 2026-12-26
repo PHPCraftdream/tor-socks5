@@ -362,6 +362,14 @@ mod tests {
     #[test]
     fn threshold_write_round_trips_and_invalid_write_is_byte_unchanged() {
         let (_dir, path) = setup();
+        // Sparse hand-written fixture: only one threshold set, no comment or
+        // defaults to lean on, so the assertions below prove the writer adds
+        // only the edited key and neither expands defaults nor renames text.
+        std::fs::write(
+            Config::bridges_path(&path),
+            "## Bridge pool fixture\nmin_alive: 8\n",
+        )
+        .unwrap();
         set(&path, "bridges.max_circuit_fails", json!(9)).unwrap();
         set(&path, "bridges.transport", json!("webtunnel")).unwrap();
         let cfg = Config::load_with_override(Some(&path))
@@ -369,10 +377,13 @@ mod tests {
             .into_config();
         assert_eq!(cfg.bridges.max_circuit_fails, 9);
         assert_eq!(cfg.bridges.transport, "webtunnel");
-        // Omitted defaults stay out of the sibling file (comment/omit writer).
+        assert_eq!(cfg.bridges.min_alive, 8);
+        // Omitted defaults stay out of the sibling file (comment/omit writer);
+        // the sparse fixture's hand-written header is preserved verbatim.
         let text = std::fs::read_to_string(Config::bridges_path(&path)).unwrap();
         assert!(!text.contains("fail_window_mins"));
-        assert!(text.contains("## Bridge pool"));
+        assert!(text.contains("## Bridge pool fixture\n"));
+        assert!(text.contains("min_alive: 8\n"));
 
         let before = std::fs::read(Config::bridges_path(&path)).unwrap();
         assert!(set(&path, "bridges.max_circuit_fails", json!(0)).is_err());

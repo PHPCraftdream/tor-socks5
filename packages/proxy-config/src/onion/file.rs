@@ -305,11 +305,13 @@ fn omitted_default(key: &str, value: &ktav::Value) -> bool {
 /// parse, so a text where the duplication landed badly is refused rather
 /// than written.
 fn append_entry(text: &str, index: usize, value: &ktav::Value) -> Result<String, UpdateError> {
-    let unsupported = || UpdateError::Unsupported;
     let last = index - 1;
     let cut = remove_value_segments(text, &child(&["services"], &last.to_string()))
-        .map_err(unsupported)?;
-    let removed = text.len().checked_sub(cut.len()).ok_or_else(unsupported)?;
+        .map_err(|_| UpdateError::Unsupported)?;
+    let removed = text
+        .len()
+        .checked_sub(cut.len())
+        .ok_or(UpdateError::Unsupported)?;
     let prefix = text
         .bytes()
         .zip(cut.bytes())
@@ -321,7 +323,7 @@ fn append_entry(text: &str, index: usize, value: &ktav::Value) -> Result<String,
         .map_or(0, |i| i + 1);
     let end = start + removed;
     if !text.is_char_boundary(end) || text.get(end..) != cut.get(start..) {
-        return Err(unsupported());
+        return Err(UpdateError::Unsupported);
     }
     let segment = &text[start..end];
     let duplicated = format!("{}{segment}{segment}{}", &text[..start], &text[end..]);
@@ -330,7 +332,7 @@ fn append_entry(text: &str, index: usize, value: &ktav::Value) -> Result<String,
         &child(&["services"], &index.to_string()),
         value,
     )
-    .map_err(unsupported)
+    .map_err(|_| UpdateError::Unsupported)
 }
 
 fn child<P: AsRef<str>>(path: &[P], key: &str) -> Vec<String> {

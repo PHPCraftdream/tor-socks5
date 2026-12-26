@@ -86,6 +86,85 @@ fn add_rejects_an_overlong_password() {
     assert!(registry.load().unwrap().users.is_empty());
 }
 
+/// Regression: invalid names must surface as the typed
+/// [`RegistryError::InvalidName`] — not as [`RegistryError::Storage`] via
+/// the anyhow `From` conversion — at the registry's explicit validation
+/// boundary, without touching the network or the registry file, and the
+/// rejected bytes must stay unchanged (never echoed back in the error).
+#[test]
+fn invalid_names_map_to_invalid_name_without_storage_or_writes() {
+    let dir = Scratch::new("invalid-name");
+    let registry = dir.registry();
+    let empty = "";
+    let too_long = "x".repeat(256);
+    let control_byte = "ali\u{7}ce";
+    let colon = "ali:ce";
+    for name in [empty, too_long.as_str(), control_byte, colon] {
+        assert!(
+            matches!(
+                registry.ensure_absent(name),
+                Err(RegistryError::InvalidName)
+            ),
+            "ensure_absent({name:?})"
+        );
+        assert!(
+            matches!(
+                registry.ensure_present(name),
+                Err(RegistryError::InvalidName)
+            ),
+            "ensure_present({name:?})"
+        );
+        assert!(
+            matches!(
+                registry.add(new_user(name), "secret"),
+                Err(RegistryError::InvalidName)
+            ),
+            "add({name:?})"
+        );
+        assert!(
+            matches!(
+                registry.set_password(name, "secret"),
+                Err(RegistryError::InvalidName)
+            ),
+            "set_password({name:?})"
+        );
+        assert!(
+            matches!(registry.remove(name), Err(RegistryError::InvalidName)),
+            "remove({name:?})"
+        );
+        assert!(
+            matches!(
+                registry.remove_unless_last(name),
+                Err(RegistryError::InvalidName)
+            ),
+            "remove_unless_last({name:?})"
+        );
+        assert!(
+            matches!(
+                registry.set_onion(name, true),
+                Err(RegistryError::InvalidName)
+            ),
+            "set_onion({name:?})"
+        );
+        assert!(
+            matches!(
+                registry.set_allowed_clients(name, None),
+                Err(RegistryError::InvalidName)
+            ),
+            "set_allowed_clients({name:?})"
+        );
+    }
+    // The registry file was never created: validation rejects before any
+    // storage I/O.
+    assert!(!dir.0.join("t.users.ktav").exists());
+    // The typed error's message is the fixed static text: no raw input
+    // bytes are ever echoed back.
+    assert_eq!(
+        RegistryError::InvalidName.to_string(),
+        "invalid user name: must be 1-255 UTF-8 bytes with no colon or control characters"
+    );
+}
+
 #[test]
 fn init_account_gets_a_real_password_later() {
     let dir = Scratch::new("init");
@@ -157,7 +236,7 @@ fn name_bounds_follow_the_documented_convention() {
             "pw",
         )
         .unwrap_err();
-    assert!(err.to_string().contains("user name too long"), "{err}");
+    assert!(matches!(err, RegistryError::InvalidName), "{err}");
     let err = registry
         .add(
             NewUser {
@@ -167,7 +246,7 @@ fn name_bounds_follow_the_documented_convention() {
             "pw",
         )
         .unwrap_err();
-    assert!(err.to_string().contains("colon"), "{err}");
+    assert!(matches!(err, RegistryError::InvalidName), "{err}");
     let err = registry
         .add(
             NewUser {
@@ -177,7 +256,7 @@ fn name_bounds_follow_the_documented_convention() {
             "pw",
         )
         .unwrap_err();
-    assert!(err.to_string().contains("control"), "{err}");
+    assert!(matches!(err, RegistryError::InvalidName), "{err}");
 }
 
 #[test]

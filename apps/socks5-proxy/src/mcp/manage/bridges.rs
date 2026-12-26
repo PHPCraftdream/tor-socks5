@@ -336,7 +336,7 @@ mod tests {
         );
         seeded.write_bridges(&path).unwrap();
         let listed = run(&path, super::super::Action::BridgeList, json!({})).unwrap();
-        let count = listed["configured_count"].as_u64().unwrap();
+        let count: usize = serde_json::from_value(listed["configured_count"].clone()).unwrap();
         assert_eq!(listed["ids"].as_array().unwrap().len(), count);
         let id = listed["ids"][0].as_str().unwrap().to_string();
         run(&path, super::super::Action::BridgeRemove, json!({"id": id})).unwrap();

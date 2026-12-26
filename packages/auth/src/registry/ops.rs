@@ -36,6 +36,11 @@ pub enum RegistryError {
     /// The account does not exist.
     #[error("user \"{0}\" does not exist")]
     NotFound(String),
+    /// The user name failed validation (empty, over 255 bytes, or
+    /// containing a colon or control character). Deliberately payload-free:
+    /// the rejected name is never echoed back.
+    #[error("invalid user name: must be 1-255 UTF-8 bytes with no colon or control characters")]
+    InvalidName,
     /// An empty password was given.
     #[error("password must not be empty")]
     EmptyPassword,
@@ -179,7 +184,7 @@ impl Registry {
 
     /// Fail with [`RegistryError::AlreadyExists`] when `name` is taken.
     pub fn ensure_absent(&self, name: &str) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         match self.load()?.find(name) {
             Some(_) => Err(RegistryError::AlreadyExists(name.to_string())),
             None => Ok(()),
@@ -188,7 +193,7 @@ impl Registry {
 
     /// Fail with [`RegistryError::NotFound`] when `name` is unknown.
     pub fn ensure_present(&self, name: &str) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         match self.load()?.find(name) {
             Some(_) => Ok(()),
             None => Err(RegistryError::NotFound(name.to_string())),
@@ -216,11 +221,16 @@ impl Registry {
     }
 
     /// One transaction on the named account.
+    ///
+    /// `name` is validated before the lock is taken so an invalid name
+    /// reports [`RegistryError::InvalidName`] instead of routing through
+    /// the lock, file I/O, or a misleading `NotFound`.
     fn with_user<T>(
         &self,
         name: &str,
         change: impl FnOnce(&mut User) -> T,
     ) -> Result<T, RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         self.transact(|users| {
             let user = users
                 .find_mut(name)
@@ -252,7 +262,7 @@ impl Registry {
     /// Create an account with the given password. The password is hashed
     /// (Argon2id) before the lock is taken.
     pub fn add(&self, new: NewUser, password: &str) -> Result<(), RegistryError> {
-        validate_name(&new.name)?;
+        validate_name(&new.name).map_err(|_| RegistryError::InvalidName)?;
         Self::password(password)?;
         let hash = compute_hash(password)?;
         self.insert(new.into_user(hash))
@@ -262,7 +272,7 @@ impl Registry {
     /// the first non-empty one presented at login is adopted and persisted
     /// as the real hash.
     pub fn add_init(&self, new: NewUser) -> Result<(), RegistryError> {
-        validate_name(&new.name)?;
+        validate_name(&new.name).map_err(|_| RegistryError::InvalidName)?;
         self.insert(new.into_user(INIT_SENTINEL.to_string()))
     }
 
@@ -270,6 +280,7 @@ impl Registry {
     /// The count and removal are one locked transaction, preventing a remote
     /// mutation from switching startup into anonymous mode.
     pub fn remove_unless_last(&self, name: &str) -> Result<(), RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         self.transact(|users| {
             if !users.users.iter().any(|user| user.name == name) {
                 return Err(RegistryError::NotFound(name.to_string()));
@@ -284,6 +295,7 @@ impl Registry {
 
     /// Remove an account.
     pub fn remove(&self, name: &str) -> Result<(), RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         self.transact(|users| {
             let before = users.users.len();
             users.users.retain(|user| user.name != name);
@@ -301,7 +313,7 @@ impl Registry {
     /// transaction just published, and would wrongly reject the
     /// legitimate case of rotating a password to the same value.
     pub fn set_password(&self, name: &str, password: &str) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         Self::password(password)?;
         let new_hash = compute_hash(password)?;
         self.with_user(name, |user| user.hash = new_hash)
@@ -319,7 +331,7 @@ impl Registry {
         setting: Option<PoolOverride>,
         check: impl FnOnce(&UsersConfig) -> anyhow::Result<()>,
     ) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         self.transact(|users| {
             let user = users
                 .find_mut(name)
@@ -363,7 +375,7 @@ impl Registry {
         enabled: bool,
         check: impl FnOnce(&UsersConfig) -> anyhow::Result<()>,
     ) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         self.transact(|users| {
             let user = users
                 .find_mut(name)

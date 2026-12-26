@@ -96,6 +96,41 @@ fn validate_setting(key: &str, v: &Value) -> Result<(), &'static str> {
         {
             Ok(())
         }
+        // Soft-failover knobs tune when the watchdog signals a guard failure,
+        // which influences arti's later guard selection among the configured
+        // bridges; they add no endpoints.
+        "watchdog.failover_min_circuit_fails"
+            if v.as_u64().is_some_and(|n| (1..=20).contains(&n)) =>
+        {
+            Ok(())
+        }
+        "watchdog.failover_min_circuit_fails" => {
+            Err("watchdog.failover_min_circuit_fails must be 1-20")
+        }
+        "watchdog.failover_min_margin" if v.as_u64().is_some_and(|n| (1..=10).contains(&n)) => {
+            Ok(())
+        }
+        "watchdog.failover_min_margin" => Err("watchdog.failover_min_margin must be 1-10"),
+        "watchdog.failover_signal_cooldown_secs"
+            if v.as_u64().is_some_and(|n| (10..=86400).contains(&n)) =>
+        {
+            Ok(())
+        }
+        "watchdog.failover_signal_cooldown_secs" => {
+            Err("watchdog.failover_signal_cooldown_secs must be 10-86400")
+        }
+        // Warm-pool tuning only scales background channel warming; the
+        // feature itself stays disabled remotely (`warm_pool.enabled` is
+        // false-only above), so these knobs are inert until an operator
+        // enables it locally. Both are bounded to keep resource use sane.
+        "warm_pool.pool_size" if v.as_u64().is_some_and(|n| (1..=16).contains(&n)) => Ok(()),
+        "warm_pool.pool_size" => Err("warm_pool.pool_size must be 1-16"),
+        "warm_pool.refresh_interval_secs"
+            if v.as_u64().is_some_and(|n| (10..=3600).contains(&n)) =>
+        {
+            Ok(())
+        }
+        "warm_pool.refresh_interval_secs" => Err("warm_pool.refresh_interval_secs must be 10-3600"),
         _ => Err("Setting or value is not allowlisted"),
     }
 }
@@ -206,6 +241,28 @@ mod tests {
         assert!(validate_setting("watchdog.rebuild_cooldown_secs", &json!(86400)).is_ok());
         assert!(validate_setting("watchdog.rebuild_cooldown_secs", &json!(9)).is_err());
         assert!(validate_setting("watchdog.enabled", &json!(false)).is_err());
+        assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!(1)).is_ok());
+        assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!(20)).is_ok());
+        assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!(0)).is_err());
+        assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!(21)).is_err());
+        assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!("3")).is_err());
+        assert!(validate_setting("watchdog.failover_min_margin", &json!(1)).is_ok());
+        assert!(validate_setting("watchdog.failover_min_margin", &json!(10)).is_ok());
+        assert!(validate_setting("watchdog.failover_min_margin", &json!(0)).is_err());
+        assert!(validate_setting("watchdog.failover_min_margin", &json!(11)).is_err());
+        assert!(validate_setting("watchdog.failover_signal_cooldown_secs", &json!(10)).is_ok());
+        assert!(validate_setting("watchdog.failover_signal_cooldown_secs", &json!(86400)).is_ok());
+        assert!(validate_setting("watchdog.failover_signal_cooldown_secs", &json!(9)).is_err());
+        assert!(validate_setting("watchdog.failover_signal_cooldown_secs", &json!(86401)).is_err());
+        assert!(validate_setting("warm_pool.pool_size", &json!(1)).is_ok());
+        assert!(validate_setting("warm_pool.pool_size", &json!(16)).is_ok());
+        assert!(validate_setting("warm_pool.pool_size", &json!(0)).is_err());
+        assert!(validate_setting("warm_pool.pool_size", &json!(17)).is_err());
+        assert!(validate_setting("warm_pool.refresh_interval_secs", &json!(10)).is_ok());
+        assert!(validate_setting("warm_pool.refresh_interval_secs", &json!(3600)).is_ok());
+        assert!(validate_setting("warm_pool.refresh_interval_secs", &json!(9)).is_err());
+        assert!(validate_setting("warm_pool.refresh_interval_secs", &json!(3601)).is_err());
+        assert!(validate_setting("warm_pool.enabled", &json!(true)).is_err());
     }
     #[test]
     fn file_backed_actions_apply_and_invalid_attempt_leaves_file_unchanged() {
@@ -302,6 +359,61 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&path).expect("read after"), before);
+        // The permitted value must actually go through end-to-end and land
+        // as the exact `true -> false` transition in the typed config.
+        std::fs::write(&path, "dns_server.disable_builtin_providers: true\n")
+            .expect("seed enabled=true");
+        run(
+            &path,
+            Action::ConfigSet,
+            json!({"key":"dns_server.disable_builtin_providers","value":false}),
+        )
+        .expect("permitted false write");
+        let cfg = Config::load_with_override(Some(&path))
+            .expect("typed re-read")
+            .into_config();
+        assert!(!cfg.dns_server.disable_builtin_providers);
+        // Bounded watchdog-failover and warm-pool tuning writes also go
+        // through end-to-end (the warmer itself stays off remotely).
+        run(
+            &path,
+            Action::ConfigSet,
+            json!({"key":"watchdog.failover_min_circuit_fails","value":5}),
+        )
+        .expect("failover threshold write");
+        run(
+            &path,
+            Action::ConfigSet,
+            json!({"key":"watchdog.failover_min_margin","value":3}),
+        )
+        .expect("failover margin write");
+        run(
+            &path,
+            Action::ConfigSet,
+            json!({"key":"watchdog.failover_signal_cooldown_secs","value":900}),
+        )
+        .expect("failover cooldown write");
+        run(
+            &path,
+            Action::ConfigSet,
+            json!({"key":"warm_pool.pool_size","value":4}),
+        )
+        .expect("warm pool size write");
+        run(
+            &path,
+            Action::ConfigSet,
+            json!({"key":"warm_pool.refresh_interval_secs","value":120}),
+        )
+        .expect("warm pool refresh write");
+        let cfg = Config::load_with_override(Some(&path))
+            .expect("typed re-read")
+            .into_config();
+        assert_eq!(cfg.watchdog.failover_min_circuit_fails, 5);
+        assert_eq!(cfg.watchdog.failover_min_margin, 3);
+        assert_eq!(cfg.watchdog.failover_signal_cooldown_secs, 900);
+        assert_eq!(cfg.warm_pool.pool_size, 4);
+        assert_eq!(cfg.warm_pool.refresh_interval_secs, 120);
+        assert!(!cfg.warm_pool.enabled);
         run(
             &path,
             Action::ConfigSet,

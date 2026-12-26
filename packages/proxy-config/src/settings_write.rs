@@ -27,6 +27,8 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
                 | "dns.system_fallback"
                 | "tor.circuit_hops"
                 | "warm_pool.enabled"
+                | "warm_pool.pool_size"
+                | "warm_pool.refresh_interval_secs"
                 | "log.default"
                 | "log.ansi"
                 | "dns_server.overrides"
@@ -37,6 +39,9 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
                 | "watchdog.check_interval_secs"
                 | "watchdog.stale_after_secs"
                 | "watchdog.rebuild_cooldown_secs"
+                | "watchdog.failover_min_circuit_fails"
+                | "watchdog.failover_min_margin"
+                | "watchdog.failover_signal_cooldown_secs"
                 | "mcp.enabled"
         ),
         "unsupported setting"

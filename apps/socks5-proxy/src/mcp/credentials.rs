@@ -489,7 +489,7 @@ mod tests {
             .lookup_invite(&invite_id(&code)?)
             .context("no invite")?
             .is_used());
-        assert!(dir.join(AUDIT).metadata()?.len() > 0);
+        assert!(!std::fs::read(dir.join(AUDIT))?.is_empty());
         let replay = service()?.oneshot(req).await.unwrap();
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
         let bytes = replay.into_body().collect().await.unwrap().to_bytes();

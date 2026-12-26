@@ -82,8 +82,12 @@ pub(super) fn run(
                 validate_prospective(&prospective, path)?;
                 Ok(())
             })
-            .map_err(|_| {
-                "Unable to add onion service; check service fields and cross-service settings"
+            .map_err(|err| {
+                if err.downcast_ref::<ProspectiveStartupError>().is_some() {
+                    PROSPECTIVE_STARTUP_MSG
+                } else {
+                    "Unable to add onion service; check service fields and cross-service settings"
+                }
             })?;
             Ok(json!({"restart_required": true}))
         }
@@ -118,7 +122,10 @@ pub(super) fn run(
                 None
             };
             Config::update_onion_services(path, |services| {
-                let service = services.iter_mut().find(|s| s.nickname == nickname).ok_or_else(|| anyhow::anyhow!("not found"))?;
+                let service = services
+                    .iter_mut()
+                    .find(|s| s.nickname == nickname)
+                    .ok_or_else(|| anyhow::anyhow!("not found"))?;
                 // Enabling an existing legacy/configured target must not bypass
                 // loopback validation. A supplied ports patch replaces it first.
                 // Disabling a misconfigured service must stay possible: only
@@ -138,16 +145,34 @@ pub(super) fn run(
                     validate_active_collision(effective_ports, &forbidden)
                         .map_err(anyhow::Error::msg)?;
                 }
-                if let Some(value) = enabled { service.enabled = value; }
-                if let Some(value) = ports { service.ports = value; }
-                if let Some(value) = hops { service.circuit_hops = value; }
-                if let Some(value) = group { service.bridge_group = value; }
-                if let Some(value) = bridges { service.bridges = value; }
+                if let Some(value) = enabled {
+                    service.enabled = value;
+                }
+                if let Some(value) = ports {
+                    service.ports = value;
+                }
+                if let Some(value) = hops {
+                    service.circuit_hops = value;
+                }
+                if let Some(value) = group {
+                    service.bridge_group = value;
+                }
+                if let Some(value) = bridges {
+                    service.bridges = value;
+                }
                 let mut prospective = main_cfg.clone();
                 prospective.onion_services = services.clone();
                 validate_prospective(&prospective, path)?;
                 Ok(())
-            }).map_err(|_| "Unable to change onion service; replace non-loopback ports before enabling and check cross-service settings")?;
+            })
+            .map_err(|err| {
+                if err.downcast_ref::<ProspectiveStartupError>().is_some() {
+                    PROSPECTIVE_STARTUP_MSG
+                } else {
+                    "Unable to change onion service; replace non-loopback ports before enabling \
+                     and check cross-service settings"
+                }
+            })?;
             Ok(json!({"restart_required": true}))
         }
         _ => Err("Unsupported action"),
@@ -166,13 +191,34 @@ fn main_snapshot(path: &Path) -> Result<Config, &'static str> {
     loaded.ok_or("Unable to read MCP config")
 }
 
+/// Safe static message surfaced when a prospective change would leave the
+/// server unable to start; raw validator details are never shown to MCP
+/// callers.
+const PROSPECTIVE_STARTUP_MSG: &str =
+    "Change would leave the server unable to start; check service and global settings";
+
+/// Typed sentinel so the outer maps can recognize the prospective-startup
+/// rejection by downcast and re-emit [`PROSPECTIVE_STARTUP_MSG`] instead of a
+/// generic failure message, without leaking any validator internals.
+#[derive(Debug)]
+struct ProspectiveStartupError;
+
+impl std::fmt::Display for ProspectiveStartupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PROSPECTIVE_STARTUP_MSG)
+    }
+}
+
+impl std::error::Error for ProspectiveStartupError {}
+
 /// Reject a prospective whole configuration the server would refuse to start
 /// with (for example global `pre_proxies` combined with an enabled onion
 /// service) before the change is written. Raw validator details are not
 /// surfaced to MCP callers.
-fn validate_prospective(cfg: &Config, path: &Path) -> Result<(), &'static str> {
-    let users = UsersConfig::load(&UsersConfig::resolve_path(path))
-        .map_err(|_| "Unable to read the users file; refusing to change onion services")?;
+fn validate_prospective(cfg: &Config, path: &Path) -> Result<(), anyhow::Error> {
+    let users = UsersConfig::load(&UsersConfig::resolve_path(path)).map_err(|_| {
+        anyhow::Error::msg("Unable to read the users file; refusing to change onion services")
+    })?;
     validate_startup_config(
         cfg,
         &users,
@@ -180,7 +226,7 @@ fn validate_prospective(cfg: &Config, path: &Path) -> Result<(), &'static str> {
         cfg.upstream.enabled,
         &PtBinary::Environment,
     )
-    .map_err(|_| "Change would leave the server unable to start; check service and global settings")
+    .map_err(|_| anyhow::Error::new(ProspectiveStartupError))
 }
 
 fn exact(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'static str> {
@@ -377,7 +423,7 @@ mod tests {
             json!({"nickname":"web", "ports":["80=127.0.0.1:8080"]}),
         )
         .unwrap_err();
-        assert!(err.contains("unable to start"), "{err}");
+        assert_eq!(err, PROSPECTIVE_STARTUP_MSG, "{err}");
         assert_eq!(
             std::fs::read(Config::onion_path(&path)).unwrap(),
             b"services: []\n"
@@ -405,7 +451,7 @@ mod tests {
             json!({"nickname":"off", "enabled":true}),
         )
         .unwrap_err();
-        assert!(err.contains("unable to start"), "{err}");
+        assert_eq!(err, PROSPECTIVE_STARTUP_MSG, "{err}");
         assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
     }
     #[test]

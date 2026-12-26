@@ -121,9 +121,32 @@ User mutations (`user_add`, `user_remove`, `user_set_*`) are persisted and take 
 - `tor.circuit_hops` — integer 2–3; `tor.guard_spread` — integer 1, 2 or 3
 - `warm_pool.enabled` — only `false` (enabling stays local-only)
 - `log.default` — `info`, `warn` or `error`; `log.ansi` — boolean; `log.output` — only `stderr` or `stdout`. `file` is refused: it would redirect (and silently truncate or rotate) logs into an operator-controlled path
-- `watchdog.check_interval_secs` — integer 5–3600; `watchdog.stale_after_secs` — integer 10–86400; `watchdog.rebuild_cooldown_secs` — integer 10–86400
+- `watchdog.check_interval_secs` — integer 5–3600; `watchdog.stale_after_secs` — integer 10–86400; `watchdog.rebuild_cooldown_secs` — integer 10–86400; `watchdog.failover_min_circuit_fails` — integer 1–20; `watchdog.failover_min_margin` — integer 1–10; `watchdog.failover_signal_cooldown_secs` — integer 10–86400. The failover knobs tune when the watchdog signals a guard failure, which influences later guard selection among the configured bridges; they add no endpoints. `warm_pool.pool_size` — integer 1–16; `warm_pool.refresh_interval_secs` — integer 10–3600; these scale background channel warming only — `warm_pool.enabled` stays false-only, so the knobs are inert until the operator enables warming locally
 
-Excluded keys and why: `dns_server.listen` (a bind address; enabling the DNS server or changing its bind is a network-exposure decision — any listener, and port 53 in particular, needs a privileged port and widens the network surface — left to the operator), `dns_server.custom_doh_providers` (caller-authored network endpoints — each entry carries an IP, hostname and path and would route DNS queries off-machine), `dns_server.client_access`, `dns_server.overrides` (use `dns_overrides_set` instead), all `mcp.*` fields (protected MCP settings — bind address, encryption, audience, directory, admin credentials — are local-only), authentication and file paths (`auth.*`, the users file and `log.file`/`log.output: file`, which point writes and credential material at operator-chosen paths), upstream and global pre/post proxy pools (`upstream.*`, `pre_proxies`, `post_proxies` — remote routing changes), the Windows security ACL and any other security setting beyond `security.block_onion`, and any watchdog or warm-pool tuning key outside the bounds listed above. Every key not listed is refused with `Setting or value is not allowlisted`.
+Excluded `config_set` keys, each with the reason it stays local-only:
+
+- `listen` — the SOCKS5 bind addresses themselves; changing where the proxy listens is a network-exposure decision for the operator
+- `mcp.enabled` — writable only as `false` through `mcp_settings_set`; enabling MCP or editing it under `config_set` requires a local config edit (also see the tool table above)
+- `mcp.listen` — a bind address; any listener change widens the network surface and needs a privileged-port and exposure review
+- `mcp.allow_non_loopback` — relaxing it would expose the management interface beyond loopback
+- `mcp.encryption` — disabling it would silently downgrade management-channel security
+- `mcp.audience` — changes who client tokens are accepted for, i.e. re-scopes the management surface
+- `mcp.directory` — relocates server seeds, state, nonces and the audit log to a caller-chosen path
+- `auth.enabled` — auth policy is local-only; this switch is an Android-side affordance, not a desktop remote kill switch
+- `auth.users_file` — points credential material and authentication at an operator-chosen path
+- `log.targets` — per-target log levels (e.g. `log.targets.<crate>: debug`); raising a crate to debug can emit secret-bearing diagnostics that stream straight to the caller-visible log, so tuning stays local
+- `upstream.enabled`, `upstream.address`, `upstream.username`, `upstream.password` — changes where all egress is routed and embeds upstream proxy credentials, which must never be accepted from the remote side
+- `pre_proxies`, `post_proxies` — remote routing changes for client and egress traffic
+- `security.client_access.allowed_clients` — decides which client IPs may connect to the SOCKS5 listener; an access-control widening stays local
+- `log.file` — points log writes (and any secrets they contain) at an operator-chosen path; relatedly, `log.output: file` is refused for the same reason
+- `dns_server.listen` — a bind address; enabling the DNS server or changing its bind is a network-exposure decision — a listener on a privileged port (port 53 in particular) needs elevated rights and widens the network surface
+- `dns_server.custom_doh_providers` — caller-authored network endpoints: each entry carries an IP, hostname and path and would route DNS queries off-machine
+- `dns_server.client_access.allowed_clients` — decides which client IPs may query the local DNS listener; an access-control widening stays local
+- `dns_server.overrides` — writable only through `dns_overrides_set`, which validates the whole mask set at once (also see the tool table above)
+- `services[].address`, `services[].key` — onion-service identity material (the `.key` is the service's secret key; the onion file itself is documented as private): publishing or moving identities is a local decision
+- `watchdog.enabled` — remotely turning off the stale-channel watchdog would remove the self-healing rebuild path; it stays a local decision. Other `watchdog.*` and `warm_pool.*` keys beyond the bounds listed above are refused (each remaining field has an explicit bound check)
+
+In the sibling bridges file, raw bridge lines (`bridges.lines`) and per-source credential fields (`headers`, `cookies`, `allow_credentials_cross_origin`) are likewise never accepted remotely. Every key not listed anywhere in this section is refused with `Setting or value is not allowlisted`.
 
 `bridge_settings_set` writes into the sibling bridges file (`<config-stem>.bridges.ktav`), not the main configuration, and like the other mutation tools only takes effect after a restart; it does not trigger a bridge refresh or re-fetch, and no duplicate refresh occurs — any refresh still happens through the existing bridge-management path. Supported keys:
 
