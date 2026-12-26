@@ -43,6 +43,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   derived from actual UDP/TCP socket options) unless explicitly overridden.
   `onion` and its descendants return local NXDOMAIN before overrides, cache or
   statistics. No new onion questions are recorded; existing history is not purged.
+  `dns_server.history_enabled` and `dns_server.prefetch_enabled` default to `true`;
+  disabling history bypasses history-file access and collection and also disables
+  prefetch, without purging existing history. Disabling prefetch alone keeps
+  collection and statistics maintenance/publication but stops background refresh
+  exchanges. Neither setting disables foreground DNS resolution or the answer
+  cache, which may still store names and packets.
   Bounded HTTP/1.1 reuse requires the same live Tor client identity and DoH
   provider; the provider can link queries on a shared connection.
   The indexed cache keeps the same limits. Up to 16 additional foreground UDP/TCP
@@ -53,11 +59,11 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   absolute 30-second miss deadline produce SERVFAIL. Payload-free popularity
   publication is unchanged. Refresh skips entries with more than 60 seconds
   of TTL left. Between startup and two-hour scans, serial TTL-based revisits
-  track up to 4,096 targets, at least 60 seconds apart per target. Prefetch
-  reserves foreground capacity and never counts itself. No stale answers are
-  served. These behaviors require no new settings.
-  Statistics are sensitive local browsing metadata; protect the cache directory.
-  See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
+  track up to 4,096 targets, at least 60 seconds apart per target. No stale
+  answers are served. When enabled, prefetch reserves foreground capacity and
+  never counts itself. The history and prefetch settings are documented in the DNS
+  guide and shipped example. Statistics are sensitive local browsing metadata;
+  protect the cache directory. See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.
 - **Non-blocking logging** to stderr / stdout / file, configurable level and per-target filters.
 

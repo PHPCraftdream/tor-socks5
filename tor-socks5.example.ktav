@@ -90,6 +90,12 @@ warm_pool.refresh_interval_secs: 60
 ## Tor tunnel. Requires the Tor egress (incompatible with upstream.*);
 ## the cache lands in a .dns-cache file next to this config. Full
 ## manual: tor-socks5 help dns-server. To enable, uncomment:
+## dns_server.history_enabled and dns_server.prefetch_enabled default true.
+## History off bypasses history-file access/collection and implies prefetch off;
+## existing history files stay untouched (not purged). Prefetch off with history
+## on keeps collection and statistics maintenance/publication but disables
+## background refresh exchanges. Foreground DNS and answer caching are unaffected;
+## the answer cache may still store names/packets.
 ## dns_server.listen accepts a scalar/list and host1,host2:port shorthand,
 ## e.g. 127.0.0.1,[::1]:15353 (IPv6 must be bracketed). Expansion keeps
 ## the first occurrence of each address; writeback uses the expanded list.
@@ -101,6 +107,8 @@ warm_pool.refresh_interval_secs: 60
 ## dns_server.listen: [
 ##     127.0.0.1:15353
 ## ]
+## dns_server.history_enabled: true
+## dns_server.prefetch_enabled: true
 ## dns_server.disable_builtin_providers: false
 ## dns_server.custom_doh_providers: [
 ##     {

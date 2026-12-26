@@ -32,6 +32,109 @@ fn snapshot(cache: &DnsCache) -> Vec<Entry> {
 }
 
 #[test]
+fn disk_writer_batches_small_fields_without_changing_v1_bytes() {
+    let cache = DnsCache::new();
+    cache.insert_at(&q(), &answer(&q(), 60), epoch(), Instant::now());
+    let entries = snapshot(&cache);
+    let mut bytes = Vec::new();
+    let mut writes = 0;
+    disk::write_snapshot(
+        |chunk| {
+            writes += 1;
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        },
+        &entries,
+    )
+    .unwrap();
+    assert_eq!(bytes, disk::encode_fixture(&entries));
+    assert_eq!(writes, 1);
+}
+
+#[tokio::test]
+async fn unchanged_save_skips_publish_and_changed_entry_saves_other_path() {
+    let scratch = Scratch::new();
+    let cache = DnsCache::new();
+    let now = epoch();
+    let instant = Instant::now();
+    let mut original = answer(&q(), 60);
+    original.resolved_at = now;
+    cache.insert_at(&q(), &original, now, instant);
+    let path = scratch.file();
+    cache
+        .save_with_clock(&path, move || (now, instant))
+        .await
+        .unwrap();
+
+    // Overwrite the published file with a marker: an unchanged save must skip
+    // publication and leave the marker in place.
+    std::fs::write(&path, b"marker").unwrap();
+    cache
+        .save_with_clock(&path, move || (now, instant))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"marker");
+
+    let mut replacement = answer(&q(), 60);
+    replacement.resolved_at = now;
+    replacement.message.answers[0].data = RData::A(A::new(4, 3, 2, 1));
+    cache.insert_at(&q(), &replacement, now, instant);
+    for target in [path, scratch.0.join("other.bin")] {
+        cache
+            .save_with_clock(&target, move || (now, instant))
+            .await
+            .unwrap();
+        assert_eq!(
+            DnsCache::from_entries(disk::load(&target, now, instant))
+                .get_at(&q(), now, instant)
+                .unwrap()
+                .message
+                .answers[0]
+                .data,
+            RData::A(A::new(4, 3, 2, 1))
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_save_is_retried_without_losing_entries() {
+    let scratch = Scratch::new();
+    let cache = DnsCache::new();
+    let now = OffsetDateTime::now_utc();
+    let mut fresh = answer(&q(), 60);
+    fresh.resolved_at = now;
+    cache.insert_at(&q(), &fresh, now, Instant::now());
+    let path = scratch.0.join("cache.bin");
+    std::fs::create_dir(&path).unwrap();
+    assert!(cache.save(&path).await.is_err());
+    assert_eq!(cache.len(), 1);
+    std::fs::remove_dir(&path).unwrap();
+    cache.save(&path).await.unwrap();
+    assert_eq!(
+        disk::load(&path, OffsetDateTime::now_utc(), Instant::now()).len(),
+        1
+    );
+}
+
+#[test]
+fn unchanged_save_clock_gate_tolerates_sampling_noise_but_rejects_rollback() {
+    let wall = epoch();
+    let instant = Instant::now();
+    assert!(saved_clock_covers(
+        wall,
+        instant,
+        wall + time::Duration::milliseconds(1),
+        instant + Duration::from_millis(2),
+    ));
+    assert!(!saved_clock_covers(
+        wall,
+        instant,
+        wall - time::Duration::milliseconds(2),
+        instant + Duration::from_millis(2),
+    ));
+}
+
+#[test]
 fn restore_replaces_duplicate_deadlines_and_rejects_onion_frames() {
     let start = Instant::now();
     let cache = DnsCache::new();

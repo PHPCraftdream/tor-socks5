@@ -457,6 +457,10 @@ pub(super) async fn phase_dns(
     // joined by the same shutdown choreography; error exit is not fatal.
     let dns_listen = cfg.dns_server.listen.clone();
     let dns_client_access = crate::dns_wiring::dns_client_access(&cfg);
+    let dns_options = dns_server::server::DnsOptions {
+        history_enabled: cfg.dns_server.history_enabled,
+        prefetch_enabled: cfg.dns_server.prefetch_enabled,
+    };
     let producer_handle = tor.handle.clone();
     let dns_token = producer_token.clone();
     let (dns_ready_tx, mut dns_ready_rx) = match ctx.dns_startup_policy {
@@ -474,35 +478,19 @@ pub(super) async fn phase_dns(
             let handle = producer_handle.clone();
             async move { handle.tunnel().await }
         };
-        let result = match dns_ready_tx {
-            Some(ready) => {
-                dns_server::server::run_with_client_access_and_ready(
-                    &dns_listen,
-                    tunnel,
-                    cache,
-                    pool,
-                    overrides,
-                    cache_path,
-                    dns_token,
-                    dns_client_access,
-                    ready,
-                )
-                .await
-            }
-            None => {
-                dns_server::server::run_with_client_access(
-                    &dns_listen,
-                    tunnel,
-                    cache,
-                    pool,
-                    overrides,
-                    cache_path,
-                    dns_token,
-                    dns_client_access,
-                )
-                .await
-            }
-        };
+        let result = dns_server::server::run_with_client_access_and_options(
+            &dns_listen,
+            tunnel,
+            cache,
+            pool,
+            overrides,
+            cache_path,
+            dns_token,
+            dns_client_access,
+            dns_options,
+            dns_ready_tx,
+        )
+        .await;
         if let Err(error) = result {
             error!(%error, "dns server exited");
         }

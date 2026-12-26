@@ -24,6 +24,7 @@ mod tests;
 /// Maximum number of cached query tuples.
 pub const DNS_CACHE_CAP: usize = 4096;
 const MAX_PACKET: usize = 65_535;
+const SAVE_CLOCK_TOLERANCE: Duration = Duration::from_millis(1);
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
 type IndexKey = (OffsetDateTime, u64);
@@ -38,9 +39,15 @@ struct Entries {
     payload_bytes: usize,
     next_id: u64,
     ids: HashMap<Query, u64>,
+    generation: u64,
+    saved: Option<(std::path::PathBuf, u64, OffsetDateTime, Instant)>,
 }
 
 impl Entries {
+    fn mark_changed(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     fn len(&self) -> usize {
         self.entries.len()
     }
@@ -62,6 +69,7 @@ impl Entries {
         self.wall_expiry.remove(&(wall_deadline(&entry), id));
         self.mono_expiry.remove(&(mono_deadline(&entry), id));
         self.payload_bytes -= entry.packet.len();
+        self.mark_changed();
     }
 
     // Admission removes any prior key before checking pressure.
@@ -75,6 +83,7 @@ impl Entries {
             .insert((mono_deadline(&entry), id), key.clone());
         self.ids.insert(key.clone(), id);
         self.entries.insert(key, entry);
+        self.mark_changed();
     }
 
     fn expire(&mut self, now: OffsetDateTime, instant: Instant) {
@@ -130,6 +139,7 @@ impl Entries {
             entry.initial_age = age;
             entry.admitted = instant.max(entry.admitted);
             self.mono_expiry.insert((deadline, id), indexed);
+            self.generation = self.generation.wrapping_add(1);
         }
         Some(entry)
     }
@@ -177,6 +187,18 @@ fn record_ttls(message: &Message) -> impl Iterator<Item = u32> + '_ {
         .chain(&message.authorities)
         .chain(&message.additionals)
         .map(|record| record.ttl)
+}
+
+fn saved_clock_covers(
+    saved_wall: OffsetDateTime,
+    saved_instant: Instant,
+    now: OffsetDateTime,
+    instant: Instant,
+) -> bool {
+    wall_age(saved_wall, now).is_some_and(|wall_elapsed| {
+        wall_elapsed.saturating_add(SAVE_CLOCK_TOLERANCE)
+            >= instant.saturating_duration_since(saved_instant)
+    })
 }
 
 fn wall_age(stamp: OffsetDateTime, now: OffsetDateTime) -> Option<Duration> {
@@ -346,6 +368,15 @@ impl DnsCache {
     /// this future. The worker owns the save permit until rename completes, so
     /// cancellation cannot let an older snapshot overwrite a newer save.
     pub async fn save(&self, path: &Path) -> Result<(), DnsServerError> {
+        self.save_with_clock(path, || (OffsetDateTime::now_utc(), Instant::now()))
+            .await
+    }
+
+    async fn save_with_clock(
+        &self,
+        path: &Path,
+        clock: impl FnOnce() -> (OffsetDateTime, Instant) + Send + 'static,
+    ) -> Result<(), DnsServerError> {
         let permit = self.save_lock.clone().lock_owned().await;
         let entries = self.entries.clone();
         #[cfg(test)]
@@ -355,6 +386,39 @@ impl DnsCache {
         // and serialization; no subsequent save can overtake its publication.
         let job = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let (now, instant) = clock();
+            let (snapshot, generation, unchanged) = {
+                let mut entries = lock_entries(&entries);
+                entries.expire(now, instant);
+                // Skip only when wall time has not rolled back relative to monotonic
+                // age beyond the 1 ms sampling tolerance. Ageing remains safe because
+                // the snapshot lease includes elapsed monotonic loss.
+                let unchanged = entries.saved.as_ref().is_some_and(
+                    |(saved_path, saved_generation, saved_wall, saved_instant)| {
+                        saved_path == &path
+                            && *saved_generation == entries.generation
+                            && saved_clock_covers(*saved_wall, *saved_instant, now, instant)
+                    },
+                );
+                let generation = entries.generation;
+                let snapshot = (!unchanged).then(|| {
+                    entries
+                        .entries
+                        .values()
+                        .map(|entry| {
+                            let mut snapshot = entry.clone();
+                            // If wall time moved backward, persist the monotonic loss
+                            // as a shorter lease, keeping the original packet/stamp.
+                            let wall = wall_age(entry.resolved_at, now).unwrap_or_default();
+                            snapshot.ttl = entry
+                                .ttl
+                                .min(entry.remaining(now, instant).saturating_add(wall));
+                            snapshot
+                        })
+                        .collect::<Vec<_>>()
+                });
+                (snapshot, generation, unchanged)
+            };
             #[cfg(test)]
             {
                 let hook = seam.lock().unwrap().take();
@@ -363,27 +427,18 @@ impl DnsCache {
                     release.recv().unwrap();
                 }
             }
-            let now = OffsetDateTime::now_utc();
-            let instant = Instant::now();
-            let snapshot = {
-                let mut entries = lock_entries(&entries);
-                entries.expire(now, instant);
-                entries
-                    .entries
-                    .values()
-                    .map(|entry| {
-                        let mut snapshot = entry.clone();
-                        // If wall time moved backward, persist the monotonic loss
-                        // as a shorter lease, keeping the original packet/stamp.
-                        let wall = wall_age(entry.resolved_at, now).unwrap_or_default();
-                        snapshot.ttl = entry
-                            .ttl
-                            .min(entry.remaining(now, instant).saturating_add(wall));
-                        snapshot
-                    })
-                    .collect::<Vec<_>>()
-            };
-            disk::save(&path, &snapshot)
+            if unchanged {
+                return Ok(());
+            }
+            disk::save(
+                &path,
+                snapshot.as_deref().expect("changed save has snapshot"),
+            )?;
+            let mut entries = lock_entries(&entries);
+            if entries.generation == generation {
+                entries.saved = Some((path, generation, now, instant));
+            }
+            Ok(())
         });
         let result = job.await.map_err(|error| DnsServerError::CacheIo {
             op: "save",

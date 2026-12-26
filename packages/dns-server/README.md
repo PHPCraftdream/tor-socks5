@@ -7,6 +7,13 @@ and the same DoH provider. The provider can link queries on that connection.
 
 `onion` and its descendants return local NXDOMAIN before overrides, cache or
 statistics. No new onion questions are recorded; existing history is not purged.
+`dns_server.history_enabled` and `dns_server.prefetch_enabled` both default to
+`true`. With history disabled, the server bypasses history-file access and
+collection and prefetch is also disabled; existing history files are left
+untouched, not purged. With history enabled but prefetch disabled, collection
+and statistics maintenance/publication continue, but background refresh exchanges
+do not run. Both settings leave ordinary foreground DNS and the answer cache
+unaffected; the answer cache may still store names and packets.
 
 The cache is indexed without changing its limits. Answers are keyed by
 normalized DNS question (name/type/class), preserving full
@@ -35,10 +42,12 @@ AD is cleared because this frontend does not validate DNSSEC. UDP retains the
 legacy 512-byte TC/TCP fallback; EDNS is not implemented.
 
 Positive and negative cache lifetimes survive restarts without rejuvenation.
-Periodic saves run concurrently with listeners, at most one outstanding, and
-explicit shutdown stops owned networking and joins cancelled prefetch, drains
-accepted statistics/final popularity, then drains active cache publication before
-the serialized final save. Only
+Periodic saves run concurrently with listeners, at most one outstanding. Saves
+are buffered and bounded: an unchanged snapshot for the same target is skipped,
+and a changed cache is written atomically. Periodic and final save checks still
+occur. Explicit shutdown stops owned networking and joins cancelled prefetch,
+drains accepted statistics/final popularity, then drains active cache publication
+before the serialized final save. Only
 SERVFAIL is a temporary DNS failure; other valid terminal rcodes are forwarded.
 
 Popularity publication is unchanged. Startup and two-hour scans consider
@@ -47,7 +56,8 @@ track up to 4,096 targets with a minimum interval of 60 seconds per target.
 Refresh skips entries with more than 60 seconds of TTL remaining. Background
 resolution uses the same local policy, overrides, Tor provider pool and recursion
 guards and retains valid entries on failure. Stale answers are never served.
-These behaviors add no settings. One
+The `dns_server.history_enabled` and `dns_server.prefetch_enabled` settings
+control history collection and background refresh as described above. One
 sequential background exchange shares the 64 backend slots while reserving
 foreground headroom; prefetch itself never counts as client traffic. Statistics
 are sensitive local browsing metadata; protect the cache directory. Store schema,

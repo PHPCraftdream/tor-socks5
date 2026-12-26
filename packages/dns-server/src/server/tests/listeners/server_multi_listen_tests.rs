@@ -9,6 +9,7 @@ async fn answers_on_pairs(bound: BoundListeners, expected: &[SocketAddr]) {
         (bound.udp, bound.tcp, vec![]),
         context,
         None,
+        true,
         shutdown.clone(),
         |_| std::future::ready(Ok(())),
         || {},

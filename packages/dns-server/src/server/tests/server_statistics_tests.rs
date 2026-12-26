@@ -87,6 +87,36 @@ async fn real_upstream_terminal_refused_counts_udp_and_tcp_requests() {
     }).await.unwrap();
 }
 
+#[tokio::test]
+async fn disabled_history_never_opens_statistics_files() {
+    timeout(CASE_BUDGET, async {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("dns-history-disabled-{}-{id}", std::process::id()));
+        tokio::fs::create_dir(&dir).await.unwrap();
+        let cache_path = dir.join("cache.bin");
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        run_with_client_access_and_options(
+            &["127.0.0.1:0".into()],
+            || std::future::ready(None),
+            Arc::new(DnsCache::new()),
+            vec![],
+            vec![],
+            cache_path.clone(),
+            shutdown,
+            AllowedClients::default(),
+            DnsOptions { history_enabled: false, prefetch_enabled: true },
+            None,
+        ).await.unwrap();
+        let paths = StatisticsPaths::from_cache_path(&cache_path);
+        assert!(matches!(tokio::fs::metadata(paths.database).await, Err(error) if error.kind() == std::io::ErrorKind::NotFound), "history database must not be created");
+        assert!(matches!(tokio::fs::metadata(paths.snapshot).await, Err(error) if error.kind() == std::io::ErrorKind::NotFound), "history publication must not be created");
+        assert!(tokio::fs::metadata(cache_path).await.is_ok(), "ordinary cache lifecycle remains active");
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }).await.unwrap();
+}
+
 /// Precancelled startup republishes restored popularity and saves the cache.
 /// This checks both outputs, not their relative publication order.
 #[tokio::test]
@@ -152,6 +182,7 @@ async fn owned_lifecycle_stops_network_then_drains_statistics_before_cache_save(
             (vec![Arc::new(udp)], vec![tcp], vec![]),
             context,
             Some(worker),
+            true,
             shutdown.clone(),
             move |worker| async move {
                 entered_tx.send(()).unwrap();

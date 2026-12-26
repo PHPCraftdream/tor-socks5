@@ -74,6 +74,10 @@ mod tests;
 #[path = "server_wire.rs"]
 mod wire;
 
+#[path = "startup.rs"]
+mod startup;
+pub use startup::{run_with_client_access_and_options, DnsOptions};
+
 const MAX_DNS_CONCURRENT_QUERIES: usize = 64;
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(300);
@@ -133,7 +137,7 @@ where
 {
     // Политика по умолчанию — `*` (разрешить всех); фильтрация клиентов через
     // конфиг включается через `run_with_client_access`.
-    run_with_client_access(
+    run_with_client_access_and_options(
         listen,
         tunnel,
         cache,
@@ -142,6 +146,8 @@ where
         cache_path,
         shutdown,
         AllowedClients::default(),
+        DnsOptions::default(),
+        None,
     )
     .await
 }
@@ -166,7 +172,7 @@ where
     T: Fn() -> F + Send + Clone + 'static,
     F: Future<Output = Option<TorTunnel>> + Send + 'static,
 {
-    run_with_client_access_inner(
+    run_with_client_access_and_options(
         listen,
         tunnel,
         cache,
@@ -175,6 +181,7 @@ where
         cache_path,
         shutdown,
         client_access,
+        DnsOptions::default(),
         None,
     )
     .await
@@ -199,7 +206,7 @@ where
     T: Fn() -> F + Send + Clone + 'static,
     F: Future<Output = Option<TorTunnel>> + Send + 'static,
 {
-    run_with_client_access_inner(
+    run_with_client_access_and_options(
         listen,
         tunnel,
         cache,
@@ -208,6 +215,7 @@ where
         cache_path,
         shutdown,
         client_access,
+        DnsOptions::default(),
         Some(ready),
     )
     .await
@@ -223,6 +231,7 @@ async fn run_with_client_access_inner<T, F>(
     cache_path: PathBuf,
     shutdown: CancellationToken,
     client_access: AllowedClients,
+    options: DnsOptions,
     mut ready: Option<tokio::sync::oneshot::Sender<Result<Vec<SocketAddr>>>>,
 ) -> Result<()>
 where
@@ -266,16 +275,16 @@ where
         };
         let _ = ready.send(Ok(addresses));
     }
-    let (statistics, worker) = match StatisticsWorker::open(StatisticsPaths::from_cache_path(
-        &cache_path,
-    ))
-    .await
-    {
-        Ok((handle, worker)) => (Some(handle), Some(worker)),
-        Err(error) => {
-            warn!(%error, "DNS query accounting degraded: statistics unavailable; prefetch disabled");
-            (None, None)
+    let (statistics, worker) = if options.history_enabled {
+        match StatisticsWorker::open(StatisticsPaths::from_cache_path(&cache_path)).await {
+            Ok((handle, worker)) => (Some(handle), Some(worker)),
+            Err(error) => {
+                warn!(%error, "DNS query accounting degraded: statistics unavailable; prefetch disabled");
+                (None, None)
+            }
         }
+    } else {
+        (None, None)
     };
     let ctx = QueryCtx {
         tunnel,
@@ -293,6 +302,7 @@ where
         (udp_sockets, tcp_listeners, retry),
         ctx,
         worker,
+        options.prefetch_enabled && options.history_enabled,
         shutdown,
         |worker| async move {
             if let Some(worker) = worker {
@@ -311,10 +321,12 @@ where
 /// ordering implementation. Neither the tunnel factory nor these closures need Sync.
 /// cancel-safe: NO — forced drop cannot await statistics or cache publication;
 /// explicit cancellation stops networking, joins prefetch, then awaits the drain.
+#[allow(clippy::too_many_arguments)]
 async fn serve_owned_lifecycle<T, F, Drain, Drained, Stopped, Make, Save>(
     listeners: (Vec<Arc<UdpSocket>>, Vec<TcpListener>, Vec<String>),
     ctx: QueryCtx<T>,
     worker: Option<StatisticsWorker>,
+    prefetch_enabled: bool,
     shutdown: CancellationToken,
     drain: Drain,
     networking_stopped: Stopped,
@@ -352,9 +364,13 @@ where
                 let mut scheduler_done = worker.is_none();
                 let scheduler = async {
                     if let Some(worker) = worker.as_mut() {
-                        crate::popular_prefetch::run(worker, move |question| {
-                            refresh_question(refresh_ctx.clone(), question, refresh_backend.clone())
-                        }, stop_prefetch.clone()).await
+                        if prefetch_enabled {
+                            crate::popular_prefetch::run(worker, move |question| {
+                                refresh_question(refresh_ctx.clone(), question, refresh_backend.clone())
+                            }, stop_prefetch.clone()).await
+                        } else {
+                            crate::popular_prefetch::maintain(worker, stop_prefetch.clone()).await
+                        }
                     } else {
                         std::future::pending::<Result<()>>().await
                     }
