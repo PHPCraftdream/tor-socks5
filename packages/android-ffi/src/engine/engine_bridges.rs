@@ -424,9 +424,8 @@ pub(super) enum ColdStartRescue {
 /// Fetches the configured collateral-freedom sources directly (no Tor,
 /// hostnames resolved through `bridge-probe`'s DoH pool -- see
 /// `bridge_fetcher::fetch_all_direct`), persists source attribution the same
-/// way the watchdog's own auto-fetch does, records anything found so Kotlin
-/// can persist it into the user's saved bridge list, and re-probes the
-/// result before handing it back. Returns an empty `Alive` set (not an
+/// way the watchdog's own auto-fetch does, and queues only strict-probe
+/// successes for Kotlin to save. Returns an empty `Alive` set (not an
 /// error) when `auto_fetch` is disabled, no sources are configured, or the
 /// rescue fetch itself turns up nothing reachable -- the caller already
 /// knows how to fail on an empty set.
@@ -485,20 +484,17 @@ pub(super) async fn cold_start_rescue_fetch(
     if unique.is_empty() {
         return ColdStartRescue::Alive(Vec::new());
     }
-    if !record_auto_fetched_bridges(
-        bridge_health.config_path.as_deref(),
+    let mut round = match super::origins::probe_auto_fetched(
         unique.clone(),
+        BRIDGE_REPROBE_TIMEOUT,
+        bridge_health,
         stop_rx.clone(),
     )
     .await
     {
-        return ColdStartRescue::StopRequested;
-    }
-
-    let mut round = tokio::select! {
-        biased;
-        _ = stop_rx.changed() => return ColdStartRescue::StopRequested,
-        round = bridge_probe::probe_round_with_policy(unique.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
+        Ok(Some(round)) => round,
+        Ok(None) => return ColdStartRescue::Alive(Vec::new()),
+        Err(()) => return ColdStartRescue::StopRequested,
     };
     if crate::jni_verify::cancel::cancellable(
         stop_rx.clone(),
@@ -973,10 +969,11 @@ pub(crate) fn get_current_tunnel() -> Option<TorTunnel> {
 pub(crate) fn take_pruned_bridges() -> Vec<BridgeLine> {
     super::handoff::take_pruned(super::handoff::last_config_path().as_deref())
 }
+
 pub(crate) fn take_pruned_bridges_for_path(path: &std::path::Path) -> Vec<BridgeLine> {
     super::handoff::take_pruned(Some(path))
 }
-pub(super) use super::handoff::record_auto_fetched_bridges;
+
 pub(crate) fn take_auto_fetched_bridges() -> Vec<BridgeLine> {
     super::handoff::take_auto_fetched(super::handoff::last_config_path().as_deref())
 }

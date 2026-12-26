@@ -39,13 +39,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: nextest
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Сохраняем исправление ACL fixtures при переносе nightly на сегменты.
       - name: Assign loopback alias 127.0.0.2 (macOS)
         if: runner.os == 'macOS'
@@ -59,7 +60,7 @@ jobs:
       # .config/nextest.toml defines [profile.flaky-hunt.junit] with
       # target/nextest/flaky-hunt/junit.xml, so the upload publishes the
       # report like the ci profile does.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: junit-flaky-hunt-${{ matrix.os }}
@@ -73,10 +74,11 @@ jobs:
     name: Vendored extras (ubuntu)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # Root Cargo.toml members array ends with the "vendor/tor-guardmgr"
       # line; append the three non-member vendor crates right after it.
       - name: Add non-member vendor crates to workspace members
@@ -104,22 +106,42 @@ jobs:
     env:
       CARGO_BUILD_JOBS: "2"
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-local-sdk
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-hack
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo hack check --each-feature --no-dev-deps -p tor-socks5-config -p arti-wrapper
         shell: bash
+
+  # Locked dependency license/advisory audit, mirroring ci.yml license-audit.
+  license-audit:
+    name: License audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with:
+          tool: cargo-deny
+      - name: Fetch locked registry sources
+        run: cargo fetch --locked
+      - name: Check dependency licenses
+        run: cargo deny --locked --config .github/deny.toml check licenses
+      - name: Check dependency advisories
+        run: cargo deny --locked --config .github/deny.toml check advisories
 
   # Consolidated report: step summary + at most one open "Nightly tests
   # failed" issue (comment on existing instead of creating duplicates;
   # auto-close with a "recovered" comment when green again).
   report:
     name: Report
-    needs: [flaky-hunt, vendor-extra, features]
+    needs: [flaky-hunt, vendor-extra, features, license-audit]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -142,20 +164,21 @@ jobs:
             echo "| flaky-hunt | \`${{ needs.flaky-hunt.result }}\` |"
             echo "| vendor-extra | \`${{ needs.vendor-extra.result }}\` |"
             echo "| features | \`${{ needs.features.result }}\` |"
+            echo "| license-audit | \`${{ needs.license-audit.result }}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           failed_jobs=""
           all_success=true
           for entry in "flaky-hunt=${{ needs.flaky-hunt.result }}" \
                        "vendor-extra=${{ needs.vendor-extra.result }}" \
-                       "features=${{ needs.features.result }}"; do
+                       "features=${{ needs.features.result }}" \
+                       "license-audit=${{ needs.license-audit.result }}"; do
             job="${entry%%=*}"
             result="${entry#*=}"
-            if [ "$result" = "failure" ] || [ "$result" = "cancelled" ]; then
+            if [ "$result" != "success" ]; then
+              # Any non-success result (failure, cancelled, skipped, or an
+              # unexpected value) files the tracking issue.
               failed_jobs="${failed_jobs:+$failed_jobs, }$job"
-              all_success=false
-            elif [ "$result" != "success" ]; then
-              # skipped or unexpected value: treat the run as incomplete.
               all_success=false
             fi
           done

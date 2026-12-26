@@ -30,7 +30,7 @@ fn ensure_crypto_provider() {
 /// 3 (`alive > 0`) holds on every tick.
 fn handle_with_seeded_alive_bridge(dir: &tempfile::TempDir, config_path: &Path) -> TorHandle {
     ensure_crypto_provider();
-    let bridge: BridgeLine = "10.0.4.1:443 5555555555555555555555555555555555555555"
+    let bridge: BridgeLine = "192.0.2.41:443 5555555555555555555555555555555555555555"
         .parse()
         .expect("valid bridge line");
     let mut store =

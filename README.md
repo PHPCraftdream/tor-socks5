@@ -19,13 +19,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
 
 - **Same-port SOCKS5 (RFC 1928) and HTTP CONNECT** listeners, tunnelled through Tor.
 - **Self-managing bridges:**
-  - configured bridges are **probed** for reachability at startup — dead ones are skipped,
-    live ones are sorted fastest-first and cached to `tor-socks5.alive-bridges.log`;
-  - `tor-socks5 bridges fetch` **pulls fresh bridges** from public collectors *over Tor* and
-    merges the working ones into the config;
-  - **active health observation** — a tracing layer on top of arti catches per-guard usability
-    events and prunes bridges that pass TCP but fail at the circuit layer (descriptor or
-    fingerprint mismatch). See [`docs/guide/bridges.md`](docs/guide/bridges.md).
+  - startup probes eligible bridges and ranks responders by health and latency;
+  - `tor-socks5 bridges fetch` parses up to 5,000 lines per source over Tor and stages
+    up to 5,000 distinct candidates. A full pool rotates in at most four fresh
+    candidates per refresh;
+  - a round with no responders does not penalize bridges. Health-based config pruning
+    must leave at least three distinct usable bridges. See the [bridge guide](docs/guide/bridges.md).
 - **obfs4 + webtunnel** pluggable transports, run in-process (the binary re-execs itself as the
   PT — no second executable to ship).
 - **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed (`m=19456`,
@@ -50,12 +49,18 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   receive SERVFAIL. Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. Payload-free popularity
-  publication is unchanged. Refresh skips entries with more than 60 seconds
-  of TTL left. Between startup and two-hour scans, serial TTL-based revisits
-  track up to 4,096 targets, at least 60 seconds apart per target. Prefetch
-  reserves foreground capacity and never counts itself. No stale answers are
-  served. These behaviors require no new settings.
+  absolute 30-second miss deadline produce SERVFAIL. DNS serves while the
+  separate, payload-free statistics store opens, without accounting or prefetch;
+  early queries are not replayed. After forced cancellation, a same-path reopen
+  in the same process waits for the previous writer. Query statistics publish
+  popular names and retain observed types/classes. Batches flush at 256 events
+  or 4 seconds after the first event, whichever comes first; an explicit Refresh
+  or shutdown flushes pending events immediately without waiting for the batch
+  deadline. Prefetch runs at startup and after two-hour popularity scans, uses
+  existing routes with foreground headroom, and never counts itself. Refresh
+  skips entries with more than 60 seconds of TTL left. Between scans, serial
+  TTL-based revisits track up to 4,096 targets, at least 60 seconds apart per
+  target. No stale answers are served. No new settings are required.
   Statistics are sensitive local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Android embedding** — a JNI FFI crate (`packages/android-ffi`) exposes
@@ -285,7 +290,8 @@ fixes are lost.
 ## Installing a prebuilt binary
 
 The installer installs the **latest stable release** (not `main` or a prerelease), verifying SHA256
-before installation. On Unix, the file is replaced atomically; on Windows, replacement uses
+before installation — checksum only, no provenance/attestation check (see
+[Publishing a release by tag](#publishing-a-release-by-tag) for `gh attestation verify`). On Unix, the file is replaced atomically; on Windows, replacement uses
 renaming with rollback on failure.
 
 Unix (Linux x86_64/aarch64 GNU/glibc and musl, macOS x86_64 and Apple Silicon):
@@ -359,33 +365,71 @@ that directory, just as when running in the foreground.
 ### Publishing a release by tag
 
 Tags in the formats `vX.Y.Z` (stable) and `vX.Y.Z-rc.N` (prerelease) are supported;
-build metadata (`+`) and leading zeros (`v01.2.3`) are not accepted.
+build metadata (`+`) and leading zeros (`v01.2.3`) are not accepted. The tag must
+**exactly equal** `v` + `[package].version` of `apps/socks5-proxy/Cargo.toml`,
+including any prerelease suffix; validation (`.github/release/validate-tag.sh`)
+fails closed on any mismatch.
 
 ```bash
 git tag v0.3.0
 git push origin v0.3.0
 ```
 
+Pushing a tag **automatically runs full CI**: the release workflow invokes the
+reusable CI workflow with `mode=sprint-full` for the tagged commit before any
+release artifacts are built or published. Ordinary affected-mode CI does not
+substitute for it.
+
+Both musl targets (`x86_64`/`aarch64-unknown-linux-musl`) are built with the
+**pinned Rust 1.100.0** toolchain (identity checked before the build) and run
+an offline **Alpine smoke** check on the produced static binary; non-musl
+targets keep the stable toolchain.
+
+Every one of the **28 release artifacts** (7 targets × archive + `.sha256` +
+source companion + companion `.sha256`) carries **keyless GitHub provenance**
+(SLSA attestation signed by the release workflow's OIDC identity). Verify a
+downloaded file against the repository, the signing workflow and the tag ref:
+
+```bash
+gh attestation verify tor-socks5-v0.3.0-x86_64-unknown-linux-musl.tar.gz \
+  --repo PHPCraftdream/tor-socks5 \
+  --signer-workflow PHPCraftdream/tor-socks5/.github/workflows/release.yml \
+  --source-ref refs/tags/v0.3.0
+```
+
+The installers (`.github/install/install.sh` / `install.ps1`) verify the
+**SHA256 checksum only**; they do not check attestations. Verify provenance
+yourself with `gh attestation verify` as above.
+
 Publication is automatic — there is no separate "manual publish" step. After a tag is pushed,
 the `.github/workflows/release.yml` workflow:
 
-- builds 7 native binaries (Linux x86_64 GNU/musl, Linux aarch64 GNU/musl, macOS x86_64/aarch64, Windows x86_64 MSVC) and publishes **7 archives + 7 SHA256 files**
-  (`tor-socks5-<tag>-<target>.tar.gz/.zip` + `.sha256`);
+- builds 7 native binaries (Linux x86_64 GNU/musl, Linux aarch64 GNU/musl, macOS x86_64/aarch64, Windows x86_64 MSVC) and publishes **28 assets**
+  (`tor-socks5-<tag>-<target>.tar.gz/.zip` + `.sha256`, and
+  `tor-socks5-<tag>-<target>-source.tar.gz` + `.sha256`, per target);
+- re-checks the **remote tag** before publishing: the tag must exist on the
+  remote and point at the commit being released;
 - first stages everything in a **draft release**; before upload, the SHA256 hashes
-  of the local archives are checked against their checksum files; after upload, the presence,
-  sizes and status of all 14 assets (7 archives + 7 SHA256 files) are checked; then the draft is published
-  (draft → published);
+  of the local archives are checked against their checksum files; the remote
+  release list is read through `gh api` only (state is `absent`, `draft`,
+  `published` or an explicit failure — never a guess); after upload, the presence,
+  sizes and status of all 28 assets are checked; then the draft is published
+  (draft → published). A leftover **draft is recovered**: all 28 assets are
+  re-uploaded to the resumed draft (`--clobber`, replacing any partial
+  leftovers) and the draft is published;
 - selection of the stable release for `/releases/latest` is left to GitHub's rules (`legacy`):
   publication does not force every new maintenance tag to become latest;
   a prerelease (`vX.Y.Z-rc.N`) is published with the prerelease flag and **never**
   becomes latest;
-- rerunning for a tag with a complete set of 14 published assets is
+- rerunning for a tag with a complete set of 28 published assets is
   a safe no-op: files are neither overwritten nor deleted. The old set
   of 8 assets is rejected without changes; a draft can have its remaining assets uploaded and be published.
 
-Important: the actual release build happens when a tag is pushed **after merging** into `main`;
-PRs only run offline checks of the helpers (tag validation and publication
-logic with a mock `gh`).
+Rules by owner and ref: releases are built **only from tags** (the workflow has
+no branch trigger), and tags are expected to point at commits on **`main`**
+after review; pushes to `main` and PRs do not publish anything — PRs only run
+offline checks of the helpers (tag validation and publication logic with a mock
+`gh`).
 
 ## Quick start
 
@@ -755,6 +799,14 @@ client. See [bridge groups](docs/guide/ops/onion-service.md#bridge-groups).
 
 ### The bridges file
 
+Unmarked `lines` and the optional `<stem>.seeds` file are trusted:
+private, loopback and CGNAT endpoints are allowed. Downloaded and pooled
+candidates face stricter checks on the dial target and every DNS answer selected
+for probing. Marked downloads keep these checks after promotion, but independent
+transport lookups are not covered. **Copy and back up `<stem>.bridges.downloaded`
+with the config**: it contains sensitive full bridge lines. A missing file is
+treated as a legacy list; lost marks cannot be inferred from `lines`. See the [bridge guide](docs/guide/bridges.md).
+
 `tor-socks5.bridges.ktav` holds the bridge pool. It is the **canonical complete reference** of
 that file (every key at its built-in default); the keys are top level — there is no `bridges.`
 prefix and no wrapping section. The program edits the file whenever the pool changes, changing only the
@@ -787,22 +839,25 @@ sources: [
     }
 ]
 
-## Fall back to built-in seed bridges when no configured line is reachable
+## If no configured bridge is reachable at startup, try the optional
+## <stem>.seeds file next to the main config. No seeds are embedded.
 use_seeds: true
-## Background-fetch from sources after bootstrap when fewer than
-## min_alive bridges are usable
+## Top up from the local pool first. Maintenance allows source downloads
+## at most once per 15 minutes, only when still short.
 auto_fetch: true
-## auto_fetch threshold: fetch when fewer than this many are usable
+## Target usable count (at least one when a transport is preferred)
 min_alive: 8
 ## Reject a bridge-list response larger than this many MiB
 max_body_mib: 64
-## TCP-probe failures before a bridge is pruned from the pool
+## For either failure limit, 0 or 4294967295 disables that pruning rule.
+## Counted TCP failures before pruning
 max_fails: 24
 ## Rate-limit window for that counter, in minutes
 fail_window_mins: 60
-## Cadence of the background re-probe/fetch task, in minutes (0 = off)
+## Periodic checks in minutes (0 disables only the timer). All triggers
+## share a 60-second cooldown after each maintenance cycle.
 recheck_interval_mins: 60
-## Circuit-layer failures before a TCP-alive bridge is pruned
+## Counted circuit failures before pruning, even if TCP works
 max_circuit_fails: 5
 ## Rate-limit window for that counter, in minutes
 circuit_observation_window_mins: 30
