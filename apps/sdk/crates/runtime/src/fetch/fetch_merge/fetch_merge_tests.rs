@@ -789,7 +789,7 @@ async fn dead_only_drain_rotates_its_batch_and_the_next_drain_reaches_past_it() 
     assert_eq!(first, 0, "nothing was probed alive, so nothing is promoted");
 
     let mut pool = CandidatePool::load(pool_path.clone()).unwrap();
-    assert_eq!(pool.take(1), [good.clone()]);
+    assert_eq!(pool.take(1), std::slice::from_ref(&good));
     assert_eq!(pool.take(12), dead);
 
     let mixed: ProbeCheck<'static> = Box::new(move |bridge| {

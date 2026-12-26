@@ -6,7 +6,14 @@ Made for bridge managers facing the cold-start problem: arti's guard manager wal
 
 ## Probe targets
 
-`usable_for_tor` checks the relay IP or, for WebTunnel, the effective dial
+`usable_for_tor` and ordinary probes are for owner-configured bridges, including
+manual entries and `.seeds`. Private, loopback and CGNAT endpoints are allowed.
+Malformed WebTunnel plans and literal RFC 3849 dial targets are rejected.
+
+For downloaded or pooled bridges use `usable_for_public_probe` at admission and
+`probe_public_with_policy` or `probe_public_round_with_policy` at dispatch.
+Keep source provenance when persisting or re-probing bridges. The public policy
+checks the relay IP or, for WebTunnel, the effective dial
 host (`addr=` overrides `url=`), not the ORPort placeholder or TLS name.
 It rejects `localhost` and `local` names and their subdomains. It also checks
 noncanonical IPv4 spellings after normalization. Blocked ranges:

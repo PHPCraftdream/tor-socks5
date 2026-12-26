@@ -20,8 +20,8 @@ mod webtunnel_upgrade;
 
 pub use batch::{
     probe_all, probe_all_with_policy, probe_and_sort, probe_and_sort_with_policy, probe_one,
-    probe_one_with_policy, probe_round_with_policy, probe_until, probe_until_with_policy,
-    ProbeRound,
+    probe_one_with_policy, probe_public_all_with_policy, probe_public_round_with_policy,
+    probe_round_with_policy, probe_until, probe_until_with_policy, ProbeRound,
 };
 pub use dns_resolution::resolve_addrs;
 
@@ -140,9 +140,19 @@ fn allowed_dial_host(host: &str) -> bool {
     }
 }
 
-/// Check the effective probe endpoint, not a WebTunnel ORPort placeholder.
-/// Hostnames must also pass the IP check after resolution.
+fn owner_host(host: &str) -> bool {
+    !matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(ip)) if matches!(ip.segments(), [0x2001, 0xdb8, ..]))
+}
+
+/// Owner-configured bridges may use private networks and loopback.
+/// Reject malformed WebTunnel plans and effective RFC 3849 placeholders.
 pub fn usable_for_tor(bridge: &BridgeLine) -> bool {
+    resolve_probe_target(bridge).is_ok_and(|(host, _)| owner_host(&host))
+}
+
+/// Strict effective endpoint admission for downloaded and pooled bridges.
+/// Use [`probe_public_with_policy`] to check resolved addresses too.
+pub fn usable_for_public_probe(bridge: &BridgeLine) -> bool {
     if bridge.transport.as_deref() == Some("webtunnel") {
         return PreparedTarget::new(&bridge.params)
             .is_ok_and(|plan| allowed_dial_host(&plan.dial_host));
@@ -497,11 +507,10 @@ pub(super) fn parse_webtunnel_url(url_str: &str) -> Result<url::Url, String> {
     }
 }
 
-// Unit tests can attach a local wire fixture to a TEST-NET address. This
-// runs only after admission, is task-scoped, and never accepts a local input.
-#[cfg(test)]
-tokio::task_local! {
-    pub(crate) static LOCAL_FIXTURES: Vec<SocketAddr>;
+#[derive(Clone, Copy)]
+enum Source {
+    Owner,
+    Public,
 }
 
 /// Floor for the DNS half of [`resolve_and_probe`].
@@ -525,6 +534,25 @@ pub(super) async fn resolve_and_probe(
     per_bridge_timeout: Duration,
     resolver_policy: ResolverPolicy,
 ) -> Outcome {
+    probe_from(bridge, per_bridge_timeout, resolver_policy, Source::Owner).await
+}
+
+/// Probe one downloaded or pooled bridge, checking the effective host and
+/// every selected address before either dialer can connect.
+pub async fn probe_public_with_policy(
+    bridge: &BridgeLine,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+) -> Outcome {
+    probe_from(bridge, per_bridge_timeout, resolver_policy, Source::Public).await
+}
+
+async fn probe_from(
+    bridge: &BridgeLine,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+    source: Source,
+) -> Outcome {
     let plan = if bridge.transport.as_deref() == Some("webtunnel") {
         // The TCP target for webtunnel is the fronting web server, which answers
         // whether or not a bridge lives behind it, so a bare connect proves
@@ -544,7 +572,11 @@ pub(super) async fn resolve_and_probe(
         },
     };
 
-    if !allowed_dial_host(&host) {
+    let allowed = match source {
+        Source::Owner => owner_host(&host),
+        Source::Public => allowed_dial_host(&host),
+    };
+    if !allowed {
         return Outcome::Unreachable {
             reason: "documentation or local-only bridge address".to_owned(),
         };
@@ -576,30 +608,16 @@ pub(super) async fn resolve_and_probe(
 
     // Reject the entire answer before either dialer can race a forbidden
     // candidate. Never re-resolve the hostname between validation and dial.
-    if resolved
-        .addrs
-        .iter()
-        .any(|addr| !allowed_probe_ip(addr.ip()))
+    if matches!(source, Source::Public)
+        && resolved
+            .addrs
+            .iter()
+            .any(|addr| !allowed_probe_ip(addr.ip()))
     {
         return Outcome::Unreachable {
             reason: "blocked resolved probe address".to_owned(),
         };
     }
-
-    #[cfg(test)]
-    let resolved = {
-        let mut result = resolved;
-        let _ = LOCAL_FIXTURES.try_with(|listeners| {
-            for addr in &mut result.addrs {
-                assert_eq!(addr.ip(), std::net::Ipv4Addr::new(192, 0, 2, 42));
-                *addr = *listeners
-                    .iter()
-                    .find(|local| local.ip().is_loopback() && local.port() == addr.port())
-                    .expect("registered test listener");
-            }
-        });
-        result
-    };
 
     let (outcome, tried_addrs) = if let Some(plan) = &plan {
         webtunnel_upgrade_probe_observed(

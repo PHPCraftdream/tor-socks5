@@ -755,6 +755,19 @@ where
 mod local_network_error_tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn probe_times_out_within_budget() {
+        let address = SocketAddr::from(([127, 0, 0, 1], 443));
+        let budget = Duration::from_millis(500);
+        let started = tokio::time::Instant::now();
+        let (outcome, tried) = tcp_probe_with(&[address], budget, |_| std::future::pending()).await;
+
+        assert_eq!(started.elapsed(), budget);
+        assert_eq!(tried, vec![address]);
+        assert!(matches!(outcome, Outcome::Unreachable { reason }
+            if reason == format!("{address}: timed out after {budget:?}")));
+    }
+
     #[tokio::test]
     async fn local_unreachable_errors_are_unmeasured_but_endpoint_errors_are_dead() {
         let address: SocketAddr = "192.0.2.1:443".parse().unwrap();

@@ -1,7 +1,7 @@
 //! Extract `BridgeLine`s from a fetched response body.
 
 use bridge_line::BridgeLine;
-use bridge_probe::{usable_for_tor, webtunnel_endpoint_identity};
+use bridge_probe::{usable_for_public_probe, webtunnel_endpoint_identity};
 
 /// Parse bridge lines from a text body, skipping blank lines, `#`
 /// comments, malformed lines, and public-source placeholder endpoints.
@@ -19,7 +19,7 @@ pub fn parse_bridges_from_body(body: &str) -> Vec<BridgeLine> {
 /// Check the effective IP (including WebTunnel addr= precedence) and
 /// reject public-source template names. DNS answers are checked at dial time.
 pub fn is_probe_safe(bridge: &BridgeLine) -> bool {
-    if !usable_for_tor(bridge) {
+    if !usable_for_public_probe(bridge) {
         return false;
     }
     if bridge.transport.is_none() {
@@ -209,7 +209,7 @@ mod source_endpoint_tests {
                 ),
             ] {
                 let bridge: BridgeLine = line.parse().unwrap();
-                assert!(!usable_for_tor(&bridge), "{line}");
+                assert!(!usable_for_public_probe(&bridge), "{line}");
                 assert!(parse_bridges_from_body(&line).is_empty(), "{line}");
             }
         }
@@ -396,7 +396,7 @@ webtunnel [2001:db8::9]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF09 url=https:/
     #[test]
     fn is_probe_safe_unifies_probe_and_endpoint_gates() {
         // Plain obfs4 on a documentation ORPort: rejected by the probe's
-        // usable_for_tor, so the unified admission predicate rejects it too.
+        // usable_for_public_probe, so the unified admission predicate rejects it too.
         let doc: BridgeLine =
             "obfs4 [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0"
                 .parse()

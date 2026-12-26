@@ -150,8 +150,8 @@ async fn build_tor_settings_inner(
     };
 
     // Update bridge health (success resets, failure bumps once per window)
-    // and prune any bridge that reached `max_fails` — from both the store
-    // and the config. Best-effort: never fails the bootstrap.
+    // and request config pruning. Permanent verdicts survive even if the
+    // config edit is skipped. Best-effort: never fails the bootstrap.
     // Bootstrap path: no observation sink yet — arti hasn't started
     // emitting per-guard usability events when build_tor_settings runs.
     // Failure to open another transport connection does not invalidate live traffic.
@@ -464,7 +464,7 @@ async fn fresh_parsed_bridges(
         warn!(
             rejected = parsed.rejected,
             configured = parsed.bridges.len(),
-            "ignored documentation/local-only bridge addresses"
+            "ignored unusable bridge addresses"
         );
     }
     let mut parsed_bridges = parsed.bridges;
@@ -738,8 +738,8 @@ fn fallback_probe_pool(
 }
 
 /// Update the bridge health store (via the single writer) with this probe
-/// round's outcome, drain any observation sink, and prune bridges that have
-/// reached `max_fails` — both from the store and from the config file.
+/// round's outcome, drain any observation sink, and request config pruning
+/// for threshold failures. The store retains permanent retirement tombstones.
 /// Returns the ranked candidate list, or `None` when the on-disk store
 /// could not be read (publish failures are the writer's retry problem).
 /// Best-effort: never fails the bootstrap.

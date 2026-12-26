@@ -87,8 +87,14 @@ memory, logging their indices without rewriting the file to remove them.
 If filtering leaves no usable bridge, the refresh fails and current routes stay in place.
 
 For WebTunnel, `addr=` overrides the `url=` host and port for dialing.
-The relay address can be a `2001:db8::/32` placeholder. Admission checks the
-actual dial host, not the placeholder or TLS name. It rejects `localhost`
+The relay address can be a `2001:db8::/32` placeholder. Checks apply to the
+actual dial host, not the placeholder or TLS name.
+
+**Owner-configured `lines` and optional `<stem>.seeds` are trusted.** Private,
+loopback and CGNAT endpoints are allowed. Malformed WebTunnel dial plans and
+literal `2001:db8::/32` dial targets are still rejected.
+
+**Downloaded and pooled candidates** follow a stricter policy. It rejects `localhost`
 and `.local` names (including subdomains), private, loopback, link-local,
 unspecified and multicast addresses, IPv4 `0/8`, `100.64.0.0/10` and `240/4`,
 and IPv6 unique-local, site-local, IPv4-compatible, IPv4-mapped and `2001:db8::/32`
@@ -97,7 +103,7 @@ addresses. IPv4 TEST-NET addresses remain allowed.
 ## Startup: probe, order, bootstrap
 
 Startup probes eligible bridges in bounded batches and ranks responders by
-health history and latency. Configured bridges, fallback seeds and maintenance
+stability (cumulative successful probes, `seen=N`) first, then latency. Configured bridges, fallback seeds and maintenance
 channel candidates exclude known retired identities even when circuit pruning
 is disabled. A round with no responders may indicate a local outage: startup
 retries without recording probe failures or pruning.
@@ -123,12 +129,16 @@ Other read errors are reported.
 - **Probes:** With no responders the store ignores the whole round. Otherwise
   success resets `fails` and increments `seen`; measured failures count at most
   once per `fail_window_mins`. Unmeasured probes do not count.
-- **Guard events:** A matched success resets `cfails`. Failures count at most
-  once per `circuit_observation_window_mins`, and only if a known bridge
-  succeeded in the same drain or within the preceding window. An unrelated
-  public guard does not count.
-- **Pruning:** A responding round removes store entries at `max_fails` or
-  `max_circuit_fails`. Each limit independently disables its rule at `0` or
+- **Guard events:** A matched success resets `cfails` for a non-retired bridge.
+  Failures count at most once per `circuit_observation_window_mins`. At drain
+  time, both the failure and a known bridge's success must be younger than
+  that window, measured by a monotonic clock from when each event was queued.
+  Either order qualifies; fresh success evidence carries across drains.
+  An unrelated public guard does not count.
+- **Pruning:** A responding round flags identities at `max_fails` or
+  `max_circuit_fails` for config removal. The store evicts ordinary failures
+  but retains retired identities as tombstones even after later successes or
+  config removal. Each limit independently disables its rule at `0` or
   `u32::MAX` (`4294967295`). The corresponding config edit is skipped entirely
   unless at least **three distinct usable identities** would remain. Duplicates,
   DNS hints and invalid targets do not count toward this floor.
@@ -196,6 +206,10 @@ complementary, not a replacement.
 **Refresh** parses only the first **5,000 physical lines per source** after
 applying the response size limit. The pool (`<stem>.candidates.log`) holds
 at most **5,000 distinct candidates**, excluding known working identities.
+If already full, it replaces at most **four** tail entries per refresh with
+fresh candidates placed at the front. Saved positions rotate through each
+transport's results. The transports alternate when both have candidates;
+either can use all four slots.
 
 **Drain** probes a shuffled batch lazily, checking Tor channels when available.
 A pass is productive if at least one candidate qualifies for promotion:
@@ -210,10 +224,12 @@ A pass is productive if at least one candidate qualifies for promotion:
   fingerprint plus `cert=` and the WebTunnel carrier endpoint where applicable.
 
 Only a **channel-confirmed** replacement can remove a stale obfs4 or WebTunnel
-variant from the config or pre-probe pool snapshot. It must match transport,
+variant from the config or candidate pool. It must match transport,
 relay address and a present fingerprint but differ in identity. Keep variants
-with any recorded channel success or verified circuit. TCP alone never replaces a twin;
-if history cannot be read, skip cleanup.
+with any recorded channel success or verified circuit. TCP alone never replaces a twin.
+Cleanup requires recorded channel success for the replacement and a readable
+health store locked through the relevant write. If the lock is busy or the
+evidence is unavailable, skip twin deletion.
 
 ## Background maintenance
 
@@ -272,10 +288,12 @@ when DoH is disabled or all DoH providers fail. Both switches are independent;
 with both off, hostname bridge probes fail explicitly while IP bridges remain
 unaffected.
 
-Before dialing, the probe checks the **selected set of up to three IPs**,
-including cached or fallback results. One blocked IP rejects the whole set;
-the probe does not resolve again before dialing. This check covers neither
-unselected DNS records nor independent transport lookups.
+For **downloaded and pooled candidates**, the probe checks the **selected set
+of up to three IPs** before dialing, including cached or fallback results.
+One blocked IP rejects the whole set; the probe dials without resolving again.
+This check does not cover unselected records or independent transport lookups.
+After promotion into `lines`, later configured probes use the trusted policy;
+the candidate check does not pin DNS answers.
 
 ## The `bridges fetch` command
 
@@ -293,7 +311,7 @@ It bootstraps Tor using configured bridges or, if enabled, seeds from
 `<stem>.seeds`. It then refreshes the pool from the sources, lazily probes
 candidates and promotes up to `--count`.
 
-## Configuration knobs (`bridges.*`)
+## Bridge configuration keys (top level)
 
 | Key | Default | Meaning |
 |-----|---------|---------|
@@ -303,10 +321,10 @@ candidates and promotes up to `--count`.
 | `auto_fetch` | `true` | Refresh + drain in the background to keep the working list healthy. |
 | `min_alive` | `8` | Target usable count for top-ups; at least one when a transport is preferred. |
 | `max_body_mib` | `64` | Max size of a single fetched source response. |
-| `max_fails` | `24` | Counted probe failures before store pruning. |
+| `max_fails` | `24` | Counted probe failures before pruning. |
 | `fail_window_mins` | `60` | Minimum interval between counted probe failures per bridge. |
 | `recheck_interval_mins` | `60` | Periodic checks; `0` disables only the timer. |
-| `max_circuit_fails` | `5` | Counted guard failures before store pruning, even if TCP works. |
+| `max_circuit_fails` | `5` | Counted guard failures before pruning, even if TCP works. |
 | `circuit_observation_window_mins` | `30` | A bridge's circuit-failure counter bumps at most once per this window. Finer-grained than TCP because circuit events arrive more frequently than TCP probes. |
 
 ## State files (next to the config, all gitignored)

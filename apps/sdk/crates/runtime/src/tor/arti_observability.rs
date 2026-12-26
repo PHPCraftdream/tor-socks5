@@ -90,8 +90,9 @@
 //! produces observations. The consumer side (crate::server) decides
 //! when and how to apply them.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bridge_line::BridgeLine;
 use time::OffsetDateTime;
@@ -165,8 +166,8 @@ const OBSERVATION_QUEUE_CAP: usize = 1024;
 /// accumulated and feed it to the bridge store.
 #[derive(Debug, Clone, Default)]
 pub struct ObservationSink {
-    inner: Arc<Mutex<std::collections::VecDeque<GuardObservation>>>,
-    last_matched_success: Arc<Mutex<Option<OffsetDateTime>>>,
+    inner: Arc<Mutex<VecDeque<(Instant, GuardObservation)>>>,
+    last_matched_success: Arc<Mutex<Option<Instant>>>,
     recovery: Arc<Mutex<Option<std::sync::Weak<tokio::sync::Notify>>>>,
 }
 
@@ -190,22 +191,19 @@ impl ObservationSink {
     /// after this returns. Safe to call from any thread.
     #[must_use]
     pub fn drain(&self) -> Vec<GuardObservation> {
-        match self.inner.lock() {
-            Ok(mut g) => std::mem::take(&mut *g).into(),
-            // Poisoned lock — drop the contents (whoever poisoned us
-            // was already in an unrecoverable spot). Observation is
-            // best-effort; losing a batch is fine.
-            Err(poisoned) => {
-                let mut g = poisoned.into_inner();
-                std::mem::take(&mut *g).into()
-            }
-        }
+        self.take_queue().into_iter().map(|(_, obs)| obs).collect()
+    }
+
+    fn take_queue(&self) -> VecDeque<(Instant, GuardObservation)> {
+        let mut queue = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *queue)
     }
 
     /// Drain accumulated observations into `store`, matching each one to
     /// `BridgeLine`s from `known` by uppercase RSA fingerprint. Failures
-    /// bump `circuit_fails` only with a matched success in this drain or
-    /// within the preceding `window` (also rate-limited by `window`).
+    /// bump `circuit_fails` only when both the failure and a matched success
+    /// were enqueued less than `window` ago, in either order. Success evidence
+    /// spans drains; store updates replay in queue order.
     /// Successes always reset it. Observations whose fingerprint matches nothing in `known`
     /// (e.g. arti reporting on a public guard) are silently dropped —
     /// the store tracks only configured bridges.
@@ -236,13 +234,24 @@ impl ObservationSink {
     /// Side effects on `store` are committed in place; the caller decides
     /// when to `store.save()`.
     ///
-    /// Pure w.r.t. `now` for unit testing.
+    /// `now` timestamps store updates only; freshness uses monotonic time.
     pub fn drain_into_store(
         &self,
         store: &mut BridgeStore,
         known: &[BridgeLine],
         now: OffsetDateTime,
         window: Duration,
+    ) -> (usize, usize, usize) {
+        self.drain_with_clock(store, known, now, window, Instant::now)
+    }
+
+    fn drain_with_clock(
+        &self,
+        store: &mut BridgeStore,
+        known: &[BridgeLine],
+        now: OffsetDateTime,
+        window: Duration,
+        clock: impl FnOnce() -> Instant,
     ) -> (usize, usize, usize) {
         let mut by_fp: std::collections::HashMap<String, Vec<&BridgeLine>> =
             std::collections::HashMap::with_capacity(known.len());
@@ -254,24 +263,29 @@ impl ObservationSink {
         let mut failures = 0usize;
         let mut successes = 0usize;
         let mut unmatched = 0usize;
-        // A failure can wake maintenance before the next periodic drain.
-        // Share evidence across drains, but never credit a public guard or
-        // a future timestamp after clock rollback. Replay in original order.
-        let observations = self.drain();
+        // Sample after detaching the queue so concurrent enqueues cannot
+        // appear in the future. Pre-scan without reordering store updates.
+        let observations = self.take_queue();
+        let drained_at = clock();
+        let fresh = |at| {
+            drained_at
+                .checked_duration_since(at)
+                .is_some_and(|age| age < window)
+        };
         let matched = observations
             .iter()
-            .any(|obs| obs.usable && by_fp.contains_key(&obs.fingerprint));
+            .filter(|(at, obs)| fresh(*at) && obs.usable && by_fp.contains_key(&obs.fingerprint))
+            .map(|(at, _)| *at)
+            .max();
         let count_failures = {
             let mut last = self
                 .last_matched_success
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if matched {
-                *last = Some(now);
-            }
-            matched || last.is_some_and(|at| at <= now && now - at < window)
+            *last = (*last).max(matched);
+            last.is_some_and(fresh)
         };
-        for obs in observations {
+        for (at, obs) in observations {
             let Some(group) = by_fp.get(&obs.fingerprint) else {
                 unmatched += 1;
                 continue;
@@ -281,7 +295,7 @@ impl ObservationSink {
                     store.note_circuit_success_at(bridge, now);
                 }
                 successes += 1;
-            } else if count_failures {
+            } else if count_failures && fresh(at) {
                 let mut counted = false;
                 for bridge in group {
                     if store.note_circuit_failure_at(bridge, now, window) {
@@ -304,6 +318,10 @@ impl ObservationSink {
     }
 
     fn push(&self, obs: GuardObservation) {
+        self.push_with_clock(obs, Instant::now);
+    }
+
+    fn push_with_clock(&self, obs: GuardObservation, clock: impl FnOnce() -> Instant) {
         let failed = !obs.usable;
         if let Ok(mut g) = self.inner.lock() {
             // Drop-oldest eviction: push_back, then shed from the front
@@ -311,7 +329,7 @@ impl ObservationSink {
             // order, so the consumer sees an order-preserving suffix of
             // the true failure/success sequence — never reordered or
             // interleaved.
-            g.push_back(obs);
+            g.push_back((clock(), obs));
             while g.len() > OBSERVATION_QUEUE_CAP {
                 g.pop_front();
             }

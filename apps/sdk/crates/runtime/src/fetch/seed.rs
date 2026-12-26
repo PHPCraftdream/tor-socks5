@@ -65,6 +65,19 @@ mod tests {
     }
 
     #[test]
+    fn handwritten_seeds_allow_loopback_private_and_cgnat() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = resolve_seed_path(&dir.path().join("tor.ktav"));
+        let lines = ["127.0.0.1", "10.0.0.1", "100.64.0.1"].map(|ip| {
+            format!("obfs4 {ip}:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0")
+        });
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        let seeds = seed_bridges_from_seed_file(&path);
+        assert_eq!(seeds, lines.map(|line| line.parse::<BridgeLine>().unwrap()));
+        assert!(seeds.iter().all(bridge_probe::usable_for_tor));
+    }
+
+    #[test]
     fn loads_seeds_skipping_comments_and_blanks() {
         let dir =
             std::env::temp_dir().join(format!("tor-socks5-seed-test-load-{}", std::process::id()));

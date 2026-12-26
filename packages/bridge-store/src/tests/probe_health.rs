@@ -99,6 +99,12 @@ fn disabled_tcp_threshold_preserves_saturated_count_but_allows_circuit_pruning()
         s.note_permanent_failure_at(&retired, now);
         let pruned = s.note_probe_round(&probed, &alive, now + HOUR, HOUR, disabled, 1);
         assert_eq!(pruned, vec![retired.clone()]);
+        assert!(s.is_retired(&retired));
+        s.note_channel_success_at(&retired, now + HOUR);
+        s.note_circuit_verified_at(&retired, now + HOUR);
+        s.note_circuit_success_at(&retired, now + HOUR);
+        assert!(s.is_retired(&retired));
+        assert!(s.healthiest_bridges(1).is_empty());
         assert_eq!(s.fails_of(&dead), u32::MAX);
     }
 }

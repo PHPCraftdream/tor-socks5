@@ -240,6 +240,22 @@ fn prune_removes_only_dead_full_identity_and_preserves_neighbors() {
 }
 
 #[test]
+fn prune_floor_counts_handwritten_loopback_private_and_cgnat() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tor.ktav");
+    let dead = webtunnel_variant("/dead");
+    let mut cfg = Config::default();
+    cfg.bridges.lines = vec![
+        dead.to_string(),
+        obfs4_line("127.0.0.1:443").to_string(),
+        obfs4_line("10.0.0.1:443").to_string(),
+        obfs4_line("100.64.0.1:443").to_string(),
+    ];
+    cfg.write(&path).unwrap();
+    assert_eq!(prune_bridges_from_config(&path, &[dead]).unwrap(), 1);
+}
+
+#[test]
 fn prune_floor_counts_distinct_usable_survivors_not_lines() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tor.ktav");
@@ -252,7 +268,6 @@ fn prune_floor_counts_distinct_usable_survivors_not_lines() {
         webtunnel_variant("/one").to_string(),
         webtunnel_variant("/two").to_string(),
         "invalid".into(),
-        obfs4_line("127.0.0.1:443").to_string(),
     ];
     cfg.write(&path).unwrap();
     assert_eq!(prune_bridges_from_config(&path, &[dead]).unwrap(), 0);
@@ -858,7 +873,7 @@ async fn unmeasured_seed_can_recover_after_an_outage() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn retired_config_bridge_is_excluded_from_seed_retries_too() {
+async fn prune_floor_preserves_retirement_across_reload_and_seed_retries() {
     let dir = tempfile::tempdir().expect("tempdir");
     let config_path = dir.path().join("tor.ktav");
     let bridge_b = obfs4_line("203.0.113.31:443");
@@ -876,8 +891,25 @@ async fn retired_config_bridge_is_excluded_from_seed_retries_too() {
     .expect("write seed file");
 
     let mut store = BridgeStore::load(BridgeStore::resolve_path(&config_path)).expect("load store");
-    store.note_permanent_failure_at(&bridge_b, OffsetDateTime::now_utc());
+    let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
+    store.note_permanent_failure_at(&bridge_b, now);
     store.save().expect("retire B");
+
+    // A responding seed triggers store pruning, but removing B would leave
+    // no configured bridges. Reload both files before retrying with limits off.
+    cfg.bridges.max_circuit_fails = 1;
+    let probed = std::slice::from_ref(&bridge_d);
+    let alive = [(bridge_d.clone(), Duration::from_millis(2))];
+    update_health_and_prune(&config_path, probed, &alive, &cfg, None, probed)
+        .await
+        .expect("persist probe round");
+    let cfg = Config::load_with_override(Some(&config_path))
+        .unwrap()
+        .into_config();
+    assert_eq!(cfg.bridges.lines, vec![bridge_b.to_string()]);
+    let (parsed, reloaded) = fresh_parsed_bridges(&cfg, &config_path).await.unwrap();
+    assert!(reloaded.unwrap().is_retired(&bridge_b));
+    assert!(parsed.is_empty());
 
     let (settings, inputs) = with_startup_probe_script_and_input_log(
         vec![

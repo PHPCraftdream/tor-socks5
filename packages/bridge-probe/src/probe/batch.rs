@@ -31,9 +31,41 @@ pub async fn probe_all_with_policy(
     per_bridge_timeout: Duration,
     resolver_policy: ResolverPolicy,
 ) -> Vec<Report> {
+    probe_batch(
+        bridges,
+        per_bridge_timeout,
+        resolver_policy,
+        super::Source::Owner,
+    )
+    .await
+}
+
+/// Like [`probe_all_with_policy`], but enforce public target checks on
+/// downloaded or pooled bridges, including addresses selected after DNS.
+pub async fn probe_public_all_with_policy(
+    bridges: Vec<BridgeLine>,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+) -> Vec<Report> {
+    probe_batch(
+        bridges,
+        per_bridge_timeout,
+        resolver_policy,
+        super::Source::Public,
+    )
+    .await
+}
+
+async fn probe_batch(
+    bridges: Vec<BridgeLine>,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+    source: super::Source,
+) -> Vec<Report> {
     stream::iter(bridges)
         .map(|bridge| async move {
-            let outcome = resolve_and_probe(&bridge, per_bridge_timeout, resolver_policy).await;
+            let outcome =
+                super::probe_from(&bridge, per_bridge_timeout, resolver_policy, source).await;
             Report { bridge, outcome }
         })
         .buffer_unordered(MAX_INFLIGHT_PROBES)
@@ -91,6 +123,20 @@ pub async fn probe_round_with_policy(
     resolver_policy: ResolverPolicy,
 ) -> ProbeRound {
     let reports = probe_all_with_policy(bridges, per_bridge_timeout, resolver_policy).await;
+    round_from_reports(reports)
+}
+
+/// Like [`probe_round_with_policy`], but for downloaded or pooled bridges.
+pub async fn probe_public_round_with_policy(
+    bridges: Vec<BridgeLine>,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+) -> ProbeRound {
+    let reports = probe_public_all_with_policy(bridges, per_bridge_timeout, resolver_policy).await;
+    round_from_reports(reports)
+}
+
+fn round_from_reports(reports: Vec<Report>) -> ProbeRound {
     summarise(&reports);
 
     let mut round = ProbeRound::default();

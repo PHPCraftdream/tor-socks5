@@ -87,13 +87,9 @@ async fn mixed_cached_answer_is_rejected_before_any_dial() {
             &[ip("192.0.2.42"), ip(blocked)],
             Duration::from_secs(300),
         );
-        // An empty fixture list panics if even the first candidate reaches dispatch.
-        let outcome = LOCAL_FIXTURES
-            .scope(
-                vec![],
-                resolve_and_probe(&bridge, Duration::from_secs(1), ResolverPolicy::default()),
-            )
-            .await;
+        let outcome =
+            probe_public_with_policy(&bridge, Duration::from_secs(1), ResolverPolicy::default())
+                .await;
         forget_dns_answer(host);
         assert!(
             matches!(outcome, Outcome::Unreachable { reason } if reason == "blocked resolved probe address")
@@ -120,25 +116,18 @@ async fn protocol_failure_does_not_invalidate_dns_answer() {
             .await
             .unwrap();
     });
-    // Exercise protocol classification below admission, with the actual
-    // listener IP in the cache. A translated address would make invalidation
-    // fail even if the dialer mistakenly returned the 404 as a failed IP.
+    // Owner probes must use the cached loopback address directly.
     remember_doh_answer(host, &[address.ip()], Duration::from_secs(300));
-    let identity = cached_doh_answer_observed(host).unwrap().1;
     let bridge: bridge_line::BridgeLine = format!(
         "webtunnel 192.0.2.1:443 1111111111111111111111111111111111111111 url=http://{host}:{}/x",
         address.port()
     )
     .parse()
     .unwrap();
-    let plan = PreparedTarget::new(&bridge.params).unwrap();
-    let (outcome, tried) =
-        webtunnel_upgrade_probe_observed(&[address], &plan, Duration::from_secs(2)).await;
+    let outcome =
+        resolve_and_probe(&bridge, Duration::from_secs(2), ResolverPolicy::default()).await;
     assert!(matches!(outcome, Outcome::Unreachable { reason } if reason.contains("404")));
     server.await.unwrap();
-    let ips: Vec<_> = tried.iter().map(|addr| addr.ip()).collect();
-    assert!(ips.is_empty());
-    assert!(!invalidate_if_current(host, identity, &ips));
     assert!(
         matches!(cached_doh_answer(host), Some(CacheHit::Addrs(_))),
         "HTTP failure is protocol-level and must keep the DNS answer"

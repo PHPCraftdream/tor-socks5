@@ -337,41 +337,99 @@ fn push_success(sink: &ObservationSink, fingerprint: &str) {
     });
 }
 
+fn push_at(sink: &ObservationSink, at: Instant, fp: &str, usable: bool) {
+    let obs = GuardObservation {
+        fingerprint: fp.into(),
+        usable,
+    };
+    sink.push_with_clock(obs, || at);
+}
+
 #[test]
 fn failures_need_recent_matched_success_even_across_drains() {
     let sink = ObservationSink::new();
     let mut store = empty_store();
-    let a = bridge_with_fp("1.2.3.4:80", FP_A);
-    let b = bridge_with_fp("5.6.7.8:443", FP_B);
-    let known = [a.clone(), b.clone()];
-    let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
+    let known = [
+        bridge_with_fp("1.2.3.4:80", FP_A),
+        bridge_with_fp("5.6.7.8:443", FP_B),
+    ];
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let start = Instant::now();
     let window = Duration::from_secs(60);
-    let fail = |fp: &str| {
-        sink.push(GuardObservation {
-            fingerprint: fp.into(),
-            usable: false,
-        });
-    };
-    fail(FP_A);
-    push_success(&sink, "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF");
-    let counts = sink.drain_into_store(&mut store, &known, now, window);
+    push_at(&sink, start, FP_A, false);
+    push_at(
+        &sink,
+        start,
+        "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF",
+        true,
+    );
+    let counts = sink.drain_with_clock(&mut store, &known, now, window, || start);
     assert_eq!(counts, (0, 0, 1));
-    assert!(store.health_snapshot(&a).is_none());
+    assert!(store.health_snapshot(&known[0]).is_none());
 
-    push_success(&sink, FP_B);
+    // A delayed first drain must not extend the success's lifetime.
+    push_at(&sink, start, FP_B, true);
     let counts = sink
         .clone()
-        .drain_into_store(&mut store, &known, now, window);
+        .drain_with_clock(&mut store, &known, now, window, || start + window / 2);
     assert_eq!(counts, (0, 1, 0));
-    fail(FP_A);
-    let recent = now + Duration::from_secs(59);
-    let counts = sink.drain_into_store(&mut store, &known, recent, window);
+    let recent = start + Duration::from_secs(59);
+    push_at(&sink, recent, FP_A, false);
+    let counts = sink.drain_with_clock(&mut store, &known, now, window, || recent);
     assert_eq!(counts, (1, 0, 0));
-    fail(FP_A);
-    let expired = recent + window;
-    let counts = sink.drain_into_store(&mut store, &known, expired, window);
+
+    // Advance store time a full window so rate limiting cannot mask a bad gate.
+    let expired = start + window;
+    push_at(&sink, expired, FP_A, false);
+    let counts = sink.drain_with_clock(&mut store, &known, now + window, window, || expired);
     assert_eq!(counts, (0, 0, 0));
-    assert_eq!(store.circuit_fails(&a), 1);
+    assert_eq!(store.circuit_fails(&known[0]), 1);
+}
+
+#[test]
+fn expired_buffered_success_resets_but_cannot_authorize_this_or_next_drain() {
+    let sink = ObservationSink::new();
+    let mut store = empty_store();
+    let known = [
+        bridge_with_fp("1.2.3.4:80", FP_A),
+        bridge_with_fp("5.6.7.8:443", FP_B),
+    ];
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let start = Instant::now();
+    let window = Duration::from_secs(60);
+    let late = start + window;
+    store.note_circuit_failure_at(&known[1], now - window, window);
+    assert_eq!(store.circuit_fails(&known[1]), 1);
+    push_at(&sink, start, FP_B, true);
+    push_at(&sink, late, FP_A, false);
+    let counts = sink.drain_with_clock(&mut store, &known, now, window, || late);
+    assert_eq!(counts, (0, 1, 0));
+    assert_eq!(store.circuit_fails(&known[1]), 0);
+    push_at(&sink, late, FP_A, false);
+    let counts = sink.drain_with_clock(&mut store, &known, now, window, || late);
+    assert_eq!(counts, (0, 0, 0));
+    assert!(store.health_snapshot(&known[0]).is_none());
+}
+
+#[test]
+fn later_success_only_corroborates_in_window_failures_and_replays_in_order() {
+    let sink = ObservationSink::new();
+    let mut store = empty_store();
+    let known = [
+        bridge_with_fp("1.2.3.4:80", FP_A),
+        bridge_with_fp("5.6.7.8:443", FP_B),
+    ];
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let start = Instant::now();
+    let window = Duration::from_secs(60);
+    let late = start + window;
+    push_at(&sink, start, FP_A, false);
+    push_at(&sink, start + Duration::from_secs(1), FP_B, false);
+    push_at(&sink, late, FP_B, true);
+    let counts = sink.drain_with_clock(&mut store, &known, now, window, || late);
+    assert_eq!(counts, (1, 1, 0));
+    assert!(store.health_snapshot(&known[0]).is_none());
+    assert_eq!(store.circuit_fails(&known[1]), 0);
 }
 
 #[test]

@@ -376,13 +376,11 @@ pub(crate) async fn drain_pool(
         system_fallback: cfg.dns.system_fallback,
     };
     let probe: ProbeCheck<'static> = Box::new(move |bridge| {
-        Box::pin(async move {
-            bridge_probe::probe_all_with_policy(vec![bridge.clone()], LAZY_PROBE_TIMEOUT, policy)
-                .await
-                .pop()
-                .expect("one bridge produces one report")
-                .outcome
-        })
+        Box::pin(bridge_probe::probe_public_with_policy(
+            bridge,
+            LAZY_PROBE_TIMEOUT,
+            policy,
+        ))
     });
     drain_pool_with(
         &cfg,
@@ -618,15 +616,14 @@ async fn drain_pool_with(
             move || {
                 // Only retire twins present before probing, never a concurrent
                 // refresh's new variant. TCP-only promotion proves no rotation.
-                if verified {
-                    if let Some(twins) = StaleTwins::new(&config_path, &channel_ok) {
-                        discard.extend(
-                            snapshot
-                                .into_iter()
-                                .chain(pool.into_bridges())
-                                .filter(|b| twins.unconfirmed(b)),
-                        );
-                    }
+                let evidence = StaleTwins::new(&config_path, &channel_ok, verified);
+                if let Some(twins) = &evidence {
+                    discard.extend(
+                        snapshot
+                            .into_iter()
+                            .chain(pool.into_bridges())
+                            .filter(|b| twins.unconfirmed(b)),
+                    );
                 }
                 CandidatePool::transaction(&pool_path, |fresh| {
                     fresh.remove_all(&discard);
@@ -682,13 +679,26 @@ fn migrate_legacy_source(path: &Path) -> Result<()> {
 struct StaleTwins<'a> {
     verified: &'a [BridgeLine],
     store: bridge_store::BridgeStore,
+    // Keep the evidence current through the config or pool commit.
+    _lock: PathLock,
 }
 
 impl<'a> StaleTwins<'a> {
-    fn new(path: &Path, verified: &'a [BridgeLine]) -> Option<Self> {
+    fn new(path: &Path, verified: &'a [BridgeLine], eligible: bool) -> Option<Self> {
         use bridge_store::BridgeStore;
-        let store = BridgeStore::load(BridgeStore::resolve_path(path)).ok()?;
-        Some(Self { verified, store })
+        if !eligible {
+            return None;
+        }
+        let resolved = BridgeStore::resolve_path(path);
+        // The writer holds this lock from load through dirty retries, even
+        // after acknowledging a mutation. Never wait behind it for cleanup.
+        let lock = PathLock::acquire_bounded(&resolved, Duration::ZERO).ok()?;
+        let store = BridgeStore::load(resolved).ok()?;
+        Some(Self {
+            verified,
+            store,
+            _lock: lock,
+        })
     }
 
     fn unconfirmed(&self, old: &BridgeLine) -> bool {
@@ -706,7 +716,7 @@ impl<'a> StaleTwins<'a> {
                 if key_of(old) == key_of(new) {
                     return false;
                 }
-                twin = true;
+                twin |= self.store.channel_ok_count(new) > 0;
             }
         }
         twin && self.store.channel_ok_count(old) == 0 && self.store.verified_count(old) == 0
@@ -741,14 +751,13 @@ fn promote_bridges_in_config(
         .map(|bridge| key_of(&bridge))
         .collect();
     let before = latest.bridges.lines.len();
-    if verified {
-        if let Some(twins) = StaleTwins::new(path, promoted) {
-            latest.bridges.lines.retain(|line| {
-                !line
-                    .parse::<BridgeLine>()
-                    .is_ok_and(|b| twins.unconfirmed(&b))
-            });
-        }
+    let evidence = StaleTwins::new(path, promoted, verified);
+    if let Some(twins) = &evidence {
+        latest.bridges.lines.retain(|line| {
+            !line
+                .parse::<BridgeLine>()
+                .is_ok_and(|b| twins.unconfirmed(&b))
+        });
     }
     let retained = latest.bridges.lines.len();
     for b in promoted {

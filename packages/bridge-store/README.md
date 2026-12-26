@@ -7,8 +7,11 @@ invalid UTF-8 row. Other read errors propagate.
 
 `note_probe_round` ignores rounds with no responders, including pruning.
 Otherwise, responses reset probe failures and record latency; failures count
-at most once per `fail_window`. The store removes and returns entries reaching
-`max_fails` or `max_circuit_fails`. Set either to `0` or `u32::MAX` to disable
+at most once per `fail_window`. The store returns entries reaching either
+threshold for config removal. It evicts ordinary failures but retains retired
+identities as persistent tombstones, even after successful observations or
+config removal. Later rounds can return them again. Set either threshold
+(`max_fails` or `max_circuit_fails`) to `0` or `u32::MAX` to disable
 that rule independently. Ordinary circuit failures saturate below the retirement
 sentinel. Disabling pruning does not undo retirement.
 
