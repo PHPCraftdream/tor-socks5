@@ -14,7 +14,8 @@ use super::ops::{self, NewIdentity};
 use super::specifier::{HsIdKeypairSpecifier, HsIdPublicKeySpecifier};
 use super::store::{self, KeysError};
 
-/// A temp dir: the config path and the keystore directory live inside it.
+/// A temp dir: the config path and the keystore directory live inside it,
+/// in the standard `<dir>/arti-data/state/keystore` layout.
 struct Temp {
     #[allow(dead_code)]
     dir: tempfile::TempDir,
@@ -26,7 +27,7 @@ fn temp() -> Temp {
     let dir = tempfile::tempdir().expect("temp dir");
     Temp {
         config: dir.path().join("tor-socks5.ktav"),
-        keystore: dir.path().join("keystore"),
+        keystore: dir.path().join("arti-data/state/keystore"),
         dir,
     }
 }
@@ -77,6 +78,9 @@ fn keystore_address(t: &Temp, nick: &str) -> Option<String> {
     let keymgr = store::open(&t.keystore).expect("keystore");
     store::address(&keymgr, &store::nickname(nick).expect("nickname")).expect("address")
 }
+
+#[path = "ops_tests/groups.rs"]
+mod groups;
 
 #[test]
 fn new_list_show_export_remove_import_roundtrip() {
@@ -646,8 +650,11 @@ fn current_file_port_settings_win_and_disabled_services_stay_disabled() {
 
     let prepared = identity::prepare_all(Some(&t.config), &t.keystore, &[snapshot, disabled]);
 
-    assert_eq!(prepared[0].entry, current);
-    assert!(prepared[0].address.is_some());
+    assert_eq!(prepared[0].entry.ports, current.ports);
+    let address = prepared[0].address.as_deref().expect("current key settled");
+    assert_eq!(prepared[0].entry.address.as_deref(), Some(address));
+    assert!(prepared[0].entry.key.is_some());
+    assert_eq!(prepared[0].entry.key, stored(&t)[0].key);
     assert_eq!(prepared[1].entry, current_disabled);
     assert_eq!(prepared[1].address, None);
     assert_eq!(prepared[1].failure, None);

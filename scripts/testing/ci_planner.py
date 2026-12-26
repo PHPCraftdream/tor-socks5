@@ -69,8 +69,15 @@ def comparison(event, mode, base, head, base_ref, git):
     # Произвольное родство не доказывает source/base: только точное совпадение родителей.
     if event == "pull_request":
         parents = git("rev-list", "--parents", "-n", "1", checkout).decode().split()
-        if len(parents) != 3 or parents[1] != base or parents[2] != requested:
-            raise MappingError("checkout не является PR merge с указанными base/head")
+        mismatch = "checkout не является PR merge с указанными base/head"
+        if len(parents) != 3 or parents[2] != requested:
+            raise MappingError(mismatch)
+        if parents[1] != base:
+            # GitHub не обновляет base.sha события, когда базовая ветка ушла вперёд:
+            # допускается только потомок записанной базы, сравнение идёт с ним.
+            if not base.strip("0") or not merge_base_is_ancestor(git, base, parents[1]):
+                raise MappingError(mismatch)
+            base = parents[1]
     elif requested != checkout:
         raise MappingError("checkout HEAD не совпадает с --head")
     if mode == "sprint-full":

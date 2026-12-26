@@ -8,15 +8,7 @@ candidates for promotion — both **obfs4** and **webtunnel**, used together.
 
 ## Circuit length (`tor.circuit_hops`)
 
-The main configuration accepts `tor.circuit_hops: 2` or `3` (default `3`).
-The setting applies **only to the client's onion-service circuits** (HsDir,
-introduction and rendezvous stems) when vanguards are disabled. With `2` these
-stems have no middle relay; with `3` they are unchanged. For intro/dir circuits
-the selected target is added after the stem is built, so the complete circuit
-has one additional hop. Service-side circuits are set per service with
-`circuit_hops` of a service in the onion services file (see [onion services](ops/onion-service.md));
-Lite/Full vanguard lengths are unchanged. Fewer hops reduce anonymity; this is intended for censorship
-circumvention, not anonymity.
+The main configuration accepts `tor.circuit_hops: 2` or `3` (default `3`). Explicit `2` on any Tor client disables vanguards client-wide with one startup warning. An enabled onion service explicitly set to `circuit_hops: 2` or `3` likewise disables vanguards for its client, including inherited group settings; explicit shortening wins over normal hosting default Auto Lite. With vanguards disabled, client-side onion-service circuit stems use the configured value; `2` omits the middle relay. Service-side circuits use each service's `circuit_hops` (default `4`); HsDir uploads never use fewer than three hops. Ordinary exit circuits remain three hops and are unchanged. Fewer hops reduce anonymity; this is intended for censorship circumvention, not anonymity.
 
 Ordinary exit circuits always have three hops, whatever the setting. Exit
 relays refuse streams from a circuit whose first hop is a bridge and which has
