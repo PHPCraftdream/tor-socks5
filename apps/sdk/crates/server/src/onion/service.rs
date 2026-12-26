@@ -55,7 +55,7 @@ pub(crate) fn spawn_services(
         {
             Ok(Ok(entries)) => entries,
             Ok(Err(error)) | Err(error) => {
-                tracing::warn!(
+                tracing::error!(
                     %error,
                     "onion services not started: could not refresh the current onion services file"
                 );
@@ -66,32 +66,56 @@ pub(crate) fn spawn_services(
             return;
         }
 
-        // Services without a bridge group share the process client; each
-        // group is hosted by a client of its own on its own bridges.
-        let split = groups::split_entries(entries);
-        // The shared host holds the process keystore's lock. When every
-        // service is in a group, nothing else would, and `onion new`/`remove`
-        // must keep refusing while the server runs.
-        let _keystore_lock = if split.shared.is_empty() {
-            let keystore_dir = tor_socks5_runtime::tor_setup::arti_keystore_dir(&config_path);
-            match tor_socks5_runtime::workers::run_fallible_blocking(move || {
-                persist_lock::PathLock::acquire_bounded(&keystore_dir, persist_lock::CLI_LOCK_WAIT)
-            })
-            .await
-            {
-                Ok(Ok(lock)) => Some(lock),
-                Ok(Err(error)) | Err(error) => {
-                    tracing::error!(
-                        %error,
-                        "onion services not started: the onion keystore lock is unavailable \
-                         (held by a tor-socks5 onion command or another server instance?)"
-                    );
-                    return;
-                }
+        // Prepare all identities once while the process keystore lock is held.
+        let keystore_dir = tor_socks5_runtime::tor_setup::arti_keystore_dir(&config_path);
+        let lock_dir = keystore_dir.clone();
+        let process_lock = match tor_socks5_runtime::workers::run_fallible_blocking(move || {
+            tor_socks5_onion::host::ProcessKeystoreLock::acquire(&lock_dir)
+        }).await {
+            Ok(Ok(lock)) => Arc::new(lock),
+            Ok(Err(error)) | Err(error) => {
+                tracing::error!(%error, "onion services not started: process keystore lock unavailable");
+                return;
             }
-        } else {
-            None
         };
+        let prepare_path = config_path.clone();
+        let prepare_entries = entries.clone();
+        let prepare_lock = Arc::clone(&process_lock);
+        let prepared = match tor_socks5_runtime::workers::run_fallible_blocking(move || {
+            let _process_lock = prepare_lock;
+            Ok(tor_socks5_onion::keys::prepare_all(Some(&prepare_path), &keystore_dir, &prepare_entries))
+        }).await {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) | Err(error) => {
+                tracing::error!(%error, "onion services not started: identity preparation worker failed");
+                return;
+            }
+        };
+        let prepared_count = prepared.len();
+        let failed_identities = prepared
+            .iter()
+            .filter(|service| service.entry.enabled && service.address.is_none())
+            .count();
+        if failed_identities > 0 {
+            let failed_names = prepared
+                .iter()
+                .filter(|service| service.entry.enabled && service.address.is_none())
+                .map(|service| service.entry.nickname.as_str())
+                .collect::<Vec<_>>();
+            tracing::error!(
+                count = failed_identities,
+                identities = ?failed_names,
+                "onion services not started: identity preparation failed for some services"
+            );
+        }
+        if prepared_count > 10 {
+            tracing::warn!(
+                total = prepared_count,
+                "more than 10 services were prepared across service groups; see the onion-service guide"
+            );
+        }
+        let entries = prepared.into_iter().filter(|service| service.address.is_some()).map(|service| service.entry).collect();
+        let split = groups::split_entries(entries);
         let pool = handle.clone();
         let mut hosts = Vec::new();
         if !split.shared.is_empty() {
@@ -101,7 +125,7 @@ pub(crate) fn spawn_services(
                 token.clone(),
             )
             .with_entries(split.shared)
-            .with_config_path(Some(config_path.clone()));
+            .with_process_lock(Arc::clone(&process_lock));
             hosts.push(AbortOnDropHandle::new(
                 tor_socks5_onion::host::OnionHost::new(host_config)
                     .start()
@@ -125,7 +149,6 @@ pub(crate) fn spawn_services(
                     pool: pool.clone(),
                     groups: Arc::clone(&group_bridges),
                     watchdog,
-                    config_path: config_path.clone(),
                     token: token.clone(),
                 },
             ))));

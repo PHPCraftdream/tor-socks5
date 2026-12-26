@@ -14,7 +14,8 @@ use super::ops::{self, NewIdentity};
 use super::specifier::{HsIdKeypairSpecifier, HsIdPublicKeySpecifier};
 use super::store::{self, KeysError};
 
-/// A temp dir: the config path and the keystore directory live inside it.
+/// A temp dir: the config path and the keystore directory live inside it,
+/// in the standard `<dir>/arti-data/state/keystore` layout.
 struct Temp {
     #[allow(dead_code)]
     dir: tempfile::TempDir,
@@ -26,7 +27,7 @@ fn temp() -> Temp {
     let dir = tempfile::tempdir().expect("temp dir");
     Temp {
         config: dir.path().join("tor-socks5.ktav"),
-        keystore: dir.path().join("keystore"),
+        keystore: dir.path().join("arti-data/state/keystore"),
         dir,
     }
 }
@@ -77,6 +78,9 @@ fn keystore_address(t: &Temp, nick: &str) -> Option<String> {
     let keymgr = store::open(&t.keystore).expect("keystore");
     store::address(&keymgr, &store::nickname(nick).expect("nickname")).expect("address")
 }
+
+#[path = "ops_tests/groups.rs"]
+mod groups;
 
 #[test]
 fn new_list_show_export_remove_import_roundtrip() {

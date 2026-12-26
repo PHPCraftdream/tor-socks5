@@ -261,12 +261,18 @@ impl OnionHostStatus {
 
 /// The progress line repeats at most this often while services still start.
 const PROGRESS_EVERY: Duration = Duration::from_secs(15);
+pub(super) const UNHEALTHY_EVERY: Duration = Duration::from_secs(300);
 
 /// A line the host logs about its startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StartupLine {
     /// Some services have not reported a status yet.
     Progress {
+        elapsed: Duration,
+        tally: StatusTally,
+    },
+    /// Periodic summary while reported services remain unhealthy.
+    Unhealthy {
         elapsed: Duration,
         tally: StatusTally,
     },
@@ -299,6 +305,10 @@ impl StartupReport {
         }
     }
 
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
+
     /// Feed one snapshot taken at `now`; returns the line to log, if any.
     pub(crate) fn observe(
         &mut self,
@@ -306,6 +316,16 @@ impl StartupReport {
         now: Instant,
     ) -> Option<StartupLine> {
         if self.done {
+            let tally = snapshot.tally();
+            if tally.degraded + tally.unreachable + tally.broken + tally.ended > 0
+                && now.saturating_duration_since(self.last_progress) >= UNHEALTHY_EVERY
+            {
+                self.last_progress = now;
+                return Some(StartupLine::Unhealthy {
+                    elapsed: now.saturating_duration_since(self.started),
+                    tally,
+                });
+            }
             return None;
         }
         let elapsed = now.saturating_duration_since(self.started);
@@ -543,7 +563,36 @@ mod tests {
             })
         );
         assert_eq!(
-            report.observe(&last, start + Duration::from_secs(400)),
+            report.observe(&last, start + UNHEALTHY_EVERY - Duration::from_secs(1)),
+            None
+        );
+        // Completion is reported at t=300 and does not reset last_progress,
+        // which still dates from startup. The first unhealthy summary is
+        // therefore immediately eligible on the next observation.
+        assert_eq!(
+            report.observe(&last, start + UNHEALTHY_EVERY),
+            Some(StartupLine::Unhealthy {
+                elapsed: UNHEALTHY_EVERY,
+                tally: last.tally(),
+            })
+        );
+        assert_eq!(
+            report.observe(&last, start + UNHEALTHY_EVERY + Duration::from_secs(299)),
+            None
+        );
+        assert_eq!(
+            report.observe(&last, start + UNHEALTHY_EVERY * 2),
+            Some(StartupLine::Unhealthy {
+                elapsed: UNHEALTHY_EVERY * 2,
+                tally: last.tally(),
+            })
+        );
+        let healthy = snapshot(&[("a", ServiceStatus::Running), ("b", ServiceStatus::Running)]);
+        assert_eq!(
+            report.observe(
+                &healthy,
+                start + UNHEALTHY_EVERY * 2 + Duration::from_secs(300)
+            ),
             None
         );
     }

@@ -235,12 +235,11 @@ pub(super) async fn phase_bootstrap(
     let cfg = ctx.cfg.clone();
     if cfg.tor.circuit_hops == 2 {
         warn!(
-            "tor.circuit_hops=2 reduces anonymity: onion-service circuits have no middle relay. Ordinary exit circuits stay at 3 hops. Intended for censorship circumvention, not anonymity."
+            "tor.circuit_hops=2 reduces anonymity for onion client circuits, which omit the middle relay when vanguards are disabled. Ordinary Tor circuits always use 3 hops. Intended for censorship circumvention, not anonymity."
         );
     }
-    // Vanguards are compiled out (no `vanguards` feature anywhere in the
-    // workspace), so Disabled mode is always in effect and the per-service
-    // field fully controls the server circuit length.
+    // Stable vanguards are enabled only by the onion-service hosting feature;
+    // with hosting absent, the service hop setting still controls the path.
     let service_circuit_hops = cfg
         .onion_services
         .iter()
@@ -248,13 +247,8 @@ pub(super) async fn phase_bootstrap(
         .map(|svc| svc.circuit_hops)
         .unwrap_or(4);
     if service_circuit_hops < 4 {
-        let chain = if service_circuit_hops == 2 {
-            "[bridge, target] (descriptor uploads keep a middle relay)"
-        } else {
-            "[bridge, middle, target]"
-        };
         warn!(
-            "onion_services.circuit_hops={service_circuit_hops} reduces anonymity: server onion circuits are {chain}. Intended for censorship circumvention, not anonymity."
+            "onion_services.circuit_hops={service_circuit_hops} is ignored for onion-service circuits while vanguards are active; those circuits use vanguard-selected paths. Intended for censorship circumvention, not anonymity."
         );
     }
     let preparation = super::global_init::SettingsInit::start(

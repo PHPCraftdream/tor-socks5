@@ -175,6 +175,11 @@ fn build_config_applies_service_circuit_hops_to_path_config() {
         (4, Settings::default()),
     ] {
         let config = build_config(&settings).expect("valid service circuit hop setting builds");
+        #[cfg(feature = "onion-service")]
+        {
+            let v: &arti_client::config::vanguards::VanguardConfig = config.as_ref();
+            assert_eq!(v.mode(), tor_guardmgr::VanguardMode::Lite);
+        }
         assert_eq!(config.path_rules().service_circuit_hops(), hops);
     }
 }

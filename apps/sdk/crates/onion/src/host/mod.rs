@@ -32,14 +32,16 @@
 //! children before the parent returns. Managers hold one of at most MAX_STARTING
 //! launch slots from just before launch until terminal status, the 90 s slot
 //! cap, or shutdown; retry/backoff is 30 s doubling to 5 min, ±20% spread.
-//! Serving is supervised: rendezvous handshakes run behind a 32-slot accept
+//! Serving is supervised: rendezvous handshakes run behind a 16-slot accept
 //! gate (held only for `rend.accept()`), each accepted circuit gets its own
 //! long-lived task, stream permits are per-service first then global
-//! (≤512 process-wide, fairly divided per service), arti enforces a 256
+//! (≤512 process-wide, fairly divided per service, shared by every host in
+//! the process, as is the MAX_STARTING launch gate), arti enforces a 16
 //! per-circuit stream cap, and the manager relaunches a service whose
-//! serving tasks fail or report `Broken`. Forwarding carries a 5-minute
-//! idle timeout, and the local target is connected before the client stream
-//! is accepted (connect-before-accept).
+//! serving tasks fail or report `Broken`. Acquiring a per-service stream
+//! permit waits at most 10 s. Forwarding carries a 5-minute idle timeout,
+//! and the local target is connected before the client stream is accepted
+//! (connect-before-accept).
 //!
 //! The watchdog heals the Tor client *in place* (it never rebuilds the
 //! `TorClient`), so services launched once survive heals; we still read the
@@ -72,6 +74,7 @@ pub(crate) mod start_gate;
 pub mod status;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -83,6 +86,50 @@ use tracing::{error, info, warn};
 use crate::keys;
 use keys::PreparationFailure;
 use status::StatusTracker;
+
+/// Per-group activity shared with the watchdog. Forwarding leases use RAII;
+/// the number of leases is bounded by the existing stream semaphores.
+#[derive(Clone, Default)]
+pub struct GroupActivity {
+    last: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
+    active: Arc<AtomicUsize>,
+}
+
+impl GroupActivity {
+    /// Record activity at the current instant (watchdog idle window).
+    pub fn record(&self) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = Some(tokio::time::Instant::now());
+        }
+    }
+
+    /// Take one forwarding lease; dropping the returned guard ends it.
+    pub fn forwarding(&self) -> ForwardingActivity {
+        self.active.fetch_add(1, Ordering::Relaxed);
+        ForwardingActivity(Arc::clone(&self.active))
+    }
+
+    /// Whether activity was recorded within `window` (or is still live).
+    pub fn recent(&self, now: tokio::time::Instant, window: Duration) -> bool {
+        self.active.load(Ordering::Relaxed) > 0
+            || self
+                .last
+                .lock()
+                .ok()
+                .and_then(|last| *last)
+                .is_some_and(|last| now.saturating_duration_since(last) < window)
+    }
+}
+
+/// RAII guard for one in-flight forwarded stream: the lease count returns to
+/// zero when the last guard drops.
+pub struct ForwardingActivity(Arc<AtomicUsize>);
+
+impl Drop for ForwardingActivity {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 // Used directly in non-test builds or via the cfg(test) HostTestHooks fields.
 #[allow(dead_code)]
@@ -144,6 +191,30 @@ fn beyond_soft_limit(enabled: usize) -> bool {
     enabled > SERVICES_SOFT_LIMIT
 }
 
+/// A process-wide guard for an onion-service keystore directory.
+///
+/// Hold this lock while preparing identities or hosting services that use the
+/// directory. Acquiring it waits only for the configured bounded lock interval;
+/// another process holding the lock is reported as an error.
+pub struct ProcessKeystoreLock {
+    dir: PathBuf,
+    _lock: persist_lock::PathLock,
+}
+
+impl ProcessKeystoreLock {
+    /// Acquire the process keystore lock for `dir`.
+    pub fn acquire(dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            _lock: persist_lock::PathLock::acquire_bounded(dir, persist_lock::CLI_LOCK_WAIT)?,
+        })
+    }
+
+    fn matches(&self, dir: &Path) -> bool {
+        self.dir == dir
+    }
+}
+
 /// Everything the host needs to run the configured onion services.
 ///
 /// The keystore directory ([`OnionHostConfig::keystore_dir`]) is explicit:
@@ -168,8 +239,11 @@ pub struct OnionHostConfig {
     /// The cancellation token: cancels the producer, the managers and every
     /// task they spawned.
     pub token: CancellationToken,
+    /// Optional process-wide keystore guard supplied by a supervisor.
+    process_lock: Option<Arc<ProcessKeystoreLock>>,
     #[cfg(test)]
     test_hooks: Option<HostTestHooks>,
+    pub(crate) activity: Option<GroupActivity>,
 }
 
 impl OnionHostConfig {
@@ -182,6 +256,8 @@ impl OnionHostConfig {
             config_path: None,
             keystore_dir,
             token,
+            activity: None,
+            process_lock: None,
             #[cfg(test)]
             test_hooks: None,
         }
@@ -196,6 +272,19 @@ impl OnionHostConfig {
     /// Set the onion services file location (chainable).
     pub fn with_config_path(mut self, config_path: Option<PathBuf>) -> Self {
         self.config_path = config_path;
+        self
+    }
+
+    /// Reuse an already-held process keystore lock when its directory matches.
+    pub fn with_process_lock(mut self, lock: Arc<ProcessKeystoreLock>) -> Self {
+        self.process_lock = Some(lock);
+        self
+    }
+
+    /// Share watchdog activity with the host (chainable); see
+    /// [`GroupActivity`].
+    pub fn with_activity(mut self, activity: GroupActivity) -> Self {
+        self.activity = Some(activity);
         self
     }
 }
@@ -252,6 +341,8 @@ impl OnionHost {
                 config_path: config.config_path,
                 keystore_dir: config.keystore_dir,
                 token: token.clone(),
+                activity: config.activity,
+                process_lock: config.process_lock,
                 #[cfg(test)]
                 test_hooks: config.test_hooks,
             };
@@ -347,6 +438,8 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
         config_path,
         keystore_dir,
         token,
+        activity,
+        process_lock,
         #[cfg(test)]
         test_hooks,
     } = config;
@@ -378,30 +471,38 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
         .unwrap_or(persist_lock::CLI_LOCK_WAIT);
     #[cfg(not(test))]
     let lock_wait = persist_lock::CLI_LOCK_WAIT;
-    let lock = acquire_keystore_lock(&keystore_dir, &token, lock_probe, lock_wait).await;
-    let _lock = match lock {
-        LockResult::Acquired(guard) => guard,
-        LockResult::Cancelled => {
-            mark_entries_stopped(&tracker, &entries);
-            return;
-        }
-        LockResult::Busy => {
-            tracker.set_all(ServiceFailure::KeystoreLockHeld);
-            error!(
-                "onion services not started: the onion keystore lock is held \
-                 elsewhere (a tor-socks5 onion command or another server instance?)"
-            );
-            return;
-        }
-        LockResult::Unavailable => {
-            tracker.set_all(ServiceFailure::KeystoreUnavailable);
-            error!("onion services not started: the onion keystore lock is unavailable");
-            return;
-        }
-        LockResult::Internal(error) => {
-            tracker.set_all(ServiceFailure::Internal);
-            error!(%error, "onion services not started: lock task panicked");
-            return;
+    let _lock = if let Some(process_lock) = process_lock.filter(|lock| lock.matches(&keystore_dir))
+    {
+        process_lock
+    } else {
+        let lock = acquire_keystore_lock(&keystore_dir, &token, lock_probe, lock_wait).await;
+        match lock {
+            LockResult::Acquired(guard) => Arc::new(ProcessKeystoreLock {
+                dir: keystore_dir.clone(),
+                _lock: guard,
+            }),
+            LockResult::Cancelled => {
+                mark_entries_stopped(&tracker, &entries);
+                return;
+            }
+            LockResult::Busy => {
+                tracker.set_all(ServiceFailure::KeystoreLockHeld);
+                error!(
+                    "onion services not started: the onion keystore lock is held \
+                         elsewhere (a tor-socks5 onion command or another server instance?)"
+                );
+                return;
+            }
+            LockResult::Unavailable => {
+                tracker.set_all(ServiceFailure::KeystoreUnavailable);
+                error!("onion services not started: the onion keystore lock is unavailable");
+                return;
+            }
+            LockResult::Internal(error) => {
+                tracker.set_all(ServiceFailure::Internal);
+                error!(%error, "onion services not started: lock task panicked");
+                return;
+            }
         }
     };
 
@@ -419,7 +520,9 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
         .and_then(|hooks| hooks.prepare_all.clone());
     #[cfg(not(test))]
     let preparation_hook: Option<Arc<PrepareAllHook>> = None;
+    let preparation_lock = Arc::clone(&_lock);
     let prepared = tokio::task::spawn_blocking(move || {
+        let _process_lock = preparation_lock;
         if preparation_token.is_cancelled() {
             return None;
         }
@@ -455,14 +558,16 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
     }
 
     // Gradual start: managers spawn in services-file order and the gate
-    // hands freed slots out FIFO, so services launch in file order.
-    let gate = start_gate::StartGate::new();
+    // hands freed slots out FIFO, so services launch in file order. The
+    // gate and the global stream budget are process-wide shared
+    // (`LazyLock` handles): two concurrent hosts in one process draw from
+    // the same MAX_STARTING slots and the same ≤512 stream budget; each
+    // host still owns its own keystore lock and identities.
+    let gate = start_gate::shared_gate();
     // The global stream budget, divided fairly among the enabled services
     // (each manager gets its share; see `serve::per_service_stream_cap`).
     let stream_cap = serve::per_service_stream_cap(entries.len());
-    let global_streams = Arc::new(tokio::sync::Semaphore::new(
-        serve::MAX_TOTAL_CONCURRENT_STREAMS,
-    ));
+    let global_streams = start_gate::shared_streams();
     let mut managers = tokio::task::JoinSet::new();
     for service in prepared {
         if token.is_cancelled() {
@@ -495,6 +600,7 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
             global_streams.clone(),
             token.clone(),
             tracker.clone(),
+            activity.clone(),
             #[cfg(test)]
             service_launched,
             #[cfg(test)]
@@ -510,10 +616,9 @@ async fn run_services(config: OnionHostConfig, tracker: StatusTracker) {
     startup_report.abort();
 }
 
-/// Log the startup progress and its outcome: a progress line (at most every
-/// 15 s) while services still wait for a status, then one final line with the
-/// tally and the time to the first status. Event-driven (no timers); ends
-/// after the final line, at shutdown, or when the tracker is gone.
+/// Log startup progress at most every 15 s while services still wait for a
+/// status, then report unhealthy services every five minutes once all services
+/// have reported. Ends at shutdown or when the tracker is gone.
 async fn report_startup(
     mut statuses: tokio::sync::watch::Receiver<status::OnionHostStatus>,
     token: CancellationToken,
@@ -533,30 +638,53 @@ async fn report_startup(
                 broken = tally.broken,
                 "onion services starting"
             ),
+            Some(status::StartupLine::Unhealthy { elapsed, tally }) => warn!(
+                elapsed_s = status::secs(elapsed),
+                running = tally.running,
+                degraded = tally.degraded,
+                unreachable = tally.unreachable,
+                broken = tally.broken,
+                failed = tally.ended,
+                "onion services remain degraded, unreachable, failed, or broken"
+            ),
             Some(status::StartupLine::Done {
                 elapsed,
                 tally,
                 median,
                 slowest,
             }) => {
-                info!(
-                    elapsed_s = status::secs(elapsed),
-                    median_first_status_s = status::secs(median),
-                    slowest_first_status_s = status::secs(slowest),
-                    running = tally.running,
-                    degraded = tally.degraded,
-                    unreachable = tally.unreachable,
-                    broken = tally.broken,
-                    ended = tally.ended,
-                    "onion services: every service has reported a status"
-                );
-                return;
+                let all_failed =
+                    !snapshot.services.is_empty() && tally.ended == snapshot.services.len();
+                if all_failed {
+                    error!(
+                        elapsed_s = status::secs(elapsed),
+                        running = tally.running,
+                        degraded = tally.degraded,
+                        unreachable = tally.unreachable,
+                        broken = tally.broken,
+                        failed = tally.ended,
+                        "onion services: every service has reported a status"
+                    );
+                } else {
+                    info!(
+                        elapsed_s = status::secs(elapsed),
+                        median_first_status_s = status::secs(median),
+                        slowest_first_status_s = status::secs(slowest),
+                        running = tally.running,
+                        degraded = tally.degraded,
+                        unreachable = tally.unreachable,
+                        broken = tally.broken,
+                        ended = tally.ended,
+                        "onion services: every service has reported a status"
+                    );
+                }
             }
             None => {}
         }
         tokio::select! {
             biased;
             () = token.cancelled() => return,
+            () = tokio::time::sleep(status::UNHEALTHY_EVERY), if report.is_done() => {},
             changed = statuses.changed() => {
                 if changed.is_err() {
                     return;

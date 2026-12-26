@@ -82,6 +82,27 @@ fn duplicate_nicknames_are_rejected() {
 }
 
 #[test]
+fn case_alias_nicknames_are_rejected_but_single_mixed_case_is_preserved() {
+    let src = config_with_services(&format!(
+        "{}{}",
+        service("Web", "80=127.0.0.1:8080"),
+        service("web", "443=127.0.0.1:8443")
+    ));
+    let err = parse(&src).expect_err("case alias rejected");
+    assert!(
+        err.contains("differs from an earlier entry only in case"),
+        "{err}"
+    );
+
+    let cfg = parse(&config_with_services(&service(
+        "MiXeD",
+        "80=127.0.0.1:8080",
+    )))
+    .expect("single mixed-case nickname accepted");
+    assert_eq!(cfg.services[0].nickname, "MiXeD");
+}
+
+#[test]
 fn duplicate_onion_port_within_one_service_is_rejected() {
     let src = config_with_services(&service("web", "80=127.0.0.1:8080, 80=127.0.0.1:8081"));
     let err = parse(&src).expect_err("rejected");

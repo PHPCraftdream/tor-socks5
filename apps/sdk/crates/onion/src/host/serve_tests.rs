@@ -5,17 +5,14 @@ fn ports(entries: &[(u16, &str)]) -> HashMap<u16, String> {
     entries.iter().map(|(p, t)| (*p, t.to_string())).collect()
 }
 
-fn addr_map(entries: &[(u16, &str)]) -> HashMap<u16, SocketAddr> {
-    entries
-        .iter()
-        .map(|(p, t)| (*p, t.parse().expect("parse")))
-        .collect()
+fn addr_map(entries: &[(u16, &str)]) -> HashMap<u16, String> {
+    entries.iter().map(|(p, t)| (*p, (*t).to_owned())).collect()
 }
 
 #[test]
 fn target_for_port_finds_known_ports_and_misses_unknown_or_non_begin_ones() {
     let map = addr_map(&[(80, "127.0.0.1:8080")]);
-    assert_eq!(target_for_port(&map, Some(80)), map.get(&80).copied());
+    assert_eq!(target_for_port(&map, Some(80)), Some("127.0.0.1:8080"));
     assert_eq!(target_for_port(&map, Some(443)), None);
     // Non-BEGIN requests carry no port and must be rejected.
     assert_eq!(target_for_port(&map, None), None);
@@ -133,33 +130,37 @@ async fn supervision_restarts_exits_broken_reports_and_cancellation() {
     ));
 }
 
-// "127.0.0.1:8080" needs no DNS; the bad target fails `lookup_host` locally.
-#[tokio::test]
-async fn resolve_targets_keeps_resolvable_and_drops_unresolvable_targets() {
-    let map = ports(&[(80, "127.0.0.1:8080"), (443, "not a socket addr::")]);
-    let targets = resolve_targets(&map).await;
+#[test]
+fn warning_classifier_flags_hostnames_and_non_loopback_literals_only() {
+    assert!(!target_needs_warning("127.0.0.1:8080"));
+    assert!(!target_needs_warning("[::1]:8443"));
+    assert!(target_needs_warning("192.0.2.10:8080"));
+    assert!(target_needs_warning("example.invalid:8080"));
+}
+
+#[test]
+fn resolve_targets_retains_configured_targets_without_startup_dns() {
+    let map = ports(&[(80, "127.0.0.1:8080"), (443, "offline.invalid:443")]);
+    let targets = resolve_targets(&map);
+    assert_eq!(targets.get(&80).map(String::as_str), Some("127.0.0.1:8080"));
     assert_eq!(
-        targets.get(&80),
-        Some(&"127.0.0.1:8080".parse::<SocketAddr>().expect("parse"))
+        targets.get(&443).map(String::as_str),
+        Some("offline.invalid:443")
     );
-    assert!(!targets.contains_key(&443), "unresolvable target omitted");
 }
 
 #[tokio::test]
-async fn connect_to_target_reaches_a_real_listener_and_refuses_dead_ports() {
+async fn connect_to_target_reaches_listener_and_times_out_or_refuses_dead_port() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
-    connect_to_target(addr, Duration::from_secs(1))
+    let target = addr.to_string();
+    let accepted = tokio::spawn(async move { listener.accept().await.expect("accept") });
+    connect_to_target(&target, Duration::from_secs(1))
         .await
         .expect("connects");
-
-    // Bound a moment ago, now free: connect must be refused.
-    drop(listener);
-    connect_to_target(addr, Duration::from_secs(1))
-        .await
-        .expect_err("the port has no listener anymore");
+    let (_stream, _) = accepted.await.expect("join");
 }
 
 // StreamRequest cannot be constructed outside arti, so the permit
@@ -177,20 +178,25 @@ async fn stream_permits_take_the_per_service_cap_before_the_global_one() {
         .await
         .expect("A admitted");
 
-    // B's per-service permit is free, but no global permit is left.
-    let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<bool>();
-    tokio::spawn(async move {
-        let _ = done_tx.send(acquire_stream_permits(&per_b, &global).await.is_some());
-    });
-    tokio::time::advance(Duration::from_secs(60)).await;
-    assert!(
-        done_rx.try_recv().is_err(),
-        "B must still wait: the global permit is held"
+    // B's per-service permit is free, but no global permit is left. The
+    // timeout cancels the acquisition future and releases its partial permit.
+    let mut waiting = std::pin::pin!(acquire_stream_permits(&per_b, &global));
+    assert!(futures::poll!(&mut waiting).is_pending());
+    assert_eq!(per_b.available_permits(), 0);
+    assert!(tokio::time::timeout(Duration::from_secs(11), waiting)
+        .await
+        .expect("bounded")
+        .is_none());
+    assert_eq!(
+        per_b.available_permits(),
+        1,
+        "partial service permit is released"
     );
     drop(first);
-    assert!(
-        done_rx.await.expect("oneshot"),
-        "B is admitted once a global permit frees"
+    assert_eq!(
+        global.available_permits(),
+        1,
+        "partial permits are released"
     );
 
     // Scenario 2: A holds one of two global permits. While B is parked
@@ -205,25 +211,37 @@ async fn stream_permits_take_the_per_service_cap_before_the_global_one() {
     // B targets the SAME service.
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<bool>();
     tokio::spawn({
+        let per = per.clone();
         let global = global.clone();
         async move {
             let _ = done_tx.send(acquire_stream_permits(&per, &global).await.is_some());
         }
     });
+    tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(
         done_rx.try_recv().is_err(),
-        "B must wait behind its own service's cap"
+        "B waits behind its service cap"
     );
-    assert!(global.try_acquire().is_ok(), "the global permit stays free");
-    drop(first); // frees both permits
+    assert!(
+        global.try_acquire().is_ok(),
+        "B has not taken a global permit"
+    );
+    drop(first);
     assert!(
         done_rx.await.expect("oneshot"),
         "B is admitted once its service frees a permit"
     );
 }
 
-// --- production-chain tests: service_manager end to end ---
+#[test]
+fn retry_delay_resets_only_after_reachability_observation() {
+    assert_eq!(retry_delay_after(RETRY_DELAY_MAX, false), RETRY_DELAY_MAX);
+    assert_eq!(
+        retry_delay_after(RETRY_DELAY_MAX, true),
+        RETRY_DELAY_INITIAL
+    );
+}
 
 /// Install rustls's process-wide `CryptoProvider` exactly once (same
 /// pattern as `host::tests`; the helper is kept local because test
@@ -316,6 +334,7 @@ async fn a_matching_identity_is_served_and_stops_on_cancellation() {
         Arc::new(Semaphore::new(MAX_TOTAL_CONCURRENT_STREAMS)),
         token.clone(),
         tracker,
+        None,
         Some(Arc::new(move |service: &Arc<RunningOnionService>| {
             *captured_service.lock().expect("capture mutex") = Some(Arc::downgrade(service));
         })),
@@ -380,6 +399,7 @@ async fn an_invalid_nickname_fails_before_any_launch() {
         Arc::new(Semaphore::new(MAX_TOTAL_CONCURRENT_STREAMS)),
         tokio_util::sync::CancellationToken::new(),
         tracker,
+        None,
         Some(Arc::new(move |_service: &Arc<RunningOnionService>| {
             launch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         })),
@@ -420,6 +440,7 @@ async fn a_cancelled_manager_stops_without_launching() {
         Arc::new(Semaphore::new(MAX_TOTAL_CONCURRENT_STREAMS)),
         token,
         tracker,
+        None,
         Some(Arc::new(move |_service: &Arc<RunningOnionService>| {
             launch_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         })),

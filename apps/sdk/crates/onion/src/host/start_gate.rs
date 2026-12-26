@@ -6,7 +6,7 @@
 //! shutdown — then it is released and the next service launches; the service
 //! itself keeps running.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -20,6 +20,26 @@ pub(crate) const MAX_STARTING: usize = 4;
 /// status; the cap covers the whole launch phase (launch, address wait,
 /// status wait), not just the tail.
 const START_SLOT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The process-wide launch gate: every host shares one slot budget.
+static SHARED_GATE: LazyLock<StartGate> = LazyLock::new(StartGate::new);
+
+/// A handle to the process-wide gate; clones share one semaphore.
+pub(crate) fn shared_gate() -> StartGate {
+    SHARED_GATE.clone()
+}
+
+/// The process-wide stream semaphore, capped by the global stream budget.
+static SHARED_STREAMS: LazyLock<Arc<tokio::sync::Semaphore>> = LazyLock::new(|| {
+    Arc::new(tokio::sync::Semaphore::new(
+        super::serve::MAX_TOTAL_CONCURRENT_STREAMS,
+    ))
+});
+
+/// A handle to the process-wide stream semaphore.
+pub(crate) fn shared_streams() -> Arc<tokio::sync::Semaphore> {
+    SHARED_STREAMS.clone()
+}
 
 /// Hands out the launch slots. `Clone` shares one semaphore.
 #[derive(Clone)]
@@ -338,5 +358,14 @@ mod tests {
         assert_eq!(SlotRelease::Shutdown.as_str(), "shutdown");
         assert_eq!(SlotRelease::Status.as_str(), "status");
         assert_eq!(SlotRelease::Cap.as_str(), "cap");
+    }
+
+    /// Handles to each process-wide static are pointer-identical.
+    #[tokio::test]
+    async fn shared_handles_are_process_wide_statics() {
+        let (a, b) = (shared_gate(), shared_gate());
+        assert!(Arc::ptr_eq(&a.permits, &b.permits));
+        let (sa, sb) = (shared_streams(), shared_streams());
+        assert!(Arc::ptr_eq(&sa, &sb));
     }
 }

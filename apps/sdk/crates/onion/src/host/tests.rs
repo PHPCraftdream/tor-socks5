@@ -1,6 +1,22 @@
 use super::*;
 
-// Retry-spread scaling (pure, no runtime).
+#[test]
+fn process_keystore_lock_blocks_a_second_lock_for_same_directory() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let keystore = dir.path().join("keystore");
+    std::fs::create_dir_all(&keystore).expect("create keystore");
+
+    let guard = ProcessKeystoreLock::acquire(&keystore).expect("acquire process lock");
+    assert!(guard.matches(&keystore));
+    assert!(persist_lock::PathLock::acquire_bounded(&keystore, Duration::ZERO).is_err());
+    let shared = Arc::new(guard);
+    let retained = Arc::clone(&shared);
+    drop(shared);
+    assert!(persist_lock::PathLock::acquire_bounded(&keystore, Duration::ZERO).is_err());
+    drop(retained);
+    assert!(persist_lock::PathLock::acquire_bounded(&keystore, Duration::ZERO).is_ok());
+}
+
 #[test]
 fn the_spread_stays_within_twenty_percent() {
     assert_eq!(spread_millis(30_000, 0), 24_000);
