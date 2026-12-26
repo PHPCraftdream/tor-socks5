@@ -138,3 +138,23 @@ fn http_error_control_logs_class_only_with_no_status() {
         "Http carries no status; the field must be absent, got: {logged}"
     );
 }
+
+#[tokio::test]
+async fn collect_fetch_results_keeps_first_5000_lines_per_source() {
+    let body = (1..=5_001)
+        .map(|port| format!("192.0.2.1:{port}\n"))
+        .collect();
+    let handles = vec![
+        handle("large", Ok(body)),
+        handle("next", Ok("192.0.2.2:5002".to_owned())),
+    ];
+    let (merged, outcomes) = collect_fetch_results(handles).await;
+
+    assert_eq!(outcomes.len(), 2);
+    assert_eq!(outcomes[0].bridges_extracted, 5_000);
+    let retained = outcomes[0].bridges.iter().map(|b| b.addr.port());
+    assert!(retained.eq(1..=5_000));
+    assert_eq!(outcomes[1].bridges_extracted, 1);
+    let ports = merged.iter().map(|b| b.addr.port());
+    assert!(ports.eq((1..=5_000).chain([5_002])));
+}

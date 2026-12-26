@@ -4,7 +4,24 @@ Parallel TCP reachability probing and latency ranking for Tor bridge lines, plus
 
 Made for bridge managers facing the cold-start problem: arti's guard manager walks configured bridges one at a time with long back-offs, which is miserable when half the list is dead. This crate probes every bridge concurrently (bounded in-flight attempts), then hands back the live ones sorted by latency, fastest first — so the first connection attempt lands on a bridge that answers.
 
-Transport-aware: for most transports the probe target is the bridge's `addr`, but webtunnel hides its real endpoint in the `url=` parameter (with an optional `addr=` override), and the probe resolves and connects accordingly. Bridges a round could not actually test — resolver outage, DNS down — come back as `unmeasured`, not as failures; callers that track health need that difference.
+## Probe targets
+
+`usable_for_tor` checks the relay IP or, for WebTunnel, the effective dial
+host (`addr=` overrides `url=`), not the ORPort placeholder or TLS name.
+It rejects `localhost` and `local` names and their subdomains. It also checks
+noncanonical IPv4 spellings after normalization. Blocked ranges:
+
+- IPv4: `0/8`, private, loopback, link-local, `100.64.0.0/10`, multicast and
+  reserved space including broadcast. TEST-NET remains allowed.
+- IPv6: `::/96` (including unspecified and loopback), IPv4-mapped, unique-local,
+  link-local, site-local, multicast and `2001:db8::/32`.
+
+Admission does not resolve names. Before dialing, the probe checks up to three
+selected addresses from DNS, cache or fallback hints. Any blocked address in
+that set makes the probe `Unreachable` without dialing. It does not inspect
+unselected records or resolve again before connecting. This is a probe check,
+not a filter on DNS helpers or separate transport connections. Resolver errors
+and timeouts are `Unmeasured`, not evidence of a dead bridge.
 
 ## Usage
 

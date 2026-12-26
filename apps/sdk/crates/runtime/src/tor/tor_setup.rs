@@ -138,32 +138,15 @@ async fn build_tor_settings_inner(
         settings.pre_endpoint = Some(arti_wrapper::Socks5PreEndpoint::from_pool_member(endpoint));
         return Ok((settings, Vec::new()));
     }
-    // Identity exclusions shared across retries: a bridge pruned by an
-    // earlier round's `update_health_and_prune` (store entry removed or
-    // retired) must not be re-probed from ANY source in later rounds.
-    let exclusions = Arc::new(Mutex::new(HashSet::<BridgeIdentity>::new()));
     let (mut probed, mut alive) = if mode == StartupProbeMode::Cold {
-        let exclusions = exclusions.clone();
-        retry_startup_probe(move || {
-            let exclusions = exclusions.clone();
-            async move {
-                let excluded = exclusions.lock().unwrap().clone();
-                let outcome =
-                    probe_round_for_settings(cfg, config_path, &[], true, &excluded).await?;
-                exclusions.lock().unwrap().extend(outcome.newly_pruned);
-                Ok(outcome.result)
-            }
-        })
-        .await?
+        retry_startup_probe(|| probe_round_for_settings(cfg, config_path, true)).await?
     } else {
         // Preserving-live runs exactly one round — even when `live` is empty.
         // With nothing live the round may still use the obfs4/seed fallbacks,
         // as it did before the retry loop existed.
-        let excluded = exclusions.lock().unwrap().clone();
-        probe_round_for_settings(cfg, config_path, live, live.is_empty(), &excluded)
+        probe_round_for_settings(cfg, config_path, live.is_empty())
             .await?
-            .result
-            .ok_or_else(|| no_reachable_bridge_error(cfg))?
+            .ok_or_else(no_reachable_bridge_error)?
     };
 
     // Update bridge health (success resets, failure bumps once per window)
@@ -194,7 +177,7 @@ async fn build_tor_settings_inner(
     }
 
     if alive.is_empty() {
-        return Err(no_reachable_bridge_error(cfg));
+        bail!("no reachable bridge remained after health ranking");
     }
 
     let bridges: Vec<_> = alive.into_iter().map(|(bridge, _)| bridge).collect();
@@ -359,8 +342,7 @@ fn scripted_probe_round(
 }
 
 /// Runs inside the startup/shutdown `select!`; dropping this future is the
-/// cancellation path, and earlier probe rounds may already have persisted
-/// health before cancellation lands.
+/// cancellation path. Unsuccessful rounds do not write health.
 async fn retry_startup_probe<T, F, Fut>(probe: F) -> Result<T>
 where
     F: FnMut() -> Fut,
@@ -411,16 +393,8 @@ where
     }
 }
 
-fn no_reachable_bridge_error(cfg: &Config) -> anyhow::Error {
-    anyhow::anyhow!(
-        "no reachable bridge responded to a TCP handshake within {BRIDGE_PROBE_TIMEOUT:?} \
-         (configured bridges{})",
-        if cfg.bridges.use_seeds {
-            " and built-in seeds"
-        } else {
-            ""
-        }
-    )
+fn no_reachable_bridge_error() -> anyhow::Error {
+    anyhow::anyhow!("no reachable bridge responded within {BRIDGE_PROBE_TIMEOUT:?}")
 }
 
 /// One probe round's measured outcome: every attempted bridge with its
@@ -429,121 +403,52 @@ type MeasuredRound = (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>);
 
 /// Candidate sources shared by `probe_startup_round`'s fallback probes.
 struct RoundSources<'a> {
-    excluded: &'a HashSet<BridgeIdentity>,
+    store: Option<&'a BridgeStore>,
     cfg: &'a Config,
     config_path: &'a Path,
 }
 
-/// Outcome of one startup probe round. `result` is `Some` when anything
-/// answered; `newly_pruned` holds identities the round's health write
-/// pruned (store entry removed at `max_fails`, or retired) — added to the
-/// retry-shared exclusion set.
-struct RoundOutcome {
-    result: Option<MeasuredRound>,
-    newly_pruned: HashSet<BridgeIdentity>,
-}
-
-/// Probe one startup round against the CURRENT state: the bridge list is
-/// re-filtered against the health store and the retry-shared exclusions, so a
-/// bridge pruned by the previous round's `update_health_and_prune` is neither
-/// re-probed nor able to reach the resulting settings. `live` bridges are
-/// protected before any health write. Every candidate source (config,
-/// obfs4 fallback, seed file) is also filtered by the retry-shared
-/// `excluded` identity set. Returns `None` when a full round ran but
-/// nothing responded.
+/// No success means a possible outage, not evidence against any bridge.
+/// Retry with fresh health data rather than treating absent records as pruned.
 async fn probe_round_for_settings(
     cfg: &Config,
     config_path: &Path,
-    live: &[BridgeLine],
     allow_transport_and_seed_fallback: bool,
-    excluded: &HashSet<BridgeIdentity>,
-) -> Result<RoundOutcome> {
-    let parsed_bridges = fresh_parsed_bridges(cfg, config_path).await?;
-    // Pruned identities stay excluded no matter which source lists them
-    // again (config row or `.seeds` entry).
-    let parsed_bridges: Vec<BridgeLine> = parsed_bridges
-        .into_iter()
-        .filter(|bridge| !excluded.contains(&bridge_identity(bridge)))
-        .collect();
+) -> Result<Option<MeasuredRound>> {
+    let (parsed_bridges, store) = fresh_parsed_bridges(cfg, config_path).await?;
     let preferred_bridges = preferred_transport_bridges(&parsed_bridges, cfg);
     let active_probe_bridges = select_active_probe_bridges(&preferred_bridges, config_path).await;
     let probing_all_preferred = active_probe_bridges.len() == preferred_bridges.len();
-    let Some((mut probed, alive)) = probe_startup_round(
+    let Some((probed, alive)) = probe_startup_round(
         &parsed_bridges,
         &preferred_bridges,
         &active_probe_bridges,
         probing_all_preferred,
         allow_transport_and_seed_fallback,
         &RoundSources {
-            excluded,
+            store: store.as_ref(),
             cfg,
             config_path,
         },
     )
     .await
     else {
-        return Err(no_reachable_bridge_error(cfg));
-    };
-    if alive.is_empty() {
-        // Before writing any health failure: a live bridge identity that did
-        // not answer this round must not be recorded as a probe failure.
-        retain_probe_observations(&mut probed, live, &alive);
-        let mut newly_pruned = HashSet::new();
-        if !probed.is_empty() {
-            // The prune pass covers the whole store, so it can also remove a
-            // bridge that was `Unmeasured` (not in `probed`) this round.
-            if let Some((_, pruned)) =
-                update_health_and_prune_reporting(config_path, &probed, &[], cfg, None, &[]).await
-            {
-                newly_pruned.extend(pruned.iter().map(bridge_identity));
-            }
+        if allow_transport_and_seed_fallback && cfg.bridges.use_seeds {
+            bail!("no eligible bridges to probe; add bridges to the config or the .seeds file");
         }
-        newly_pruned.extend(detect_pruned_identities(config_path, &probed).await);
-        Ok(RoundOutcome {
-            result: None,
-            newly_pruned,
-        })
-    } else {
-        Ok(RoundOutcome {
-            result: Some((probed, alive)),
-            newly_pruned: HashSet::new(),
-        })
-    }
-}
-
-/// After a round's `update_health_and_prune`, identify which of the round's
-/// probed identities were pruned: their store entry was removed (reached
-/// `max_fails`) or retired. Detection is by store membership — NOT config
-/// membership — so a seed-only bridge with no config row is caught too. A
-/// merely dead probe still inside its `max_fails` window keeps its store
-/// entry and remains eligible for later rounds.
-async fn detect_pruned_identities(
-    config_path: &Path,
-    probed: &[BridgeLine],
-) -> HashSet<BridgeIdentity> {
-    let Ok(store) = crate::bridge_maintenance::run_blocking_at(
-        Site::SetupStoreLoad,
-        BridgeStore::resolve_path(config_path),
-        |path| BridgeStore::load(path.to_path_buf()),
-    )
-    .await
-    else {
-        // Store unreadable: nothing was provably pruned; keep retrying the
-        // full candidate list rather than excluding on a guess.
-        return HashSet::new();
+        bail!("no eligible bridges to probe; add bridges to the config");
     };
-    probed
-        .iter()
-        .filter(|bridge| store.health_snapshot(bridge).is_none() || store.is_retired(bridge))
-        .map(bridge_identity)
-        .collect()
+    Ok((!alive.is_empty()).then_some((probed, alive)))
 }
 
-/// Parsed bridges for one startup round: the caller's config (it may be an
-/// in-memory one that differs from the file; bridges pruned by an earlier
-/// round are dropped by the `excluded` set, not by re-reading the file),
-/// then the health-store retirement filter.
-async fn fresh_parsed_bridges(cfg: &Config, config_path: &Path) -> Result<Vec<BridgeLine>> {
+pub(crate) fn eligible(store: &BridgeStore, bridge: &BridgeLine, limit: u32) -> bool {
+    !store.is_retired(bridge) && (limit == 0 || store.circuit_fails(bridge) < limit)
+}
+
+async fn fresh_parsed_bridges(
+    cfg: &Config,
+    config_path: &Path,
+) -> Result<(Vec<BridgeLine>, Option<BridgeStore>)> {
     let parsed = cfg
         .bridges
         .parsed()
@@ -569,12 +474,10 @@ async fn fresh_parsed_bridges(cfg: &Config, config_path: &Path) -> Result<Vec<Br
         |path| BridgeStore::load(path.to_path_buf()),
     )
     .await;
-    if let Ok(store) = loaded {
-        parsed_bridges.retain(|bridge| {
-            !store.is_retired(bridge) && store.circuit_fails(bridge) < cfg.bridges.max_circuit_fails
-        });
+    if let Ok(store) = &loaded {
+        parsed_bridges.retain(|bridge| eligible(store, bridge, cfg.bridges.max_circuit_fails));
     }
-    Ok(parsed_bridges)
+    Ok((parsed_bridges, loaded.ok()))
 }
 
 async fn probe_startup_round(
@@ -645,11 +548,13 @@ async fn probe_startup_round(
         )
         .await
         .unwrap_or_default();
-        // A pruned identity must not be re-probed just because the seed file
-        // still lists it.
         let seeds: Vec<BridgeLine> = seeds
             .into_iter()
-            .filter(|bridge| !sources.excluded.contains(&bridge_identity(bridge)))
+            .filter(|bridge| {
+                sources.store.is_none_or(|store| {
+                    eligible(store, bridge, sources.cfg.bridges.max_circuit_fails)
+                })
+            })
             .collect();
         if !seeds.is_empty() {
             attempted = true;
@@ -846,28 +751,6 @@ pub(crate) async fn update_health_and_prune(
     observation_sink: Option<&crate::arti_observability::ObservationSink>,
     candidates: &[BridgeLine],
 ) -> Option<Vec<BridgeLine>> {
-    update_health_and_prune_reporting(
-        config_path,
-        probed,
-        alive,
-        cfg,
-        observation_sink,
-        candidates,
-    )
-    .await
-    .map(|(ranked, _)| ranked)
-}
-
-/// [`update_health_and_prune`] that also returns the bridges the prune pass
-/// removed (the second element).
-async fn update_health_and_prune_reporting(
-    config_path: &Path,
-    probed: &[BridgeLine],
-    alive: &[(BridgeLine, Duration)],
-    cfg: &Config,
-    observation_sink: Option<&crate::arti_observability::ObservationSink>,
-    candidates: &[BridgeLine],
-) -> Option<(Vec<BridgeLine>, Vec<BridgeLine>)> {
     let window = Duration::from_secs(cfg.bridges.fail_window_mins.saturating_mul(60));
     let circuit_window = Duration::from_secs(
         cfg.bridges
@@ -954,7 +837,7 @@ async fn update_health_and_prune_reporting(
     let ranked = Arc::try_unwrap(ranked)
         .map(|lock| lock.into_inner().unwrap())
         .unwrap_or_default();
-    Some((ranked, pruned))
+    Some(ranked)
 }
 
 /// Remove the given (dead) bridges from `lines` in the bridges file on disk,
@@ -969,6 +852,20 @@ fn prune_bridges_from_config(path: &Path, dead: &[BridgeLine]) -> Result<usize> 
     let mut cfg = Config::load_with_override(Some(path))
         .context("reloading config to prune dead bridges")?
         .into_config();
+    // Decide against the locked snapshot. Duplicate lines, hints and
+    // unusable addresses cannot stand in for distinct fallback bridges.
+    let survivors: HashSet<_> = cfg
+        .bridges
+        .lines
+        .iter()
+        .filter_map(|line| line.parse::<BridgeLine>().ok())
+        .filter(bridge_probe::usable_for_tor)
+        .map(|bridge| bridge_identity(&bridge))
+        .filter(|key| !dead_keys.contains(key))
+        .collect();
+    if survivors.len() < 3 {
+        return Ok(0);
+    }
     let before = cfg.bridges.lines.len();
     cfg.bridges
         .lines

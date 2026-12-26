@@ -97,26 +97,57 @@ pub(crate) use webtunnel_upgrade::webtunnel_upgrade_probe;
 #[cfg(test)]
 pub(crate) use webtunnel_upgrade::{post_connect_io_failure, UpgradeFailure};
 
-/// Return whether a bridge address is a real network endpoint rather than a
-/// documentation/test placeholder.  The public webtunnel collector currently
-/// publishes `2001:db8::/32` addresses; that prefix is reserved by RFC 3849
-/// and can never identify a reachable Tor relay.  Keeping this check here
-/// gives every consumer (config loading, source fetches, and probes) one
-/// canonical policy. Loopback and IPv4 documentation ranges remain accepted
-/// because the probe crate deliberately supports local test listeners and
-/// callers may use them in offline integration tests.
-///
-/// Exception: webtunnel bridges legitimately carry a `2001:db8::/32` ORPort
-/// placeholder — the real endpoint lives in the `url=`/`addr=` param (see
-/// `resolve_probe_target`), so the RFC 3849 check must not apply to them.
+// IPv4 TEST-NET fixtures remain supported. RFC 3849 addresses are only
+// acceptable as unused WebTunnel ORPort placeholders, never dial targets.
+fn allowed_probe_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !ip.is_private()
+                && !ip.is_loopback()
+                && !ip.is_link_local()
+                && a != 0
+                && a < 224 // excludes multicast, reserved space and broadcast
+                && !(a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(ip) => {
+            let [first, second, ..] = ip.segments();
+            // Also deny obsolete IPv4-compatible addresses (::/96, including
+            // unspecified and loopback), mapped IPv4 and site-local unicast.
+            ip.to_ipv4().is_none()
+                && !ip.is_multicast()
+                && first & 0xfe00 != 0xfc00
+                && first & 0xff80 != 0xfe80
+                && (first, second) != (0x2001, 0xdb8)
+        }
+    }
+}
+
+fn allowed_dial_host(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return allowed_probe_ip(ip);
+    }
+    // addr= can contain noncanonical IPv4 forms (e.g. 127.1) that
+    // SocketAddr parsing leaves as hostnames. Apply URL normalization too.
+    match url::Host::parse(host) {
+        Ok(url::Host::Ipv4(ip)) => allowed_probe_ip(ip.into()),
+        Ok(url::Host::Ipv6(ip)) => allowed_probe_ip(ip.into()),
+        Ok(url::Host::Domain(name)) => !matches!(
+            name.trim_end_matches('.').rsplit('.').next(),
+            Some("localhost" | "local" | "")
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Check the effective probe endpoint, not a WebTunnel ORPort placeholder.
+/// Hostnames must also pass the IP check after resolution.
 pub fn usable_for_tor(bridge: &BridgeLine) -> bool {
     if bridge.transport.as_deref() == Some("webtunnel") {
-        return bridge.params.contains_key("url") || bridge.params.contains_key("addr");
+        return PreparedTarget::new(&bridge.params)
+            .is_ok_and(|plan| allowed_dial_host(&plan.dial_host));
     }
-    match bridge.addr.ip() {
-        std::net::IpAddr::V4(_) => true,
-        std::net::IpAddr::V6(ip) => !ip.octets().starts_with(&[0x20, 0x01, 0x0d, 0xb8]),
-    }
+    allowed_probe_ip(bridge.addr.ip())
 }
 
 /// Outcome of probing a single bridge.
@@ -466,6 +497,13 @@ pub(super) fn parse_webtunnel_url(url_str: &str) -> Result<url::Url, String> {
     }
 }
 
+// Unit tests can attach a local wire fixture to a TEST-NET address. This
+// runs only after admission, is task-scoped, and never accepts a local input.
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static LOCAL_FIXTURES: Vec<SocketAddr>;
+}
+
 /// Floor for the DNS half of [`resolve_and_probe`].
 ///
 /// `per_bridge_timeout` is sized for a bare TCP handshake (a few seconds), but
@@ -487,12 +525,6 @@ pub(super) async fn resolve_and_probe(
     per_bridge_timeout: Duration,
     resolver_policy: ResolverPolicy,
 ) -> Outcome {
-    if !usable_for_tor(bridge) {
-        return Outcome::Unreachable {
-            reason: "documentation or local-only bridge address".to_owned(),
-        };
-    }
-
     let plan = if bridge.transport.as_deref() == Some("webtunnel") {
         // The TCP target for webtunnel is the fronting web server, which answers
         // whether or not a bridge lives behind it, so a bare connect proves
@@ -511,6 +543,12 @@ pub(super) async fn resolve_and_probe(
             Err(reason) => return Outcome::Unreachable { reason },
         },
     };
+
+    if !allowed_dial_host(&host) {
+        return Outcome::Unreachable {
+            reason: "documentation or local-only bridge address".to_owned(),
+        };
+    }
 
     let resolved_by_dns = host.parse::<IpAddr>().is_err();
     let resolved = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -534,6 +572,33 @@ pub(super) async fn resolve_and_probe(
                 }
             }
         }
+    };
+
+    // Reject the entire answer before either dialer can race a forbidden
+    // candidate. Never re-resolve the hostname between validation and dial.
+    if resolved
+        .addrs
+        .iter()
+        .any(|addr| !allowed_probe_ip(addr.ip()))
+    {
+        return Outcome::Unreachable {
+            reason: "blocked resolved probe address".to_owned(),
+        };
+    }
+
+    #[cfg(test)]
+    let resolved = {
+        let mut result = resolved;
+        let _ = LOCAL_FIXTURES.try_with(|listeners| {
+            for addr in &mut result.addrs {
+                assert_eq!(addr.ip(), std::net::Ipv4Addr::new(192, 0, 2, 42));
+                *addr = *listeners
+                    .iter()
+                    .find(|local| local.ip().is_loopback() && local.port() == addr.port())
+                    .expect("registered test listener");
+            }
+        });
+        result
     };
 
     let (outcome, tried_addrs) = if let Some(plan) = &plan {

@@ -42,7 +42,7 @@ fn source(label: &str, url: &str) -> BridgeSource {
 }
 
 fn candidate(last_octet: u32) -> BridgeLine {
-    format!("10.0.3.{last_octet}:443 4444444444444444444444444444444444444444")
+    format!("203.0.113.{last_octet}:443 4444444444444444444444444444444444444444")
         .parse()
         .expect("valid candidate bridge line")
 }
@@ -167,9 +167,10 @@ async fn top_up_zero_target_is_a_no_op() {
     let config_before = std::fs::read(&path).unwrap();
     let tor = unbootstrapped_tunnel(&dir);
 
-    let promoted = top_up_working_with_pt(&tor, &cfg, &path, 0, crate::pt::PtBinary::Environment)
-        .await
-        .expect("target 0 is success");
+    let promoted =
+        top_up_working_with_pt(&tor, &cfg, &path, 0, crate::pt::PtBinary::Environment, true)
+            .await
+            .expect("target 0 is success");
     assert_eq!(promoted, 0);
     assert_eq!(std::fs::read(&pool_path).unwrap(), pool_before);
     assert_eq!(std::fs::read(&path).unwrap(), config_before);
@@ -193,18 +194,18 @@ async fn top_up_with_empty_pool_and_no_sources_skips_the_refresh_leg() {
     let config_before = std::fs::read(&path).unwrap();
     let tor = unbootstrapped_tunnel(&dir);
 
-    let promoted = top_up_working_with_pt(&tor, &cfg, &path, 1, crate::pt::PtBinary::Environment)
-        .await
-        .expect("nothing to drain is success");
+    let promoted =
+        top_up_working_with_pt(&tor, &cfg, &path, 1, crate::pt::PtBinary::Environment, true)
+            .await
+            .expect("nothing to drain is success");
     assert_eq!(promoted, 0);
     assert!(!CandidatePool::resolve_path(&path).exists());
     assert_eq!(std::fs::read(&path).unwrap(), config_before);
 }
 
 /// H19.3: pool short (one candidate, unreachable offline) and sources
-/// configured — the drain probes and discards the dead candidate, the
-/// refresh leg runs (fetch fails over the unbootstrapped tunnel, logged not
-/// fatal), the second drain finds nothing, and the result is `Ok(0)` with
+/// configured — neither the initial drain nor the retry may consume the
+/// candidate when the entire pass fails. Expect `Ok(0)` with
 /// the working config untouched: a failed replenishment never mutates the
 /// bridge list.
 ///
@@ -224,9 +225,14 @@ async fn top_up_short_pool_exhausts_sources_and_never_touches_the_config() {
     let config_before = std::fs::read(&path).unwrap();
     let tor = unbootstrapped_tunnel(&dir);
 
-    let promoted = top_up_working_with_pt(&tor, &cfg, &path, 1, crate::pt::PtBinary::Environment)
-        .await
-        .expect("a failed replenishment is not an error");
+    let promoted =
+        top_up_working_with_pt(&tor, &cfg, &path, 1, crate::pt::PtBinary::Environment, true)
+            .await
+            .expect("a failed replenishment is not an error");
+    assert_eq!(
+        CandidatePool::load(pool_path).unwrap().take(1),
+        [candidate(3)]
+    );
     assert_eq!(promoted, 0);
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -252,6 +258,7 @@ async fn scripted_top_up(
     let outcome = top_up_with(
         cfg,
         target,
+        true,
         |want| {
             asked.push(want);
             let promoted = script.pop_front().expect("no drain left in the script");
@@ -264,6 +271,24 @@ async fn scripted_top_up(
     )
     .await;
     (outcome, asked, refreshes)
+}
+
+#[tokio::test]
+async fn cooldown_still_drains_once_without_downloading() {
+    let mut requests = Vec::new();
+    let added = top_up_with(
+        &config_with_a_source(),
+        3,
+        false,
+        |want| {
+            requests.push(want);
+            async { Ok(1) }
+        },
+        || async { anyhow::bail!("unexpected download") },
+    )
+    .await
+    .unwrap();
+    assert_eq!((added, requests), (1, vec![3]));
 }
 
 fn config_with_a_source() -> Config {

@@ -1,17 +1,13 @@
 use std::time::Duration;
 
 use bridge_probe::{probe_all, Outcome};
-use tokio::net::TcpListener;
+use std::net::TcpListener;
 
 #[tokio::test]
-async fn local_tcp_probe_reports_live_bridge_and_skips_documentation_address() {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind local listener");
+async fn rejects_local_listener_and_documentation_address_without_dialing() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local listener");
+    listener.set_nonblocking(true).unwrap();
     let live_addr = listener.local_addr().expect("listener address");
-    let accept_task = tokio::spawn(async move {
-        let _ = listener.accept().await;
-    });
 
     let live: bridge_line::BridgeLine =
         format!("obfs4 {live_addr} ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0")
@@ -26,11 +22,13 @@ async fn local_tcp_probe_reports_live_bridge_and_skips_documentation_address() {
             .expect("documentation bridge syntax");
 
     let reports = probe_all(vec![live, documentation], Duration::from_secs(1)).await;
-    accept_task.await.expect("accept task");
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 
     assert_eq!(reports.len(), 2);
-    assert!(reports.iter().any(|report| report.is_reachable()));
-    assert!(reports.iter().any(|report| {
+    assert!(reports.iter().all(|report| {
         matches!(&report.outcome, Outcome::Unreachable { reason } if reason.contains("documentation"))
     }));
 }

@@ -16,17 +16,12 @@ pub fn parse_bridges_from_body(body: &str) -> Vec<BridgeLine> {
         .collect()
 }
 
-/// Unified admission predicate shared with the runtime candidate pool: a
-/// bridge must both look like a real network endpoint for Tor
-/// (`usable_for_tor`: no documentation `2001:db8::/32` ORPort outside
-/// webtunnel) and have a public-source-plausible transport endpoint (no
-/// reserved/placeholder zone: `yourdomain`, `*.invalid`, single-label
-/// hosts, …). Everything pooled, loaded, or probed passes this one gate.
+/// Check the effective IP (including WebTunnel addr= precedence) and
+/// reject public-source template names. DNS answers are checked at dial time.
 pub fn is_probe_safe(bridge: &BridgeLine) -> bool {
-    usable_for_tor(bridge) && source_endpoint_is_valid(bridge)
-}
-
-fn source_endpoint_is_valid(bridge: &BridgeLine) -> bool {
+    if !usable_for_tor(bridge) {
+        return false;
+    }
     if bridge.transport.is_none() {
         return true;
     }
@@ -173,20 +168,64 @@ mod source_endpoint_tests {
         // Probe semantics: a WebTunnel bridge whose url= cannot build a
         // PreparedTarget is unusable, regardless of a valid addr=.
         let bridge: BridgeLine = "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=:::: addr=pt.edge.net:9001 ver=0.0.3".parse().unwrap();
-        assert!(!source_endpoint_is_valid(&bridge));
+        assert!(!is_probe_safe(&bridge));
         // The probe's scheme check is part of the identity too.
         let ftp: BridgeLine = "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=ftp://pt.edge.net/x addr=pt.edge.net:9001 ver=0.0.3".parse().unwrap();
-        assert!(!source_endpoint_is_valid(&ftp));
+        assert!(!is_probe_safe(&ftp));
         let no_url: BridgeLine = "webtunnel [2001:db8::1]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 addr=pt.edge.net:9001 ver=0.0.3".parse().unwrap();
-        assert!(!source_endpoint_is_valid(&no_url));
+        assert!(!is_probe_safe(&no_url));
+    }
+
+    #[test]
+    fn source_checks_effective_ip_not_placeholder_or_sni() {
+        let fp = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
+        for host in [
+            "0.0.0.0",
+            "127.0.0.2",
+            "10.0.0.1",
+            "172.31.255.255",
+            "192.168.1.2",
+            "169.254.169.254",
+            "100.64.0.0",
+            "100.127.255.255",
+            "224.0.0.1",
+            "255.255.255.255",
+            "[::]",
+            "[::1]",
+            "[fc00::1]",
+            "[fdff::1]",
+            "[fe80::1]",
+            "[ff02::1]",
+            "[::ffff:127.0.0.1]",
+            "[::ffff:8.8.8.8]",
+            "[2001:db8::1]",
+        ] {
+            for line in [
+                format!("{host}:443 {fp}"),
+                format!("obfs4 {host}:443 {fp} cert=AAA iat-mode=0"),
+                format!("webtunnel [2001:db8::1]:443 {fp} url=https://{host}/x"),
+                format!(
+                    "webtunnel [2001:db8::1]:443 {fp} url=https://edge.example/x addr={host}:443"
+                ),
+            ] {
+                let bridge: BridgeLine = line.parse().unwrap();
+                assert!(!usable_for_tor(&bridge), "{line}");
+                assert!(parse_bridges_from_body(&line).is_empty(), "{line}");
+            }
+        }
+        for host in ["100.63.255.255", "100.128.0.0", "edge.example"] {
+            let line =
+                format!("webtunnel [2001:db8::1]:443 {fp} url=https://127.0.0.1/x addr={host}:443");
+            assert_eq!(parse_bridges_from_body(&line).len(), 1, "{line}");
+        }
     }
 
     #[test]
     fn webtunnel_bracketed_ipv6_url_is_accepted() {
-        let bridge: BridgeLine = "webtunnel [2001:db8::10]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=https://[2001:db8::1]/x ver=0.0.3".parse().unwrap();
-        assert!(source_endpoint_is_valid(&bridge));
+        let bridge: BridgeLine = "webtunnel [2001:db8::10]:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 url=https://[2606:4700:4700::1111]/x ver=0.0.3".parse().unwrap();
+        assert!(is_probe_safe(&bridge));
         let identity = webtunnel_endpoint_identity(&bridge).expect("probe identity");
-        assert_eq!(identity.dial_host, "2001:db8::1");
+        assert_eq!(identity.dial_host, "2606:4700:4700::1111");
         assert!(identity.dial_host.parse::<std::net::IpAddr>().is_ok());
     }
 
@@ -207,10 +246,7 @@ mod source_endpoint_tests {
             )
             .parse()
             .unwrap();
-            assert!(
-                source_endpoint_is_valid(&bridge),
-                "url={url} must be accepted"
-            );
+            assert!(is_probe_safe(&bridge), "url={url} must be accepted");
         }
     }
 
@@ -241,10 +277,7 @@ mod source_endpoint_tests {
             )
             .parse()
             .unwrap();
-            assert!(
-                source_endpoint_is_valid(&bridge),
-                "url={url} must be accepted"
-            );
+            assert!(is_probe_safe(&bridge), "url={url} must be accepted");
         }
     }
 
@@ -261,10 +294,7 @@ mod source_endpoint_tests {
             )
             .parse()
             .unwrap();
-            assert!(
-                !source_endpoint_is_valid(&bridge),
-                "url={url} must be rejected"
-            );
+            assert!(!is_probe_safe(&bridge), "url={url} must be rejected");
         }
     }
 }

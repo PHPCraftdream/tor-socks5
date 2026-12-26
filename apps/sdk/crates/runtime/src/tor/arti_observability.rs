@@ -166,6 +166,7 @@ const OBSERVATION_QUEUE_CAP: usize = 1024;
 #[derive(Debug, Clone, Default)]
 pub struct ObservationSink {
     inner: Arc<Mutex<std::collections::VecDeque<GuardObservation>>>,
+    last_matched_success: Arc<Mutex<Option<OffsetDateTime>>>,
     recovery: Arc<Mutex<Option<std::sync::Weak<tokio::sync::Notify>>>>,
 }
 
@@ -203,8 +204,9 @@ impl ObservationSink {
 
     /// Drain accumulated observations into `store`, matching each one to
     /// `BridgeLine`s from `known` by uppercase RSA fingerprint. Failures
-    /// bump `circuit_fails` (rate-limited by `window`); successes reset
-    /// it. Observations whose fingerprint matches nothing in `known`
+    /// bump `circuit_fails` only with a matched success in this drain or
+    /// within the preceding `window` (also rate-limited by `window`).
+    /// Successes always reset it. Observations whose fingerprint matches nothing in `known`
     /// (e.g. arti reporting on a public guard) are silently dropped —
     /// the store tracks only configured bridges.
     ///
@@ -252,7 +254,24 @@ impl ObservationSink {
         let mut failures = 0usize;
         let mut successes = 0usize;
         let mut unmatched = 0usize;
-        for obs in self.drain() {
+        // A failure can wake maintenance before the next periodic drain.
+        // Share evidence across drains, but never credit a public guard or
+        // a future timestamp after clock rollback. Replay in original order.
+        let observations = self.drain();
+        let matched = observations
+            .iter()
+            .any(|obs| obs.usable && by_fp.contains_key(&obs.fingerprint));
+        let count_failures = {
+            let mut last = self
+                .last_matched_success
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if matched {
+                *last = Some(now);
+            }
+            matched || last.is_some_and(|at| at <= now && now - at < window)
+        };
+        for obs in observations {
             let Some(group) = by_fp.get(&obs.fingerprint) else {
                 unmatched += 1;
                 continue;
@@ -262,7 +281,7 @@ impl ObservationSink {
                     store.note_circuit_success_at(bridge, now);
                 }
                 successes += 1;
-            } else {
+            } else if count_failures {
                 let mut counted = false;
                 for bridge in group {
                     if store.note_circuit_failure_at(bridge, now, window) {

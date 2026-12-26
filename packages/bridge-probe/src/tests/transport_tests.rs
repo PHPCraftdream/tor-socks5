@@ -504,10 +504,38 @@ fn webtunnel_bridge(url: &str, extra: &str) -> BridgeLine {
     .expect("webtunnel bridge line parses")
 }
 
-const NO_RESOLVERS: ResolverPolicy = ResolverPolicy {
-    doh_enabled: false,
-    system_fallback: false,
-};
+#[tokio::test]
+async fn local_webtunnel_targets_fail_before_resolution_or_dispatch() {
+    let policy = ResolverPolicy {
+        doh_enabled: false,
+        system_fallback: false,
+    };
+    for bridge in [
+        webtunnel_bridge("https://127.1/x", ""),
+        webtunnel_bridge("https://[::1]/x", " servername=edge.example"),
+        webtunnel_bridge("https://edge.example/x", " addr=127.1:443"),
+        webtunnel_bridge("https://edge.example/x", " addr=[::ffff:10.0.0.1]:443"),
+        webtunnel_bridge("https://edge.example/x", " addr=LOCALHOST.:443"),
+    ] {
+        let outcome = LOCAL_FIXTURES
+            .scope(
+                vec![],
+                resolve_and_probe(&bridge, Duration::from_secs(1), policy),
+            )
+            .await;
+        assert!(
+            matches!(outcome, Outcome::Unreachable { reason } if reason.contains("local-only"))
+        );
+    }
+}
+
+// Exercise the wire protocol below the public endpoint admission gate.
+async fn local_upgrade(bridge: &BridgeLine, budget: Duration) -> Outcome {
+    let plan = PreparedTarget::new(&bridge.params).unwrap();
+    let addr = SocketAddr::new(plan.dial_host.parse().unwrap(), plan.dial_port);
+    assert!(addr.ip().is_loopback());
+    webtunnel_upgrade_probe(&[addr], &plan, budget).await
+}
 
 #[tokio::test]
 async fn http_url_upgrade_probe_is_plain_without_tls() {
@@ -517,7 +545,7 @@ async fn http_url_upgrade_probe_is_plain_without_tls() {
 
     let bridge = webtunnel_bridge(&format!("http://127.0.0.1:{port}/secret"), "");
 
-    let outcome = resolve_and_probe(&bridge, Duration::from_secs(2), NO_RESOLVERS).await;
+    let outcome = local_upgrade(&bridge, Duration::from_secs(2)).await;
     assert!(
         matches!(outcome, Outcome::Reachable { .. }),
         "expected Reachable, got {outcome:?}"
@@ -546,7 +574,7 @@ async fn servername_override_reaches_the_wire_as_host() {
         " servername=front.example.test",
     );
 
-    let outcome = resolve_and_probe(&bridge, Duration::from_secs(2), NO_RESOLVERS).await;
+    let outcome = local_upgrade(&bridge, Duration::from_secs(2)).await;
     assert!(
         matches!(outcome, Outcome::Reachable { .. }),
         "expected Reachable, got {outcome:?}"
@@ -665,7 +693,7 @@ async fn servername_override_sets_tls_sni_on_the_wire() {
         " servername=real.example.test",
     );
 
-    let outcome = resolve_and_probe(&bridge, Duration::from_secs(5), NO_RESOLVERS).await;
+    let outcome = local_upgrade(&bridge, Duration::from_secs(5)).await;
     match &outcome {
         Outcome::Unreachable { reason } => {
             assert!(

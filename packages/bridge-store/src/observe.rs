@@ -47,7 +47,9 @@ impl BridgeStore {
     /// per `fail_window`. Any bridge whose `fails` reaches `max_fails`
     /// **or** whose `circuit_fails` reaches `max_circuit_fails` is removed
     /// from the store and returned, so the caller can also drop it from
-    /// the config.
+    /// the config. A round with no responders may indicate a local outage
+    /// and is ignored entirely. Each threshold independently disables its
+    /// pruning rule at zero or `u32::MAX`, even for retired entries.
     ///
     /// Pure w.r.t. `now` so it is unit-testable.
     pub fn note_probe_round(
@@ -60,6 +62,10 @@ impl BridgeStore {
         max_circuit_fails: u32,
     ) -> Vec<BridgeLine> {
         use std::collections::HashSet;
+        if alive.is_empty() {
+            return Vec::new();
+        }
+
         let alive_keys: HashSet<Key> = alive.iter().map(|(b, _)| key_of(b)).collect();
 
         for (bridge, latency) in alive {
@@ -90,8 +96,10 @@ impl BridgeStore {
         let key = key_of(bridge);
         match self.entries.get_mut(&key) {
             Some(e) => {
-                if now - e.last_circuit_observation >= window {
-                    e.circuit_fails = e.circuit_fails.saturating_add(1);
+                if now - e.last_circuit_observation >= window
+                    && e.circuit_fails < RETIRED_CIRCUIT_FAILS - 1
+                {
+                    e.circuit_fails += 1;
                     e.last_circuit_observation = now;
                     true
                 } else {
@@ -293,10 +301,18 @@ impl BridgeStore {
     /// Remove and return every bridge whose `fails` reached `max_fails`
     /// or whose `circuit_fails` reached `max_circuit_fails`.
     fn prune(&mut self, max_fails: u32, max_circuit_fails: u32) -> Vec<BridgeLine> {
+        let prune_tcp = !matches!(max_fails, 0 | u32::MAX);
+        let prune_circuits = !matches!(max_circuit_fails, 0 | u32::MAX);
+        if !prune_tcp && !prune_circuits {
+            return Vec::new();
+        }
         let dead: Vec<Key> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.fails >= max_fails || e.circuit_fails >= max_circuit_fails)
+            .filter(|(_, e)| {
+                (prune_tcp && e.fails >= max_fails)
+                    || (prune_circuits && e.circuit_fails >= max_circuit_fails)
+            })
             .map(|(k, _)| k.clone())
             .collect();
         dead.into_iter()

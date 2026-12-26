@@ -247,9 +247,9 @@ The user-facing binary. Source modules under `src/`:
   defaults to our own executable (busybox dispatch) but the `TOR_PT_BINARY`
   env var overrides it, for embedding hosts (Android JNI) where
   `current_exe()` is the app process.
-* `fetch/seed.rs` — bundled seed bridges (`*.seeds`), the fallback when no
-  configured bridge is reachable at startup and `use_seeds`
-  is on.
+* `fetch/seed.rs` — loads bridges from the optional `<stem>.seeds` file next
+  to the main config. When `use_seeds` is on, these are the fallback if no
+  configured bridge is reachable at startup. No seeds are embedded.
 * `commands/service.rs` — install/start/stop/status/uninstall across systemd,
   OpenRC, launchd, Windows SCM, BSD `rc.d` (via `service-manager`).
 * `commands/angel.rs` — `--angel` mode (Unix only): double-fork via the

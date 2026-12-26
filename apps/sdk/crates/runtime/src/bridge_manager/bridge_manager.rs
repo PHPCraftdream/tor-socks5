@@ -30,7 +30,8 @@
 //! # Fetching bridges
 //!
 //! [`fetch_bridges`] is the core of the CLI's `bridges fetch` command:
-//! bootstrap Tor from the configured bridges (built-in seeds as fallback),
+//! bootstrap Tor from configured bridges (falling back to the optional
+//! `<stem>.seeds` file if `use_seeds` is on),
 //! refresh the candidate pool from the configured HTTPS sources, optionally
 //! probe-and-promote, and merge into the config. The CLI wrapper keeps
 //! config loading, tracing/crypto installation and printing; the typed

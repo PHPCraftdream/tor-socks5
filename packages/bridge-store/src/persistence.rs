@@ -235,11 +235,12 @@ impl BridgeStore {
     }
 
     /// Read the store from disk, silently ignoring malformed entries.
-    /// Missing file → empty store.
+    /// Missing file → empty store. Invalid UTF-8 rows are skipped; other
+    /// read errors are returned.
     pub fn load(path: PathBuf) -> Result<Self> {
         persist_lock::cleanup_temp_files(&path);
-        let text = match fs::read_to_string(&path) {
-            Ok(s) => s,
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self {
                     path,
@@ -248,11 +249,17 @@ impl BridgeStore {
             }
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
-
         let mut entries = BTreeMap::new();
         let mut pending_meta: Option<Meta> = None;
 
-        for raw in text.lines() {
+        for row in bytes.split(|&b| b == b'\n') {
+            let raw = match std::str::from_utf8(row) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    pending_meta = None;
+                    continue;
+                }
+            };
             let line = raw.trim();
             if line.is_empty() {
                 continue;

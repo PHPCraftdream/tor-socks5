@@ -52,6 +52,15 @@ pub struct Source {
     pub allow_credentials_cross_origin: bool,
 }
 
+const MAX_LINES_PER_SOURCE: usize = 5_000;
+
+fn cap_body_lines(body: &str) -> &str {
+    match body.match_indices('\n').nth(MAX_LINES_PER_SOURCE - 1) {
+        Some((idx, _)) => &body[..idx + 1],
+        None => body,
+    }
+}
+
 /// Per-source result of a batch fetch: what one [`Source`] yielded,
 /// successful or not. Exactly one outcome is produced per source, in input
 /// order, so a failed source stays visible next to its successful peers
@@ -191,7 +200,7 @@ async fn collect_fetch_results(
 
         match result {
             Ok(body) => {
-                let bridges = parse_bridges_from_body(&body);
+                let bridges = parse_bridges_from_body(cap_body_lines(&body));
                 info!(
                     label = %label,
                     bridges = bridges.len(),

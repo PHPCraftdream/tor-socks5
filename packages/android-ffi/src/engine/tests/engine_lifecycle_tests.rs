@@ -618,15 +618,15 @@ fn persist_and_rank_probe_ranks_alive_by_stability() {
     };
 
     let ch2 =
-        parse("obfs4 10.1.0.1:443 AAAA000000000000000000000000000000000AAA cert=Z iat-mode=0");
+        parse("obfs4 192.0.2.1:443 AAAA000000000000000000000000000000000AAA cert=Z iat-mode=0");
     let ch1 =
-        parse("obfs4 10.1.0.2:443 AAAA000000000000000000000000000000000BBB cert=Z iat-mode=0");
+        parse("obfs4 192.0.2.2:443 AAAA000000000000000000000000000000000BBB cert=Z iat-mode=0");
     let okbig =
-        parse("obfs4 10.1.0.3:443 AAAA000000000000000000000000000000000CCC cert=Z iat-mode=0");
+        parse("obfs4 192.0.2.3:443 AAAA000000000000000000000000000000000CCC cert=Z iat-mode=0");
     let tie_a =
-        parse("obfs4 10.1.0.4:443 AAAA000000000000000000000000000000000DDD cert=Z iat-mode=0");
+        parse("obfs4 192.0.2.4:443 AAAA000000000000000000000000000000000DDD cert=Z iat-mode=0");
     let tie_b =
-        parse("obfs4 10.1.0.5:443 AAAA000000000000000000000000000000000EEE cert=Z iat-mode=0");
+        parse("obfs4 192.0.2.5:443 AAAA000000000000000000000000000000000EEE cert=Z iat-mode=0");
 
     // Seed the store file: channel history for ch2 (2x) and ch1 (1x), a long
     // reachability history for okbig (10 probe rounds), nothing for the

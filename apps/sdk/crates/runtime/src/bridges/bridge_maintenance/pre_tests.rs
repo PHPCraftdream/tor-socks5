@@ -33,7 +33,17 @@ pub(super) fn probe(ready: bool) -> std::sync::Arc<Probe> {
     })
 }
 
-async fn observe_pre(mut peer: tokio::net::TcpStream, credentials: bool) -> u16 {
+// Config admission requires a nonlocal target. Keep the original port so
+// the observer can distinguish the refresh from loopback control routes.
+fn bridge_target(listener: &tokio::net::TcpListener) -> std::net::SocketAddr {
+    std::net::SocketAddr::from(([192, 0, 2, 42], listener.local_addr().unwrap().port()))
+}
+
+async fn observe_pre(
+    mut peer: tokio::net::TcpStream,
+    credentials: bool,
+    configured_port: u16,
+) -> u16 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut greeting = [0; 2];
     peer.read_exact(&mut greeting).await.unwrap();
@@ -59,8 +69,14 @@ async fn observe_pre(mut peer: tokio::net::TcpStream, credentials: bool) -> u16 
     }
     let mut request = [0; 10];
     peer.read_exact(&mut request).await.unwrap();
-    assert_eq!(&request[..8], &[5, 1, 0, 1, 127, 0, 0, 1]);
+    assert_eq!(&request[..4], &[5, 1, 0, 1]);
     let port = u16::from_be_bytes([request[8], request[9]]);
+    let expected_ip: [u8; 4] = if port == configured_port {
+        [192, 0, 2, 42]
+    } else {
+        [127, 0, 0, 1]
+    };
+    assert_eq!(&request[4..8], &expected_ip);
     peer.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])
         .await
         .unwrap();
@@ -89,7 +105,7 @@ async fn drive_observer<F: Future>(
                 value = &mut operation, if result.is_none() => result = Some(value),
                 accepted = proxy.accept(), if exchanges.len() < 16 => {
                     let (peer, _) = accepted.unwrap();
-                    exchanges.push(observe_pre(peer, credentials));
+                    exchanges.push(observe_pre(peer, credentials, expected[0]));
                 },
                 Some(port) = exchanges.next(), if !exchanges.is_empty() => {
                     assert!(directs.iter().any(|listener| listener.local_addr().unwrap().port() == port));
@@ -118,7 +134,9 @@ async fn pre_refresh_and_heal_relaunch_through_same_proxy() {
             tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
         ];
         let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = directs[1].local_addr().unwrap();
+        let address = bridge_target(&directs[1]);
+        // These two controls go straight to the channel manager, not config.
+        // Retain loopback tripwires for accidental direct connections.
         let initial = directs[0].local_addr().unwrap();
         let later = directs[2].local_addr().unwrap();
         let endpoint = if credentials {
@@ -152,7 +170,7 @@ async fn pre_refresh_and_heal_relaunch_through_same_proxy() {
         assert!(futures::poll!(bootstrap.as_mut()).is_pending());
         let handle = TorHandle::new(tor.clone());
         let original = active.bridges.clone();
-        let mut next_recovery = Instant::now();
+        let mut next_download = Instant::now();
         let mut cursor = 0;
         let observations = ObservationSink::new();
         let bridge: BridgeLine = format!("{later} 4444444444444444444444444444444444444444")
@@ -165,7 +183,7 @@ async fn pre_refresh_and_heal_relaunch_through_same_proxy() {
                     &path,
                     &observations,
                     &mut active,
-                    &mut next_recovery,
+                    &mut next_download,
                     &mut cursor,
                 )
                 .await;
@@ -255,7 +273,7 @@ async fn refresh_activates_selected_route_and_preserves_credentials() {
     let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let candidate: BridgeLine = format!(
         "{} 2222222222222222222222222222222222222222",
-        direct.local_addr().unwrap()
+        bridge_target(&direct)
     )
     .parse()
     .unwrap();
@@ -316,7 +334,7 @@ async fn refresh_activates_selected_route_and_preserves_credentials() {
             tokio::select! {
                 result = &mut warm, if !finished => { assert!(result.is_err()); finished = true; },
                 result = direct.accept() => panic!("прямое подключение: {result:?}"),
-                result = proxy.accept(), if exchanges.len() < 8 => exchanges.push(observe_pre(result.unwrap().0, true)),
+                result = proxy.accept(), if exchanges.len() < 8 => exchanges.push(observe_pre(result.unwrap().0, true, candidate.addr.port())),
                 Some(port) = exchanges.next(), if !exchanges.is_empty() => { assert_eq!(port, direct.local_addr().unwrap().port()); seen = true; },
             }
         }
@@ -326,7 +344,7 @@ async fn refresh_activates_selected_route_and_preserves_credentials() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn failed_pre_refresh_delays_recovery_notification() {
+async fn failed_refresh_throttles_recovery_and_overdue_ticks() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
@@ -356,8 +374,8 @@ async fn failed_pre_refresh_delays_recovery_notification() {
         PRE_PROBE.sync_scope(probe.clone(), || {
             spawn(
                 handle.clone(),
-                path,
-                0,
+                path.clone(),
+                1,
                 ObservationSink::new(),
                 active,
                 crate::pt::PtBinary::Environment,
@@ -367,10 +385,13 @@ async fn failed_pre_refresh_delays_recovery_notification() {
     });
     assert_eq!(received.recv().await, Some("completed"));
     assert_eq!(probe.entered.load(Ordering::SeqCst), 1);
+    // Fail before reaching the probe on the recovery cycle.
+    cfg.bridges.lines = vec!["invalid".into()];
+    cfg.write_bridges(&path).unwrap();
     handle.bridge_refresh().recovery().notify_one();
     handle.bridge_refresh().recovery().notify_one();
     control.ack.add_permits(1);
-    tokio::time::advance(Duration::from_secs(14)).await;
+    tokio::time::advance(Duration::from_secs(59)).await;
     control.request.notify_one();
     assert_eq!(received.recv().await, Some("idle"));
     assert_eq!(control.started.load(Ordering::SeqCst), 1);
@@ -378,6 +399,19 @@ async fn failed_pre_refresh_delays_recovery_notification() {
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_eq!(received.recv().await, Some("completed"));
     assert_eq!(control.started.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.entered.load(Ordering::SeqCst), 1);
+    // The tick due at 60s lost to recovery. It must wait another full minute.
+    cfg.bridges.lines = vec!["8.8.8.8:443 1111111111111111111111111111111111111111".into()];
+    cfg.write_bridges(&path).unwrap();
+    control.ack.add_permits(1);
+    tokio::time::advance(Duration::from_secs(59)).await;
+    control.request.notify_one();
+    assert_eq!(received.recv().await, Some("idle"));
+    assert_eq!(control.started.load(Ordering::SeqCst), 2);
+    control.ack.add_permits(1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(received.recv().await, Some("completed"));
+    assert_eq!(control.started.load(Ordering::SeqCst), 3);
     assert_eq!(probe.entered.load(Ordering::SeqCst), 2);
     token.cancel();
     control.ack.add_permits(1);
@@ -525,9 +559,13 @@ fn bridge_refresh_error_logging_never_echoes_the_error_chain() {
         .with_writer(move || Buf(std::sync::Arc::clone(&writer_output)))
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    // The error chain `refresh_routes_with_pt` can surface: a
-    // `BridgesConfig::parsed` failure whose source line carries webtunnel
-    // `url=` and `cert=` material.
+    let mut cfg = Config::default();
+    cfg.bridges.lines = vec![
+        "8.8.8.8:443 1111111111111111111111111111111111111111".into(),
+        "invalid url=https://hidden.invalid/pt?token=x cert=PEMBLOB".into(),
+    ];
+    sanitize_lines(&mut cfg).unwrap();
+    // Other refresh errors may also carry sensitive material.
     let error = anyhow::anyhow!(
         "config has invalid bridges: url=https://hidden.invalid/pt?token=x cert=PEMBLOB"
     );
@@ -538,6 +576,8 @@ fn bridge_refresh_error_logging_never_echoes_the_error_chain() {
         "must retain the static error class, got: {logged}"
     );
     assert!(logged.contains("keeping current routes"), "got: {logged}");
+    assert!(logged.contains("index=1"), "got: {logged}");
+    assert!(logged.contains("skipping malformed bridge line"));
     assert!(!logged.contains("hidden.invalid"), "leaked url: {logged}");
     assert!(!logged.contains("PEMBLOB"), "leaked cert: {logged}");
 }

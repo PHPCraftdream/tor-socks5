@@ -330,6 +330,50 @@ fn empty_store() -> BridgeStore {
 const FP_A: &str = "CD193CF0D0C29551928C01FCB28D1200D9F27CFA";
 const FP_B: &str = "ABCDEF0123456789ABCDEF0123456789ABCDEF01";
 
+fn push_success(sink: &ObservationSink, fingerprint: &str) {
+    sink.push(GuardObservation {
+        fingerprint: fingerprint.into(),
+        usable: true,
+    });
+}
+
+#[test]
+fn failures_need_recent_matched_success_even_across_drains() {
+    let sink = ObservationSink::new();
+    let mut store = empty_store();
+    let a = bridge_with_fp("1.2.3.4:80", FP_A);
+    let b = bridge_with_fp("5.6.7.8:443", FP_B);
+    let known = [a.clone(), b.clone()];
+    let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
+    let window = Duration::from_secs(60);
+    let fail = |fp: &str| {
+        sink.push(GuardObservation {
+            fingerprint: fp.into(),
+            usable: false,
+        });
+    };
+    fail(FP_A);
+    push_success(&sink, "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF");
+    let counts = sink.drain_into_store(&mut store, &known, now, window);
+    assert_eq!(counts, (0, 0, 1));
+    assert!(store.health_snapshot(&a).is_none());
+
+    push_success(&sink, FP_B);
+    let counts = sink
+        .clone()
+        .drain_into_store(&mut store, &known, now, window);
+    assert_eq!(counts, (0, 1, 0));
+    fail(FP_A);
+    let recent = now + Duration::from_secs(59);
+    let counts = sink.drain_into_store(&mut store, &known, recent, window);
+    assert_eq!(counts, (1, 0, 0));
+    fail(FP_A);
+    let expired = recent + window;
+    let counts = sink.drain_into_store(&mut store, &known, expired, window);
+    assert_eq!(counts, (0, 0, 0));
+    assert_eq!(store.circuit_fails(&a), 1);
+}
+
 #[test]
 fn drain_into_store_records_failure_and_success_per_match() {
     let sink = ObservationSink::new();
@@ -395,6 +439,8 @@ fn drain_into_store_counts_unmatched_when_no_bridge_matches_fp() {
 #[test]
 fn drain_into_store_rate_limits_failures_within_window() {
     let sink = ObservationSink::new();
+    push_success(&sink, FP_B);
+    let bb = bridge_with_fp("5.6.7.8:443", FP_B);
     sink.push(GuardObservation {
         fingerprint: FP_A.into(),
         usable: false,
@@ -408,7 +454,7 @@ fn drain_into_store_rate_limits_failures_within_window() {
     let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
     let (failures, _, _) = sink.drain_into_store(
         &mut store,
-        std::slice::from_ref(&ba),
+        &[ba.clone(), bb],
         now,
         Duration::from_secs(1800),
     );
@@ -464,10 +510,12 @@ fn drain_into_store_broadcasts_to_all_endpoints_sharing_a_fingerprint() {
         usable: false,
     });
     let mut store = empty_store();
+    push_success(&sink, FP_B);
+    let other = bridge_with_fp("9.10.11.12:80", FP_B);
     let (failures, successes, unmatched) =
-        sink.drain_into_store(&mut store, &[ba.clone(), bb.clone()], now, window);
+        sink.drain_into_store(&mut store, &[ba.clone(), bb.clone(), other], now, window);
     assert_eq!(failures, 1, "one observation counts once in the tuple");
-    assert_eq!(successes, 0);
+    assert_eq!(successes, 1);
     assert_eq!(unmatched, 0);
     assert_eq!(store.circuit_fails(&ba), 1);
     assert_eq!(store.circuit_fails(&bb), 1);
@@ -501,16 +549,16 @@ fn drain_into_store_attribution_is_independent_of_config_line_order() {
             "bb" => bb.clone(),
             _ => bc.clone(),
         };
-        let lines: Vec<BridgeLine> = order.iter().map(|n| pick(n)).collect();
+        let mut lines: Vec<BridgeLine> = order.iter().map(|n| pick(n)).collect();
 
         let sink = ObservationSink::new();
         let mut store = empty_store();
         let window = Duration::from_secs(1800);
         let start = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
-        // One observation per maintenance cycle, one `window` apart:
-        // the same-`now` rate limit must not swallow any step, so the
-        // failure/success sequence lands exactly as pushed — F(A), F(B),
-        // S(A), F(A) leaves each FP_A endpoint at 1 → 0 → 1.
+        // A separate healthy guard corroborates every cycle without
+        // resetting either guard whose counters we compare.
+        let healthy = "DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF";
+        lines.push(bridge_with_fp("9.10.11.13:80", healthy));
         let steps = [
             (FP_A, false, 0u32),
             (FP_B, false, 1),
@@ -518,6 +566,7 @@ fn drain_into_store_attribution_is_independent_of_config_line_order() {
             (FP_A, false, 3),
         ];
         for (fp, usable, cycle) in steps {
+            push_success(&sink, healthy);
             sink.push(GuardObservation {
                 fingerprint: fp.into(),
                 usable,

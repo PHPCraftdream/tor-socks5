@@ -123,6 +123,42 @@ fn circuit_failure_bumps_outside_window_rate_limits_inside() {
     assert_eq!(s.circuit_fails(&b), 2);
 }
 #[test]
+fn ordinary_circuit_failures_cannot_set_or_clear_retirement() {
+    let mut s = empty();
+    let b = bridge(OBFS4_A);
+    let now = OffsetDateTime::from_unix_timestamp(2_500_000).unwrap();
+    s.note_circuit_failure_at(&b, now, HOUR);
+    s.entries.get_mut(&key_of(&b)).unwrap().circuit_fails = RETIRED_CIRCUIT_FAILS - 2;
+    assert!(s.note_circuit_failure_at(&b, now + HOUR, HOUR));
+    assert!(!s.note_circuit_failure_at(&b, now + 2 * HOUR, HOUR));
+    assert_eq!(s.circuit_fails(&b), RETIRED_CIRCUIT_FAILS - 1);
+    assert!(!s.is_retired(&b));
+    s.note_permanent_failure_at(&b, now + 3 * HOUR);
+    assert!(!s.note_circuit_failure_at(&b, now + 4 * HOUR, HOUR));
+    assert!(s.is_retired(&b));
+}
+
+#[test]
+fn disabled_circuit_threshold_preserves_retirement_but_allows_tcp_pruning() {
+    let now = OffsetDateTime::from_unix_timestamp(2_500_000).unwrap();
+    let retired = bridge(OBFS4_A);
+    let dead = bridge(OBFS4_B);
+    let probed = [retired.clone(), dead.clone()];
+    let alive = [(retired.clone(), Duration::from_millis(10))];
+    for disabled in [0, u32::MAX] {
+        let mut s = empty();
+        s.note_permanent_failure_at(&retired, now);
+        let pruned = s.note_probe_round(&probed, &alive, now, HOUR, disabled, disabled);
+        assert!(pruned.is_empty());
+        assert_eq!(s.fails_of(&dead), 1);
+        assert!(s.is_retired(&retired));
+        let pruned = s.note_probe_round(&probed, &alive, now + HOUR, HOUR, 2, disabled);
+        assert_eq!(pruned, vec![dead.clone()]);
+        assert!(s.is_retired(&retired));
+    }
+}
+
+#[test]
 fn circuit_success_resets_circuit_fails() {
     let mut s = empty();
     let b = bridge(OBFS4_A);

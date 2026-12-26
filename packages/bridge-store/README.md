@@ -1,10 +1,19 @@
 # bridge-store
 
-Persistent per-bridge health tracking: TCP-probe failure counters, rate-limited failure bumps, latency stamps, and pruning of bridges that fail too often — kept in a plain line-based file next to the active config.
+`BridgeStore` tracks probe and circuit health by canonical bridge identity.
+Saves use an atomic temp-file rename. A missing log loads as empty. Malformed
+or invalid UTF-8 rows are skipped; pending metadata does not leak across an
+invalid UTF-8 row. Other read errors propagate.
 
-Built for bridge managers that run as more than one process: in the tor-socks5 project a CLI angel and an Android app both probe bridges, and both want to remember which ones tend to work across restarts. A missing file loads as an empty store; every save publishes atomically (temp file + rename), so a crash mid-save never corrupts the health log.
+`note_probe_round` ignores rounds with no responders, including pruning.
+Otherwise, responses reset probe failures and record latency; failures count
+at most once per `fail_window`. The store removes and returns entries reaching
+`max_fails` or `max_circuit_fails`. Set either to `0` or `u32::MAX` to disable
+that rule independently. Ordinary circuit failures saturate below the retirement
+sentinel. Disabling pruning does not undo retirement.
 
-Health is driven by what this process controls directly — probe-layer reachability. A successful probe resets the failure counter and stamps the latency; a failed probe bumps it at most once per `fail_window` (a burst of retries counts once); once the consecutive-failure counter reaches its limit, the bridge is pruned and returned to the caller, which should also drop it from its config.
+Config removal is a caller decision: tor-socks5 skips the whole pruning edit
+if fewer than three distinct usable bridges would remain.
 
 ## Usage
 

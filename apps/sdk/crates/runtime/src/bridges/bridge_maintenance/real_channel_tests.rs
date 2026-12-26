@@ -56,7 +56,7 @@ async fn handshake(client: &mut TcpStream, id: usize, events: &mpsc::Sender<Even
     client.write_all(&[1, 0]).await.unwrap();
     let mut request = [0; 10];
     client.read_exact(&mut request).await.unwrap();
-    assert_eq!(&request[..8], &[5, 1, 0, 1, 127, 0, 0, 1]);
+    assert_eq!(&request[..8], &[5, 1, 0, 1, 192, 0, 2, 42]);
     let port = u16::from_be_bytes([request[8], request[9]]);
     let allowed = ["TOR_REAL_A_PORT", "TOR_REAL_B_PORT"]
         .map(|name| std::env::var(name).unwrap().parse::<u16>().unwrap());
@@ -116,7 +116,18 @@ async fn real_channel_heal_and_config_selection() {
     let b = std::env::var("TOR_REAL_B_BRIDGE").expect("нет локального моста B");
     let a_port: u16 = std::env::var("TOR_REAL_A_PORT").unwrap().parse().unwrap();
     let b_port: u16 = std::env::var("TOR_REAL_B_PORT").unwrap().parse().unwrap();
-    let a_bridge: BridgeLine = a.parse().unwrap();
+    // Advertise a TEST-NET target; only the mock SOCKS server translates
+    // the two allowlisted ports back to the isolated loopback relays.
+    let fixture = |line: &str, port: u16| {
+        let mut bridge: BridgeLine = line.parse().unwrap();
+        assert!(bridge.addr.ip().is_loopback());
+        assert_eq!(bridge.addr.port(), port);
+        bridge.addr = std::net::SocketAddr::from(([192, 0, 2, 42], port));
+        bridge
+    };
+    let a_bridge = fixture(&a, a_port);
+    let a = a_bridge.to_string();
+    let b = fixture(&b, b_port).to_string();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("proxy.ktav");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
