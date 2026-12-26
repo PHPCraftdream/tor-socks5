@@ -42,12 +42,15 @@ impl BridgeStore {
     /// Apply the outcome of a probe round and prune dead bridges.
     ///
     /// `probed` is every bridge that was attempted; `alive` is the subset
-    /// that responded (with latency). A reachable bridge resets to
-    /// healthy; an unreachable one bumps its `fails` counter at most once
+    /// that responded (with latency). A reachable bridge resets its TCP
+    /// failures; an unreachable one bumps its `fails` counter at most once
     /// per `fail_window`. Any bridge whose `fails` reaches `max_fails`
-    /// **or** whose `circuit_fails` reaches `max_circuit_fails` is removed
-    /// from the store and returned, so the caller can also drop it from
-    /// the config.
+    /// **or** whose `circuit_fails` reaches `max_circuit_fails` is returned
+    /// for config removal. Ordinary failures are evicted; permanent failures
+    /// remain as tombstones and may be returned again on later rounds.
+    /// A round with no responders may indicate a local outage
+    /// and is ignored entirely. Each threshold independently disables its
+    /// pruning rule at zero or `u32::MAX`, even for retired entries.
     ///
     /// Pure w.r.t. `now` so it is unit-testable.
     pub fn note_probe_round(
@@ -60,6 +63,10 @@ impl BridgeStore {
         max_circuit_fails: u32,
     ) -> Vec<BridgeLine> {
         use std::collections::HashSet;
+        if alive.is_empty() {
+            return Vec::new();
+        }
+
         let alive_keys: HashSet<Key> = alive.iter().map(|(b, _)| key_of(b)).collect();
 
         for (bridge, latency) in alive {
@@ -90,8 +97,10 @@ impl BridgeStore {
         let key = key_of(bridge);
         match self.entries.get_mut(&key) {
             Some(e) => {
-                if now - e.last_circuit_observation >= window {
-                    e.circuit_fails = e.circuit_fails.saturating_add(1);
+                if now - e.last_circuit_observation >= window
+                    && e.circuit_fails < RETIRED_CIRCUIT_FAILS - 1
+                {
+                    e.circuit_fails += 1;
                     e.last_circuit_observation = now;
                     true
                 } else {
@@ -204,10 +213,13 @@ impl BridgeStore {
 
     /// Record a circuit-layer success observed from arti's tracing events:
     /// resets `circuit_fails` to 0 and stamps `last_circuit_observation`.
-    /// No-op for an unknown bridge — circuit successes only matter for
+    /// No-op for an unknown or retired bridge — circuit successes only matter for
     /// bridges we are tracking via TCP probes too.
     pub fn note_circuit_success_at(&mut self, bridge: &BridgeLine, now: OffsetDateTime) {
         if let Some(e) = self.entries.get_mut(&key_of(bridge)) {
+            if e.is_retired() {
+                return;
+            }
             e.circuit_fails = 0;
             e.last_circuit_observation = now;
         }
@@ -290,17 +302,25 @@ impl BridgeStore {
         }
     }
 
-    /// Remove and return every bridge whose `fails` reached `max_fails`
-    /// or whose `circuit_fails` reached `max_circuit_fails`.
+    /// Report threshold crossings without forgetting permanent verdicts.
     fn prune(&mut self, max_fails: u32, max_circuit_fails: u32) -> Vec<BridgeLine> {
-        let dead: Vec<Key> = self
-            .entries
-            .iter()
-            .filter(|(_, e)| e.fails >= max_fails || e.circuit_fails >= max_circuit_fails)
-            .map(|(k, _)| k.clone())
-            .collect();
-        dead.into_iter()
-            .filter_map(|k| self.entries.remove(&k).map(|e| e.bridge))
-            .collect()
+        let prune_tcp = !matches!(max_fails, 0 | u32::MAX);
+        let prune_circuits = !matches!(max_circuit_fails, 0 | u32::MAX);
+        if !prune_tcp && !prune_circuits {
+            return Vec::new();
+        }
+        let mut dead = Vec::new();
+        self.entries.retain(|_, e| {
+            if (prune_tcp && e.fails >= max_fails)
+                || (prune_circuits && e.circuit_fails >= max_circuit_fails)
+            {
+                dead.push(e.bridge.clone());
+                // Config pruning can be suppressed, and seeds can reintroduce
+                // the same identity even after a successful config edit.
+                return e.is_retired();
+            }
+            true
+        });
+        dead
     }
 }

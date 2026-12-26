@@ -67,11 +67,55 @@ fn success_resets_failure_counter() {
     assert_eq!(s.fails_of(&b), 0, "success clears fails");
 }
 #[test]
+fn rounds_without_responders_neither_record_nor_prune() {
+    let mut s = empty();
+    let known = bridge(OBFS4_A);
+    let retired = bridge(OBFS4_B);
+    let now = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+    s.note_failure_at(&known, now, HOUR);
+    s.note_permanent_failure_at(&retired, now);
+    let attempted = [known.clone(), bridge(OBFS4_C)];
+    for probed in [&[][..], &attempted[..]] {
+        let pruned = s.note_probe_round(probed, &[], now + HOUR, HOUR, 1, 1);
+        assert!(pruned.is_empty());
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.fails_of(&known), 1);
+        assert_eq!(s.entries[&key_of(&known)].last_attempt, now);
+        assert!(s.is_retired(&retired));
+    }
+}
+
+#[test]
+fn disabled_tcp_threshold_preserves_saturated_count_but_allows_circuit_pruning() {
+    let now = OffsetDateTime::from_unix_timestamp(2_000_000).unwrap();
+    let dead = bridge(OBFS4_A);
+    let retired = bridge(OBFS4_B);
+    let probed = [dead.clone(), retired.clone()];
+    let alive = [(retired.clone(), Duration::from_millis(10))];
+    for disabled in [0, u32::MAX] {
+        let mut s = empty();
+        s.note_failure_at(&dead, now, HOUR);
+        s.entries.get_mut(&key_of(&dead)).unwrap().fails = u32::MAX;
+        s.note_permanent_failure_at(&retired, now);
+        let pruned = s.note_probe_round(&probed, &alive, now + HOUR, HOUR, disabled, 1);
+        assert_eq!(pruned, vec![retired.clone()]);
+        assert!(s.is_retired(&retired));
+        s.note_channel_success_at(&retired, now + HOUR);
+        s.note_circuit_verified_at(&retired, now + HOUR);
+        s.note_circuit_success_at(&retired, now + HOUR);
+        assert!(s.is_retired(&retired));
+        assert!(s.healthiest_bridges(1).is_empty());
+        assert_eq!(s.fails_of(&dead), u32::MAX);
+    }
+}
+
+#[test]
 fn note_probe_round_prunes_after_max_fails() {
     let mut s = empty();
     let b = bridge(OBFS4_A);
-    let probed = vec![b.clone()];
-    let alive: Vec<(BridgeLine, Duration)> = vec![]; // always dead
+    let responder = bridge(OBFS4_B);
+    let probed = [b.clone(), responder.clone()];
+    let alive = [(responder.clone(), Duration::from_millis(10))];
     let mut now = OffsetDateTime::from_unix_timestamp(2_000_000).unwrap();
 
     // 23 failed rounds, one per window+ → fails climbs to 23, no prune.
@@ -83,8 +127,9 @@ fn note_probe_round_prunes_after_max_fails() {
     assert_eq!(s.fails_of(&b), MAX_FAILS - 1);
     // The 24th failure → prune.
     let pruned = s.note_probe_round(&probed, &alive, now, HOUR, MAX_FAILS, u32::MAX);
-    assert_eq!(pruned.len(), 1, "bridge removed at max_fails");
-    assert_eq!(s.len(), 0);
+    assert_eq!(pruned, vec![b]);
+    assert_eq!(s.len(), 1);
+    assert_eq!(s.ok_count(&responder), MAX_FAILS);
 }
 #[test]
 fn note_probe_round_alive_resets_and_dead_bumps() {
@@ -111,8 +156,8 @@ fn failed_today_true_after_same_day_failure() {
     let d = bridge(OBFS4_A);
     let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
     s.note_probe_round(
-        std::slice::from_ref(&d),
-        &[],
+        &[d.clone(), bridge(OBFS4_B)],
+        &[(bridge(OBFS4_B), Duration::from_millis(10))],
         now,
         HOUR,
         MAX_FAILS,
@@ -126,8 +171,8 @@ fn failed_today_false_once_a_later_probe_succeeds() {
     let d = bridge(OBFS4_A);
     let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
     s.note_probe_round(
-        std::slice::from_ref(&d),
-        &[],
+        &[d.clone(), bridge(OBFS4_B)],
+        &[(bridge(OBFS4_B), Duration::from_millis(10))],
         now,
         HOUR,
         MAX_FAILS,
@@ -154,8 +199,8 @@ fn failed_today_false_when_the_failure_was_a_different_day() {
     let d = bridge(OBFS4_A);
     let now = OffsetDateTime::from_unix_timestamp(3_000_000).unwrap();
     s.note_probe_round(
-        std::slice::from_ref(&d),
-        &[],
+        &[d.clone(), bridge(OBFS4_B)],
+        &[(bridge(OBFS4_B), Duration::from_millis(10))],
         now,
         HOUR,
         MAX_FAILS,

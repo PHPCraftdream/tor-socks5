@@ -3,7 +3,6 @@ use crate::probe::dns_invalidation::*;
 use crate::probe::*;
 use crate::*;
 use std::net::IpAddr;
-use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -74,6 +73,31 @@ async fn only_all_tried_failed_ips_invalidate_the_matching_entry() {
 }
 
 #[tokio::test]
+async fn mixed_cached_answer_is_rejected_before_any_dial() {
+    let _serial = serial().await;
+    let host = "mixed-answer.test.invalid";
+    let bridge: bridge_line::BridgeLine = format!(
+        "webtunnel [2001:db8::1]:443 1111111111111111111111111111111111111111 url=https://{host}/x"
+    )
+    .parse()
+    .unwrap();
+    for blocked in ["127.0.0.1", "100.64.1.1", "::ffff:10.0.0.1", "fd00::1"] {
+        remember_doh_answer(
+            host,
+            &[ip("192.0.2.42"), ip(blocked)],
+            Duration::from_secs(300),
+        );
+        let outcome =
+            probe_public_with_policy(&bridge, Duration::from_secs(1), ResolverPolicy::default())
+                .await;
+        forget_dns_answer(host);
+        assert!(
+            matches!(outcome, Outcome::Unreachable { reason } if reason == "blocked resolved probe address")
+        );
+    }
+}
+
+#[tokio::test]
 async fn protocol_failure_does_not_invalidate_dns_answer() {
     let _serial = serial().await;
     let host = "dns-invalidate-protocol.test.invalid";
@@ -92,15 +116,8 @@ async fn protocol_failure_does_not_invalidate_dns_answer() {
             .await
             .unwrap();
     });
-    let resolved_ip = address.ip();
-    let expected_host = host.to_owned();
-    install_fake_doh_wave_search(Arc::new(move |query: &str| {
-        assert_eq!(query, expected_host);
-        Box::pin(async move { Some((vec![resolved_ip], Duration::from_secs(300))) })
-            as std::pin::Pin<
-                Box<dyn std::future::Future<Output = Option<(Vec<IpAddr>, Duration)>> + Send>,
-            >
-    }));
+    // Owner probes must use the cached loopback address directly.
+    remember_doh_answer(host, &[address.ip()], Duration::from_secs(300));
     let bridge: bridge_line::BridgeLine = format!(
         "webtunnel 192.0.2.1:443 1111111111111111111111111111111111111111 url=http://{host}:{}/x",
         address.port()
@@ -109,12 +126,11 @@ async fn protocol_failure_does_not_invalidate_dns_answer() {
     .unwrap();
     let outcome =
         resolve_and_probe(&bridge, Duration::from_secs(2), ResolverPolicy::default()).await;
-    server.await.unwrap();
     assert!(matches!(outcome, Outcome::Unreachable { reason } if reason.contains("404")));
+    server.await.unwrap();
     assert!(
         matches!(cached_doh_answer(host), Some(CacheHit::Addrs(_))),
         "HTTP failure is protocol-level and must keep the DNS answer"
     );
-    clear_fake_doh_wave_search();
     forget_dns_answer(host);
 }

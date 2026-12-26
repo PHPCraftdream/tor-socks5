@@ -1,17 +1,13 @@
 use std::time::Duration;
 
-use bridge_probe::{probe_all, Outcome};
-use tokio::net::TcpListener;
+use bridge_probe::{probe_all, probe_public_round_with_policy, Outcome, ResolverPolicy};
+use std::net::TcpListener;
 
 #[tokio::test]
-async fn local_tcp_probe_reports_live_bridge_and_skips_documentation_address() {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .expect("bind local listener");
+async fn loopback_is_reachable_only_for_owner_probes() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local listener");
+    listener.set_nonblocking(true).unwrap();
     let live_addr = listener.local_addr().expect("listener address");
-    let accept_task = tokio::spawn(async move {
-        let _ = listener.accept().await;
-    });
 
     let live: bridge_line::BridgeLine =
         format!("obfs4 {live_addr} ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0")
@@ -25,12 +21,26 @@ async fn local_tcp_probe_reports_live_bridge_and_skips_documentation_address() {
             .parse()
             .expect("documentation bridge syntax");
 
-    let reports = probe_all(vec![live, documentation], Duration::from_secs(1)).await;
-    accept_task.await.expect("accept task");
+    let round = probe_public_round_with_policy(
+        vec![live.clone()],
+        Duration::from_secs(1),
+        ResolverPolicy::default(),
+    )
+    .await;
+    assert!(round.alive.is_empty() && round.unmeasured.is_empty());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 
+    let documentation_addr = documentation.addr;
+    let reports = probe_all(vec![live, documentation], Duration::from_secs(1)).await;
     assert_eq!(reports.len(), 2);
-    assert!(reports.iter().any(|report| report.is_reachable()));
+    assert!(reports
+        .iter()
+        .any(|r| r.bridge.addr == live_addr && r.is_reachable()));
     assert!(reports.iter().any(|report| {
-        matches!(&report.outcome, Outcome::Unreachable { reason } if reason.contains("documentation"))
+        report.bridge.addr == documentation_addr
+            && matches!(&report.outcome, Outcome::Unreachable { reason } if reason.contains("documentation"))
     }));
 }

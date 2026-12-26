@@ -214,7 +214,8 @@ transport.
 `tor_socks5::runtime`, not as the runtime crate's internal module tree. The
 host can build settings, choose a PT binary, operate the Tor handle and arm the
 watchdogs using these facade exports. `build_tor_settings` probes bridges,
-falls back over the preferred pool and built-in seeds, updates the bridge
+can fall back to the preferred pool and the optional `<stem>.seeds` file
+next to the main config, updates the bridge
 health store and prunes dead bridges; `build_tor_settings_with_pt` accepts a
 `PtBinary` for a host-provided dispatcher.
 
@@ -338,7 +339,8 @@ manager cancels its token and aborts its owned joins. Cancelling a polled
 await shutdown to let cooperative producer work finish normally.
 
 `fetch_bridges` is the core of the CLI's `bridges fetch` command: it bootstraps
-Tor from configured bridges (built-in seeds as fallback), refreshes the
+Tor from configured bridges (falling back to the optional `<stem>.seeds`
+file if `use_seeds` is on), refreshes the
 candidate pool from configured HTTPS sources and, unless `probe` is `false`,
 probes candidates and promotes reachable ones into the working config. The
 application keeps config loading, validation, tracing and printing; the result

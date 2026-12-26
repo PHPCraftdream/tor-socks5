@@ -7,7 +7,7 @@
 //! 2. **drain** ([`drain_pool`]) — walk the pool **lazily, one bridge at a
 //!    time**, promote the reachable ones into the working config, and shed
 //!    probed candidates from the pool only once their outcome is durable
-//!    (alive → promoted into the config, then removed; dead → discarded;
+//!    (alive → promoted, then removed; dead → rotated on all-failed passes;
 //!    attempted-deferred → rotated to the back of the queue; unprobed stay
 //!    where they are). Touches the network to the
 //!    bridges; when a live [`TorTunnel`]
@@ -274,7 +274,8 @@ async fn admits_candidate(
 /// Drain the candidate pool: walk it lazily (one bridge at a time), promote
 /// up to `target` reachable bridges into the working config, and shed probed
 /// candidates from the pool once their outcome is durable: dead candidates
-/// are discarded, promoted ones only after the config write succeeds — on a
+/// are discarded only on productive passes, promoted ones only after the
+/// config write succeeds — on a
 /// config-write failure they stay pooled for the next drain (TS17-08). The
 /// same confirm moves attempted-deferred candidates behind the rest of the
 /// queue, so a deferred batch cannot starve the candidates behind it.
@@ -336,7 +337,7 @@ fn channel_checker(
 /// failed (TS17-08). The second transaction runs after the config outcome is
 /// known: it re-loads the pool fresh under the same cross-process lock and
 /// removes exactly the candidates whose outcome is now durable elsewhere —
-/// the dead always, the promoted only after a successful config promotion —
+/// the dead on productive passes, the promoted only after a successful config promotion —
 /// and rotates the attempted-deferred to the back of the freshly loaded
 /// queue, merging with, never overwriting, whatever a concurrent writer
 /// published in between. The pool lock is never held across the config write itself
@@ -375,13 +376,11 @@ pub(crate) async fn drain_pool(
         system_fallback: cfg.dns.system_fallback,
     };
     let probe: ProbeCheck<'static> = Box::new(move |bridge| {
-        Box::pin(async move {
-            bridge_probe::probe_all_with_policy(vec![bridge.clone()], LAZY_PROBE_TIMEOUT, policy)
-                .await
-                .pop()
-                .expect("one bridge produces one report")
-                .outcome
-        })
+        Box::pin(bridge_probe::probe_public_with_policy(
+            bridge,
+            LAZY_PROBE_TIMEOUT,
+            policy,
+        ))
     });
     drain_pool_with(
         &cfg,
@@ -441,6 +440,7 @@ async fn drain_pool_with(
     let max_attempts = MAX_DRAIN_ATTEMPTS;
     let batch_size = max_attempts.min(pool.len());
     let mut batch = pool.take_transport(batch_size, cfg.bridges.preferred_transport());
+    let snapshot = batch.clone();
     shuffle(&mut batch);
 
     let mut promoted: Vec<BridgeLine> = Vec::new();
@@ -518,6 +518,12 @@ async fn drain_pool_with(
     // running detached under VERIFY_LOCK while the next check competes with
     // work its caller already considers finished.
     workers.join_all().await;
+    // Without a positive control, even explicit TCP failures may be a local
+    // outage. Advance the queue, but spend no candidate's retry budget.
+    let productive = !promoted.is_empty();
+    if !productive {
+        deferred.append(&mut dead);
+    }
     info!(
         promoted = promoted.len(),
         probed = attempts,
@@ -570,8 +576,9 @@ async fn drain_pool_with(
     } else {
         let config_path = config_path.to_path_buf();
         let for_config = promoted.clone();
+        let verified = !channel_ok.is_empty();
         crate::workers::run_fallible_blocking(move || {
-            promote_bridges_in_config(&config_path, &for_config)
+            promote_bridges_in_config(&config_path, &for_config, verified)
         })
         .await
         .map_err(|e| anyhow::anyhow!("config promotion task failed: {e}"))
@@ -579,7 +586,7 @@ async fn drain_pool_with(
     };
 
     // The confirm: shed exactly the candidates whose outcome is now durable
-    // — the dead always, the promoted only after a successful config write.
+    // — measured dead on productive passes, promoted only after a successful write.
     // On a promotion failure the verified candidates are left pooled: the
     // file still holds them (nothing was saved after the take), so the next
     // drain re-probes and re-promotes them idempotently. The transaction
@@ -599,15 +606,28 @@ async fn drain_pool_with(
     if promotion.is_ok() {
         discard.extend(promoted.iter().cloned());
     }
+    let verified = promotion.is_ok() && !channel_ok.is_empty();
     let confirmed = if discard.is_empty() && deferred.is_empty() {
         Ok(())
     } else {
         crate::workers::run_fallible_blocking({
             let pool_path = pool_path.clone();
+            let config_path = config_path.to_path_buf();
             move || {
+                // Only retire twins present before probing, never a concurrent
+                // refresh's new variant. TCP-only promotion proves no rotation.
+                let evidence = StaleTwins::new(&config_path, &channel_ok, verified);
+                if let Some(twins) = &evidence {
+                    discard.extend(
+                        snapshot
+                            .into_iter()
+                            .chain(pool.into_bridges())
+                            .filter(|b| twins.unconfirmed(b)),
+                    );
+                }
                 CandidatePool::transaction(&pool_path, |fresh| {
                     fresh.remove_all(&discard);
-                    fresh.rotate_to_back(&deferred);
+                    fresh.defer(&deferred, productive);
                 })
             }
         })
@@ -654,11 +674,62 @@ fn migrate_legacy_source(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A relay match alone is never enough for dedup. Only a channel-confirmed
+/// replacement permits retiring a different, never-confirmed credential.
+struct StaleTwins<'a> {
+    verified: &'a [BridgeLine],
+    store: bridge_store::BridgeStore,
+    // Keep the evidence current through the config or pool commit.
+    _lock: PathLock,
+}
+
+impl<'a> StaleTwins<'a> {
+    fn new(path: &Path, verified: &'a [BridgeLine], eligible: bool) -> Option<Self> {
+        use bridge_store::BridgeStore;
+        if !eligible {
+            return None;
+        }
+        let resolved = BridgeStore::resolve_path(path);
+        // The writer holds this lock from load through dirty retries, even
+        // after acknowledging a mutation. Never wait behind it for cleanup.
+        let lock = PathLock::acquire_bounded(&resolved, Duration::ZERO).ok()?;
+        let store = BridgeStore::load(resolved).ok()?;
+        Some(Self {
+            verified,
+            store,
+            _lock: lock,
+        })
+    }
+
+    fn unconfirmed(&self, old: &BridgeLine) -> bool {
+        if old.fingerprint.is_none()
+            || !matches!(old.transport.as_deref(), Some("obfs4" | "webtunnel"))
+        {
+            return false;
+        }
+        let mut twin = false;
+        for new in self.verified {
+            if old.transport == new.transport
+                && old.addr == new.addr
+                && old.fingerprint == new.fingerprint
+            {
+                if key_of(old) == key_of(new) {
+                    return false;
+                }
+                twin |= self.store.channel_ok_count(new) > 0;
+            }
+        }
+        twin && self.store.channel_ok_count(old) == 0 && self.store.verified_count(old) == 0
+    }
+}
+
 /// Add promoted candidates to the latest bridges-file snapshot under the
-/// config's path lock. Idempotent: a line already in the working list is not
-/// added again, and when nothing is new the file is not rewritten at all —
-/// this is what makes the drain's retry after a failed promotion safe.
-fn promote_bridges_in_config(path: &Path, promoted: &[BridgeLine]) -> Result<usize> {
+/// config's path lock. Count additions independently of retired twins.
+fn promote_bridges_in_config(
+    path: &Path,
+    promoted: &[BridgeLine],
+    verified: bool,
+) -> Result<usize> {
     #[cfg(any(test, feature = "test-seams"))]
     crate::test_seams::note_promotion_slot(path, crate::workers::current_slot());
     #[cfg(any(test, feature = "test-seams"))]
@@ -672,15 +743,30 @@ fn promote_bridges_in_config(path: &Path, promoted: &[BridgeLine]) -> Result<usi
     let mut latest = Config::load_with_override(Some(path))
         .context("reloading config to promote bridges")?
         .into_config();
+    let mut known: HashSet<_> = latest
+        .bridges
+        .lines
+        .iter()
+        .filter_map(|line| line.parse::<BridgeLine>().ok())
+        .map(|bridge| key_of(&bridge))
+        .collect();
     let before = latest.bridges.lines.len();
+    let evidence = StaleTwins::new(path, promoted, verified);
+    if let Some(twins) = &evidence {
+        latest.bridges.lines.retain(|line| {
+            !line
+                .parse::<BridgeLine>()
+                .is_ok_and(|b| twins.unconfirmed(&b))
+        });
+    }
+    let retained = latest.bridges.lines.len();
     for b in promoted {
-        let line = b.to_string();
-        if !latest.bridges.lines.contains(&line) {
-            latest.bridges.lines.push(line);
+        if known.insert(key_of(b)) {
+            latest.bridges.lines.push(b.to_string());
         }
     }
-    let added = latest.bridges.lines.len() - before;
-    if added > 0 {
+    let added = latest.bridges.lines.len() - retained;
+    if added > 0 || retained != before {
         latest
             .write_bridges(path)
             .context("writing bridges file with promoted bridges")?;
@@ -694,7 +780,7 @@ fn promote_bridges_in_config(path: &Path, promoted: &[BridgeLine]) -> Result<usi
 /// number promoted into the working config.
 ///
 /// The PT executable policy is retained for admission checks across both
-/// drains.
+/// drains. During the download cooldown the first drain still runs.
 ///
 /// cancel-safe: NO.
 pub(crate) async fn top_up_working_with_pt(
@@ -703,10 +789,12 @@ pub(crate) async fn top_up_working_with_pt(
     config_path: &Path,
     target: usize,
     pt_binary: crate::pt::PtBinary,
+    allow_download: bool,
 ) -> Result<usize> {
     top_up_with(
         cfg,
         target,
+        allow_download,
         |want| drain_pool(config_path, want, Some(tor), pt_binary.clone()),
         || async move {
             refresh_candidate_pool(tor, cfg, config_path, REFRESH_FETCH_TIMEOUT)
@@ -721,6 +809,7 @@ pub(crate) async fn top_up_working_with_pt(
 async fn top_up_with<D, DF, R, RF>(
     cfg: &Config,
     target: usize,
+    allow_download: bool,
     mut drain: D,
     refresh: R,
 ) -> Result<usize>
@@ -734,7 +823,7 @@ where
         return Ok(0);
     }
     let mut promoted = drain(target).await?;
-    if promoted < target && !cfg.bridges.sources.is_empty() {
+    if allow_download && promoted < target && !cfg.bridges.sources.is_empty() {
         info!(
             have = promoted,
             want = target,

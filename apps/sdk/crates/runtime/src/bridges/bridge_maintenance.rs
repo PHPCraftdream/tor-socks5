@@ -29,8 +29,47 @@ mod prune_dead;
 #[cfg(test)]
 pub(crate) use channel_probe::load_probe_store_off_worker;
 
-const CONNECTION_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+const FULL_PROBE_INTERVAL: Duration = Duration::from_secs(60);
 const RECOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
+const DOWNLOAD_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+/// None skips discovery; Some(false) still drains local candidates.
+fn discovery_policy(auto_fetch: bool, deficit: usize, next_download: &mut Instant) -> Option<bool> {
+    if !auto_fetch || deficit == 0 {
+        return None;
+    }
+    let now = Instant::now();
+    let allowed = now >= *next_download;
+    if allowed {
+        *next_download = now + DOWNLOAD_COOLDOWN;
+    }
+    Some(allowed)
+}
+
+fn maintenance_config(path: &Path) -> Result<Config> {
+    let mut cfg = Config::load_with_override(Some(path))?.into_config();
+    sanitize_lines(&mut cfg)?;
+    Ok(cfg)
+}
+
+// Never persist this filtered view or weaken startup validation.
+fn sanitize_lines(cfg: &mut Config) -> Result<()> {
+    let mut index = 0;
+    let original = cfg.bridges.lines.len();
+    cfg.bridges.lines.retain(|line| {
+        let keep =
+            line.starts_with(bridge_probe::DNS_HINT_PREFIX) || line.parse::<BridgeLine>().is_ok();
+        if !keep {
+            warn!(index, "skipping malformed bridge line");
+        }
+        index += 1;
+        keep
+    });
+    if cfg.bridges.lines.len() != original && cfg.bridges.parsed()?.bridges.is_empty() {
+        anyhow::bail!("no usable configured bridges after skipping malformed lines");
+    }
+    Ok(())
+}
 
 enum DiscoveryEvent<T> {
     Finished(T),
@@ -135,7 +174,7 @@ pub fn spawn(
     let probe = PRE_PROBE.try_with(std::sync::Arc::clone).ok();
     #[cfg(test)]
     let control = LOOP_CONTROL.try_with(std::sync::Arc::clone).ok();
-    // The server runtime joins this handle at shutdown, so an in-flight refresh finishes and its store writes land before the bridge-store writer closes.
+    // Shutdown cancels the current cycle and joins this task before closing the store writer.
     let run = async move {
         let mut ticker =
             tokio::time::interval(Duration::from_secs(interval_mins.saturating_mul(60).max(1)));
@@ -143,17 +182,13 @@ pub fn spawn(
         ticker.tick().await;
         let mut first = true;
         let mut next_allowed = Instant::now();
-        let mut next_recovery = Instant::now();
+        let mut next_download = Instant::now();
         let mut channel_cursor = 0;
         loop {
             if !first {
                 tokio::select! {
                     biased;
                     _ = token.cancelled() => break,
-                    _ = async {
-                        tokio::time::sleep_until(next_recovery).await;
-                        handle.bridge_refresh().recovery().notified().await;
-                    } => {},
                     _ = async {
                         #[cfg(test)]
                         if let Some(control) = &control {
@@ -162,11 +197,14 @@ pub fn spawn(
                         }
                         std::future::pending::<()>().await;
                     } => { continue; },
+                    _ = tokio::time::sleep_until(next_allowed) => {},
+                }
+                tokio::select! {
+                    biased;
+                    _ = token.cancelled() => break,
+                    _ = handle.bridge_refresh().recovery().notified() => {},
                     _ = ticker.tick(), if interval_mins != 0 => {},
-                    _ = async {
-                        tokio::time::sleep_until(next_allowed).await;
-                        handle.bridge_refresh().notified().await;
-                    } => {},
+                    _ = handle.bridge_refresh().notified() => {},
                 }
             }
             first = false;
@@ -181,7 +219,7 @@ pub fn spawn(
                 config_path.as_path(),
                 &observations,
                 &mut active,
-                &mut next_recovery,
+                &mut next_download,
                 &mut channel_cursor,
                 &pt_binary,
             ));
@@ -198,7 +236,8 @@ pub fn spawn(
             if let Err(error) = outcome {
                 log_bridge_refresh_error("bridge refresh failed; keeping current routes", &error);
             }
-            next_allowed = Instant::now() + CONNECTION_REFRESH_INTERVAL;
+            // Every trigger shares this deadline, even after an early load/probe error.
+            next_allowed = Instant::now() + FULL_PROBE_INTERVAL;
             #[cfg(test)]
             if let Some(control) = &control {
                 control.completed().await;
@@ -234,8 +273,7 @@ pub(crate) async fn load_config_off_worker(path: &Path) -> Result<Config> {
         crate::test_seams::note_task_context(crate::test_seams::Site::MaintenanceConfigLoad, &path);
         #[cfg(any(test, feature = "test-seams"))]
         crate::test_seams::park_if_armed(crate::test_seams::Site::MaintenanceConfigLoad, &path);
-        let loaded =
-            crate::config::Config::load_with_override(Some(&path)).map(|l| l.into_config());
+        let loaded = maintenance_config(&path);
         #[cfg(any(test, feature = "test-seams"))]
         crate::test_seams::mark_worker_done(crate::test_seams::Site::MaintenanceConfigLoad, &path);
         loaded
@@ -250,7 +288,7 @@ async fn refresh(
     path: &Path,
     observations: &ObservationSink,
     active: &mut Settings,
-    next_recovery: &mut Instant,
+    next_download: &mut Instant,
     channel_cursor: &mut usize,
 ) -> Result<()> {
     refresh_with_pt(
@@ -258,7 +296,7 @@ async fn refresh(
         path,
         observations,
         active,
-        next_recovery,
+        next_download,
         channel_cursor,
         &crate::pt::PtBinary::Environment,
     )
@@ -270,7 +308,7 @@ async fn refresh_with_pt(
     path: &Path,
     observations: &ObservationSink,
     active: &mut Settings,
-    next_recovery: &mut Instant,
+    next_download: &mut Instant,
     channel_cursor: &mut usize,
     pt_binary: &crate::pt::PtBinary,
 ) -> Result<()> {
@@ -279,10 +317,7 @@ async fn refresh_with_pt(
         return Ok(());
     };
     if let Some(Some(endpoint)) = tor.configured_pre_endpoint() {
-        let result =
-            refresh_pre_with_pt(handle, path, active, &cfg, &tor, endpoint, pt_binary).await;
-        *next_recovery = Instant::now() + RECOVERY_REFRESH_INTERVAL;
-        return result;
+        return refresh_pre_with_pt(handle, path, active, &cfg, &tor, endpoint, pt_binary).await;
     }
     if active.pre_endpoint.is_some() {
         anyhow::bail!("unknown route of the live client");
@@ -297,7 +332,6 @@ async fn refresh_with_pt(
         channel_cursor,
     )
     .await?;
-    *next_recovery = Instant::now() + RECOVERY_REFRESH_INTERVAL;
     handle.bridge_refresh().set_needed(
         cfg.bridges.auto_fetch && (usable == 0 || preferred_missing(&cfg, &active.bridges)),
     );
@@ -308,21 +342,28 @@ async fn refresh_with_pt(
     let deficit = compute_deficit(minimum, usable);
     info!(preferred = ?cfg.bridges.preferred_transport(), usable, deficit, "maintenance: preferred bridge health");
 
-    if cfg.bridges.auto_fetch && deficit > 0 {
+    if let Some(allow_download) = discovery_policy(cfg.bridges.auto_fetch, deficit, next_download) {
+        let mut next_recovery = Instant::now() + FULL_PROBE_INTERVAL;
         // Return to the preferred transport as soon as its first bridge is admitted.
         let target = if usable == 0 || preferred_missing(&cfg, &active.bridges) {
             1
         } else {
             deficit.min(3)
         };
-        let mut discovery: futures::future::BoxFuture<'_, Result<usize>> = Box::pin(
-            crate::fetch_merge::top_up_working_with_pt(&tor, &cfg, path, target, pt_binary.clone()),
-        );
+        let mut discovery: futures::future::BoxFuture<'_, Result<usize>> =
+            Box::pin(crate::fetch_merge::top_up_working_with_pt(
+                &tor,
+                &cfg,
+                path,
+                target,
+                pt_binary.clone(),
+                allow_download,
+            ));
         let added = loop {
             match next_discovery_event(
                 discovery.as_mut(),
                 handle.bridge_refresh().recovery(),
-                *next_recovery,
+                next_recovery,
             )
             .await
             {
@@ -352,7 +393,7 @@ async fn refresh_with_pt(
                         cfg.bridges.auto_fetch
                             && (usable == 0 || preferred_missing(&cfg, &active.bridges)),
                     );
-                    *next_recovery = Instant::now() + RECOVERY_REFRESH_INTERVAL;
+                    next_recovery = Instant::now() + FULL_PROBE_INTERVAL;
                 }
             }
         };
@@ -880,10 +921,6 @@ mod tests {
 #[path = "bridge_maintenance/deficit_tests.rs"]
 mod deficit_tests;
 
-// --- H15/TS19 seam-aware blocking helper (moved here from `workers.rs`,
-// which was over the 1000-line file gate; this module is visible to every
-// former caller via `crate::bridge_maintenance`) ---
-
 /// Prod stand-in for [`crate::test_seams::Site`] (which compiles away
 /// outside test builds): keeps the seam-aware blocking helper's call sites
 /// shape-stable across both configurations.
@@ -955,9 +992,5 @@ async fn load_tick_config_off_worker_inner(
     #[cfg(not(any(test, feature = "test-seams")))] site: seam_site::Site,
     path: &Path,
 ) -> Result<Config> {
-    let path = path.to_path_buf();
-    run_blocking_at(site, path, |p| {
-        crate::config::Config::load_with_override(Some(p)).map(|loaded| loaded.into_config())
-    })
-    .await
+    run_blocking_at(site, path.to_path_buf(), maintenance_config).await
 }

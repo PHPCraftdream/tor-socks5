@@ -19,13 +19,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
 
 - **Same-port SOCKS5 (RFC 1928) and HTTP CONNECT** listeners, tunnelled through Tor.
 - **Self-managing bridges:**
-  - configured bridges are **probed** for reachability at startup — dead ones are skipped,
-    live ones are sorted fastest-first and cached to `tor-socks5.alive-bridges.log`;
-  - `tor-socks5 bridges fetch` **pulls fresh bridges** from public collectors *over Tor* and
-    merges the working ones into the config;
-  - **active health observation** — a tracing layer on top of arti catches per-guard usability
-    events and prunes bridges that pass TCP but fail at the circuit layer (descriptor or
-    fingerprint mismatch). See [`docs/guide/bridges.md`](docs/guide/bridges.md).
+  - startup probes eligible bridges and ranks responders by health and latency;
+  - `tor-socks5 bridges fetch` parses up to 5,000 lines per source over Tor and stages
+    up to 5,000 distinct candidates. A full pool rotates in at most four fresh
+    candidates per refresh;
+  - a round with no responders does not penalize bridges. Health-based config pruning
+    must leave at least three distinct usable bridges. See the [bridge guide](docs/guide/bridges.md).
 - **obfs4 + webtunnel** pluggable transports, run in-process (the binary re-execs itself as the
   PT — no second executable to ship).
 - **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed, with an HMAC success
@@ -685,6 +684,12 @@ client. See [bridge groups](docs/guide/ops/onion-service.md#bridge-groups).
 
 ### The bridges file
 
+Owner-configured `lines` and the optional `<stem>.seeds` file are trusted:
+private, loopback and CGNAT endpoints are allowed. Downloaded and pooled
+candidates face stricter checks on the dial target and every DNS answer selected
+for probing. These checks do not cover independent transport lookups or later
+configured probes after promotion. See the [bridge guide](docs/guide/bridges.md).
+
 `tor-socks5.bridges.ktav` holds the bridge pool. It is the **canonical complete reference** of
 that file (every key at its built-in default); the keys are top level — there is no `bridges.`
 prefix and no wrapping section. The program edits the file whenever the pool changes, changing only the
@@ -717,22 +722,25 @@ sources: [
     }
 ]
 
-## Fall back to built-in seed bridges when no configured line is reachable
+## If no configured bridge is reachable at startup, try the optional
+## <stem>.seeds file next to the main config. No seeds are embedded.
 use_seeds: true
-## Background-fetch from sources after bootstrap when fewer than
-## min_alive bridges are usable
+## Top up from the local pool first. Maintenance allows source downloads
+## at most once per 15 minutes, only when still short.
 auto_fetch: true
-## auto_fetch threshold: fetch when fewer than this many are usable
+## Target usable count (at least one when a transport is preferred)
 min_alive: 8
 ## Reject a bridge-list response larger than this many MiB
 max_body_mib: 64
-## TCP-probe failures before a bridge is pruned from the pool
+## For either failure limit, 0 or 4294967295 disables that pruning rule.
+## Counted TCP failures before pruning
 max_fails: 24
 ## Rate-limit window for that counter, in minutes
 fail_window_mins: 60
-## Cadence of the background re-probe/fetch task, in minutes (0 = off)
+## Periodic checks in minutes (0 disables only the timer). All triggers
+## share a 60-second cooldown after each maintenance cycle.
 recheck_interval_mins: 60
-## Circuit-layer failures before a TCP-alive bridge is pruned
+## Counted circuit failures before pruning, even if TCP works
 max_circuit_fails: 5
 ## Rate-limit window for that counter, in minutes
 circuit_observation_window_mins: 30

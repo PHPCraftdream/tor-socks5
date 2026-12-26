@@ -82,22 +82,31 @@ file, is rejected at start with the command that converts it:
 `tor-socks5 config migrate --config <path>` (run with the service stopped; the
 old file is kept as `<name>.ktav.bak-N`).
 
-For webtunnel the `<addr>:<port>` is cosmetic — the real target is the
-`url=` host; the probe and the transport both account for this.
+Startup rejects malformed bridge lines. Only maintenance skips them in
+memory, logging their indices without rewriting the file to remove them.
+If filtering leaves no usable bridge, the refresh fails and current routes stay in place.
+
+For WebTunnel, `addr=` overrides the `url=` host and port for dialing.
+The relay address can be a `2001:db8::/32` placeholder. Checks apply to the
+actual dial host, not the placeholder or TLS name.
+
+**Owner-configured `lines` and optional `<stem>.seeds` are trusted.** Private,
+loopback and CGNAT endpoints are allowed. Malformed WebTunnel dial plans and
+literal `2001:db8::/32` dial targets are still rejected.
+
+**Downloaded and pooled candidates** follow a stricter policy. It rejects `localhost`
+and `.local` names (including subdomains), private, loopback, link-local,
+unspecified and multicast addresses, IPv4 `0/8`, `100.64.0.0/10` and `240/4`,
+and IPv6 unique-local, site-local, IPv4-compatible, IPv4-mapped and `2001:db8::/32`
+addresses. IPv4 TEST-NET addresses remain allowed.
 
 ## Startup: probe, order, bootstrap
 
-At startup every configured bridge is **probed for reachability** in
-parallel (a bounded TCP/TLS handshake; webtunnel resolves the `url=` host).
-Dead ones are skipped. The reachable ones — obfs4 and webtunnel together —
-are then ordered and handed to arti:
-
-1. **stability** first — the bridge health store keeps a cumulative
-   successful-probe count (`seen=N`); more-proven bridges rank higher;
-2. **ping** second — ties break by lowest probe latency.
-
-arti tries bridges roughly in list order, so the most reliable and fastest
-bridge becomes the first guard it reaches for.
+Startup probes eligible bridges in bounded batches and ranks responders by
+stability (cumulative successful probes, `seen=N`) first, then latency. Configured bridges, fallback seeds and maintenance
+channel candidates exclude known retired identities even when circuit pruning
+is disabled. A round with no responders may indicate a local outage: startup
+retries without recording probe failures or pruning.
 
 > arti's own state/cache is pinned to an app-local directory
 > (`<config-dir>/arti-data/`) so a stale guard sample from a previous run
@@ -113,28 +122,26 @@ Probe outcomes are recorded next to the config in
 obfs4 198.51.100.7:9001 FINGERPRINT cert=... iat-mode=0
 ```
 
-Two independent signal layers drive the bridge lifecycle:
+A missing log starts empty. Loading skips malformed or invalid UTF-8 rows
+without losing valid history or carrying a corrupt row’s metadata forward.
+Other read errors are reported.
 
-**TCP-layer (probes we run ourselves):**
-
-- a **successful** probe resets `fails` to 0, stamps `ok`, and bumps
-  `seen` (the stability signal);
-- a **failed** probe bumps `fails` — but at most **once per
-  `fail_window_mins`** (a burst of retries counts once);
-- once `fails` reaches **`max_fails`** the bridge is **pruned** from both
-  the store and the config.
-
-**Circuit-layer (active health observation, see below):**
-
-- a per-guard "usable" event from arti resets `cfails` to 0 and stamps
-  `cobs`;
-- a per-guard "unusable" event bumps `cfails` — at most **once per
-  `circuit_observation_window_mins`** (arti retries quickly; rate
-  limiting prevents the same failure from being counted many times);
-- once `cfails` reaches **`max_circuit_fails`** the bridge is also
-  pruned — even if its TCP-probe `fails` is still 0.
-
-This is deliberately gentle — no network flood.
+- **Probes:** With no responders the store ignores the whole round. Otherwise
+  success resets `fails` and increments `seen`; measured failures count at most
+  once per `fail_window_mins`. Unmeasured probes do not count.
+- **Guard events:** A matched success resets `cfails` for a non-retired bridge.
+  Failures count at most once per `circuit_observation_window_mins`. At drain
+  time, both the failure and a known bridge's success must be younger than
+  that window, measured by a monotonic clock from when each event was queued.
+  Either order qualifies; fresh success evidence carries across drains.
+  An unrelated public guard does not count.
+- **Pruning:** A responding round flags identities at `max_fails` or
+  `max_circuit_fails` for config removal. The store evicts ordinary failures
+  but retains retired identities as tombstones even after later successes or
+  config removal. Each limit independently disables its rule at `0` or
+  `u32::MAX` (`4294967295`). The corresponding config edit is skipped entirely
+  unless at least **three distinct usable identities** would remain. Duplicates,
+  DNS hints and invalid targets do not count toward this floor.
 
 Writers of the store (the angel's single-writer actor and CLI
 subcommands' inline fallback) hold a per-path advisory write lock
@@ -196,30 +203,41 @@ complementary, not a replacement.
 
 ## Fetching fresh bridges: the candidate pool
 
-Fetching bridge lists, probing them, and using them are three decoupled
-steps so a huge crowd-sourced list never floods the network:
+**Refresh** parses only the first **5,000 physical lines per source** after
+applying the response size limit. The pool (`<stem>.candidates.log`) holds
+at most **5,000 distinct candidates**, excluding known working identities.
+If already full, it replaces at most **four** tail entries per refresh with
+fresh candidates placed at the front. Saved positions rotate through each
+transport's results. The transports alternate when both have candidates;
+either can use all four slots.
 
-1. **refresh** — fetch the configured `sources` over Tor, dedup,
-   drop anything already in the working list, and stash the rest in the
-   **candidate pool** (`<stem>.candidates.log`). No probing here.
-2. **drain** — walk the pool **lazily, one bridge at a time** (short
-   timeout, shuffled batch), promote the reachable ones into
-   `lines`, and remove every probed candidate from the pool
-   (reachable → promoted, dead → discarded; unprobed stay for next time).
-   Because dead entries are dropped, the pool steadily advances across
-   drains instead of re-probing a dead head. Needs no Tor — it only
-   probes bridges directly.
+**Drain** probes a shuffled batch lazily, checking Tor channels when available.
+A pass is productive if at least one candidate qualifies for promotion:
 
-The startup auto-fetch and the periodic maintenance loop refresh the pool
-and drain it to top the working list up to `min_alive`. Both obfs4 and
-webtunnel sources are pulled, so the pool — and the working list — grow in
-both transports.
+- On a productive pass, discard measured failures. Move attempted but
+  inconclusive candidates to the back; drop each on its **third charged
+  deferral**. Counts persist across drains.
+- If none qualify, rotate all attempted candidates, including failures,
+  without charging retries. Unattempted candidates spend no retries.
+- Remove promoted candidates only after the config write succeeds. Promotion
+  compares canonical identities, not line text: transport, relay address and
+  fingerprint plus `cert=` and the WebTunnel carrier endpoint where applicable.
 
-Refresh and drain each run as one cross-process transaction on a per-path
-write lock (`<stem>.candidates.log.lock`): an angel drain and a CLI
-`bridges fetch` serialize instead of overwriting each other's snapshot, so
-concurrent additions survive and entries consumed by a drain (promoted or
-dead) stay removed.
+Only a **channel-confirmed** replacement can remove a stale obfs4 or WebTunnel
+variant from the config or candidate pool. It must match transport,
+relay address and a present fingerprint but differ in identity. Keep variants
+with any recorded channel success or verified circuit. TCP alone never replaces a twin.
+Cleanup requires recorded channel success for the replacement and a readable
+health store locked through the relevant write. If the lock is busy or the
+evidence is unavailable, skip twin deletion.
+
+## Background maintenance
+
+After the initial cycle, timer, connection and recovery triggers share a
+**60-second cooldown** after each cycle, even on error. With `auto_fetch`
+enabled and a shortfall, maintenance drains local candidates first. It opens
+one download opportunity per **15 minutes**, using it only if still short.
+Local drains continue during the cooldown. Manual `bridges fetch` is separate.
 
 ## Sources (`sources`)
 
@@ -270,6 +288,13 @@ when DoH is disabled or all DoH providers fail. Both switches are independent;
 with both off, hostname bridge probes fail explicitly while IP bridges remain
 unaffected.
 
+For **downloaded and pooled candidates**, the probe checks the **selected set
+of up to three IPs** before dialing, including cached or fallback results.
+One blocked IP rejects the whole set; the probe dials without resolving again.
+This check does not cover unselected records or independent transport lookups.
+After promotion into `lines`, later configured probes use the trusted policy;
+the candidate check does not pin DNS answers.
+
 ## The `bridges fetch` command
 
 Manually refresh the pool and promote reachable newcomers:
@@ -282,23 +307,24 @@ tor-socks5 bridges fetch --no-probe      # fill the pool, skip probing
 tor-socks5 bridges fetch --timeout-secs 45
 ```
 
-It bootstraps Tor on the existing bridges (or built-in seeds), refreshes
-the pool from the sources, then lazily probes and promotes up to `--count`.
+It bootstraps Tor using configured bridges or, if enabled, seeds from
+`<stem>.seeds`. It then refreshes the pool from the sources, lazily probes
+candidates and promotes up to `--count`.
 
-## Configuration knobs (`bridges.*`)
+## Bridge configuration keys (top level)
 
 | Key | Default | Meaning |
 |-----|---------|---------|
 | `lines` | `[]` | Working bridge lines (obfs4 / webtunnel). |
 | `sources` | 3 built-in | HTTPS collectors to fetch from (see above). |
-| `use_seeds` | `true` | Fall back to bundled seed bridges (`*.seeds`) when no configured bridge is reachable at startup. |
+| `use_seeds` | `true` | Fall back to the optional `<stem>.seeds` file when no configured bridge is reachable at startup. |
 | `auto_fetch` | `true` | Refresh + drain in the background to keep the working list healthy. |
-| `min_alive` | `8` | Target number of healthy working bridges; top up below this. A generous buffer lets arti's guard manager settle on a working subset on its own, even when some bridges turn out to be bootstrap-only or have stale fingerprints. |
+| `min_alive` | `8` | Target usable count for top-ups; at least one when a transport is preferred. |
 | `max_body_mib` | `64` | Max size of a single fetched source response. |
-| `max_fails` | `24` | Prune a bridge after this many failed **TCP** probes. |
-| `fail_window_mins` | `60` | A bridge's TCP failure counter bumps at most once per this window. |
-| `recheck_interval_mins` | `60` | How often the maintenance loop re-probes, refreshes, and drains. `0` disables it. |
-| `max_circuit_fails` | `5` | Prune a bridge after this many consecutive **circuit-layer** failures observed from arti's per-guard usability events — catches descriptor / fingerprint mismatch on TCP-reachable bridges. |
+| `max_fails` | `24` | Counted probe failures before pruning. |
+| `fail_window_mins` | `60` | Minimum interval between counted probe failures per bridge. |
+| `recheck_interval_mins` | `60` | Periodic checks; `0` disables only the timer. |
+| `max_circuit_fails` | `5` | Counted guard failures before pruning, even if TCP works. |
 | `circuit_observation_window_mins` | `30` | A bridge's circuit-failure counter bumps at most once per this window. Finer-grained than TCP because circuit events arrive more frequently than TCP probes. |
 
 ## State files (next to the config, all gitignored)
@@ -307,4 +333,6 @@ the pool from the sources, then lazily probes and promotes up to `--count`.
   latency).
 - `<stem>.candidates.log` — unverified candidate pool.
 - `arti-data/` — arti's pinned state + cache directory.
-- `<stem>.seeds` — optional bundled seed bridges (never committed).
+- `<stem>.seeds` — optional file you supply, one bridge per line. For example,
+  `tor-socks5.ktav` uses `tor-socks5.seeds`. No seeds are embedded, so a
+  missing file means no seed fallback.

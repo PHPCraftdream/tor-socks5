@@ -263,7 +263,7 @@ async fn pre_hint_and_rejected_pt_cannot_bypass_validation() {
 
             // An accepted address does not make an unknown protocol supported.
             *cfg.bridges.lines.last_mut().expect("PT line exists") =
-                "unknownpt 127.0.0.1:443 2222222222222222222222222222222222222222".into();
+                "unknownpt 192.0.2.10:443 2222222222222222222222222222222222222222".into();
             let parsed = cfg.bridges.parsed().unwrap();
             assert_eq!(parsed.rejected, 0);
             assert_eq!(parsed.duplicates, 0);
@@ -297,7 +297,7 @@ async fn absent_pre_keeps_existing_empty_pool_policy() {
         .await
         .unwrap_err()
         .to_string();
-    assert!(error.contains("no reachable bridge"), "{error}");
+    assert!(error.contains("no eligible bridges to probe"), "{error}");
 }
 
 #[tokio::test]
@@ -425,7 +425,7 @@ async fn setup_probe_rank_store_load_runs_off_the_async_worker() {
     cfg.pre_proxies = None;
     // More than MAX_ACTIVE_BRIDGES configured: the ranking store load fires.
     cfg.bridges.lines = (0..40u16)
-        .map(|i| format!("10.0.0.{i}:443 1111111111111111111111111111111111111111"))
+        .map(|i| format!("192.0.2.{i}:443 1111111111111111111111111111111111111111"))
         .collect();
     let store_path = BridgeStore::resolve_path(&path);
     let caller_thread = std::thread::current().id();

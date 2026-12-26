@@ -532,8 +532,8 @@ pub struct BridgesConfig {
     pub lines: Vec<String>,
     /// HTTPS endpoints fetched by `tor-socks5 bridges fetch`.
     pub sources: Vec<BridgeSource>,
-    /// Fall back to the binary's built-in seed bridges when none of the
-    /// configured `lines` are reachable at startup. Default `true`.
+    /// If no configured `lines` are reachable at startup, try bridges from
+    /// the optional `<stem>.seeds` file next to the main config. Default `true`.
     pub use_seeds: bool,
     /// After bootstrap, if fewer than `min_alive` bridges are usable,
     /// fetch fresh bridges from `sources` in the background and merge the

@@ -1,10 +1,7 @@
 //! H19.3 coverage for the refresh/top-up orchestration in [`super`]:
-//! `refresh_candidate_pool` and `top_up_working_with_pt` take a real
-//! `&TorTunnel`, so these tests use `TorTunnel::create_unbootstrapped_with`
-//! over a fresh tempdir state (the offline pattern of
-//! `bridge_manager::bridge_producers_tests`): the tunnel never bootstraps,
-//! every fetch over it fails deterministically, and the tests pin what the
-//! failure path must and must not touch on disk.
+//! Refresh tests use an unbootstrapped tunnel and empty, retired or malformed
+//! sources. Top-ups inject both legs: a tunnel alone cannot prevent direct TCP
+//! probes by the production drain.
 
 use super::*;
 use crate::config::BridgeSource;
@@ -42,7 +39,7 @@ fn source(label: &str, url: &str) -> BridgeSource {
 }
 
 fn candidate(last_octet: u32) -> BridgeLine {
-    format!("10.0.3.{last_octet}:443 4444444444444444444444444444444444444444")
+    format!("203.0.113.{last_octet}:443 4444444444444444444444444444444444444444")
         .parse()
         .expect("valid candidate bridge line")
 }
@@ -78,8 +75,8 @@ async fn refresh_without_sources_is_a_no_op() {
     assert!(!pool_path.exists(), "pool must not be created");
 }
 
-/// H19.3 atomicity regression: a refresh whose source fetch fails over the
-/// (unbootstrapped) tunnel must leave the on-disk pool byte-identical —
+/// H19.3 atomicity regression: an invalid source URL must fail before any
+/// connection and leave the on-disk pool byte-identical —
 /// `fetch_sources` returns no bridges, so the pool transaction never runs.
 /// (`refresh_candidate_pool` reports `Ok(0)` here: per-source failures are
 /// logged, not propagated — the error leg only exists for pool-transaction
@@ -91,9 +88,10 @@ async fn refresh_without_sources_is_a_no_op() {
 #[tokio::test]
 async fn failed_fetch_leaves_the_pool_byte_identical() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.bridges.sources = vec![source("dead", "http://127.0.0.1:1/bridges.txt")];
+    let mut cfg = config_with_a_source();
     let path = config_fixture(&dir, &cfg);
+    // Exercise fetch failure without relying on a closed port or config validation.
+    cfg.bridges.sources[0].url = "http://[".to_owned();
     let pool_path = CandidatePool::resolve_path(&path);
     let pooled = candidate(1);
     let mut pool = CandidatePool::load(pool_path.clone()).unwrap();
@@ -117,10 +115,8 @@ async fn failed_fetch_leaves_the_pool_byte_identical() {
 /// out before any network work — the refresh must neither fetch (nothing
 /// left to fetch), nor create a pool, nor rewrite the config.
 ///
-/// ROLLBACK THAT FAILS THIS: dropping the `retired_source` filter in
-/// `fetch_sources` would attempt a doomed fetch (outcome logged, still
-/// `Ok(0)` — so the pinned config-bytes assertion is the guard) and dropping
-/// the `config_stale` migration gating would rewrite the config file here.
+/// Check the filter explicitly: an unsuccessful fetch could also return zero
+/// and leave the files unchanged.
 #[tokio::test]
 async fn refresh_with_only_retired_sources_never_touches_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -129,6 +125,7 @@ async fn refresh_with_only_retired_sources_never_touches_disk() {
         "tor-browser",
         "https://gitlab.torproject.org/tpo/applications/tor-browser/-/raw/main/projects/common/bridges_list.obfs4.txt",
     )];
+    assert!(retired_source(&cfg.bridges.sources[0].url));
     let path = config_fixture(&dir, &cfg);
     let config_bytes = std::fs::read(&path).unwrap();
     let tor = unbootstrapped_tunnel(&dir);
@@ -145,43 +142,21 @@ async fn refresh_with_only_retired_sources_never_touches_disk() {
     );
 }
 
-/// H19.3: `top_up_working_with_pt` with `target == 0` returns `Ok(0)`
-/// immediately — no drain, no refresh, no pool or config interaction, even
-/// when a pool candidate and a source are configured.
-///
-/// ROLLBACK THAT FAILS THIS: losing the `if target == 0` early return would
-/// drain the pool (probing the candidate over the network) — observable only
-/// as slowness today, so this test pins the config/pool files instead of
-/// timing.
+/// An empty drain script fails immediately if the zero-target guard is lost.
 #[tokio::test]
 async fn top_up_zero_target_is_a_no_op() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.bridges.sources = vec![source("x", "http://127.0.0.1:1/bridges.txt")];
-    let path = config_fixture(&dir, &cfg);
-    let pool_path = CandidatePool::resolve_path(&path);
-    let mut pool = CandidatePool::load(pool_path.clone()).unwrap();
-    assert_eq!(pool.merge([candidate(2)], &HashSet::new()), 1);
-    pool.save().unwrap();
-    let pool_before = std::fs::read(&pool_path).unwrap();
-    let config_before = std::fs::read(&path).unwrap();
-    let tor = unbootstrapped_tunnel(&dir);
-
-    let promoted = top_up_working_with_pt(&tor, &cfg, &path, 0, crate::pt::PtBinary::Environment)
-        .await
-        .expect("target 0 is success");
-    assert_eq!(promoted, 0);
-    assert_eq!(std::fs::read(&pool_path).unwrap(), pool_before);
-    assert_eq!(std::fs::read(&path).unwrap(), config_before);
+    let (outcome, asked, refreshes) =
+        scripted_top_up(&config_with_a_source(), 0, &[], Ok(())).await;
+    assert_eq!(outcome.unwrap(), 0);
+    assert!(asked.is_empty());
+    assert_eq!(refreshes, 0);
 }
 
 /// H19.3: an empty pool and no sources — the drain finds nothing and the
 /// "pool short" refresh leg is skipped (sources empty), so `Ok(0)` with the
 /// config untouched and no pool file created.
 ///
-/// ROLLBACK THAT FAILS THIS: dropping the `!cfg.bridges.sources.is_empty()`
-/// guard in `top_up_working_with_pt` would refresh unconditionally (fetching
-/// over the dead tunnel) and could create pool entries from nothing.
+/// The injected refresh fails the test if called.
 #[tokio::test]
 async fn top_up_with_empty_pool_and_no_sources_skips_the_refresh_leg() {
     let dir = tempfile::tempdir().unwrap();
@@ -191,42 +166,76 @@ async fn top_up_with_empty_pool_and_no_sources_skips_the_refresh_leg() {
     cfg.bridges.sources.clear();
     let path = config_fixture(&dir, &cfg);
     let config_before = std::fs::read(&path).unwrap();
-    let tor = unbootstrapped_tunnel(&dir);
-
-    let promoted = top_up_working_with_pt(&tor, &cfg, &path, 1, crate::pt::PtBinary::Environment)
-        .await
-        .expect("nothing to drain is success");
+    let workers = crate::workers::AdmissionWorkers::default();
+    let probe: ProbeCheck<'static> = Box::new(|_| panic!("empty pool must not probe"));
+    let mut asked = Vec::new();
+    let promoted = top_up_with(
+        &cfg,
+        1,
+        true,
+        |want| {
+            asked.push(want);
+            drain_with(&path, want, None, &probe, &workers)
+        },
+        || async { anyhow::bail!("no sources to refresh") },
+    )
+    .await
+    .expect("nothing to drain is success");
+    assert_eq!(asked, [1]);
     assert_eq!(promoted, 0);
     assert!(!CandidatePool::resolve_path(&path).exists());
     assert_eq!(std::fs::read(&path).unwrap(), config_before);
 }
 
-/// H19.3: pool short (one candidate, unreachable offline) and sources
-/// configured — the drain probes and discards the dead candidate, the
-/// refresh leg runs (fetch fails over the unbootstrapped tunnel, logged not
-/// fatal), the second drain finds nothing, and the result is `Ok(0)` with
-/// the working config untouched: a failed replenishment never mutates the
-/// bridge list.
-///
-/// ROLLBACK THAT FAILS THIS: promoting an unreachable candidate (e.g. an
-/// admission check that skips the probe result) would add the candidate to
-/// the config and the config-bytes assertion fails.
+/// An unmeasured candidate must survive both drains around an empty refresh.
 #[tokio::test]
 async fn top_up_short_pool_exhausts_sources_and_never_touches_the_config() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let dir = tempfile::tempdir().unwrap();
-    let mut cfg = Config::default();
-    cfg.bridges.sources = vec![source("dead", "http://127.0.0.1:1/bridges.txt")];
+    let cfg = config_with_a_source();
     let path = config_fixture(&dir, &cfg);
     let pool_path = CandidatePool::resolve_path(&path);
     let mut pool = CandidatePool::load(pool_path.clone()).unwrap();
     assert_eq!(pool.merge([candidate(3)], &HashSet::new()), 1);
     pool.save().unwrap();
     let config_before = std::fs::read(&path).unwrap();
-    let tor = unbootstrapped_tunnel(&dir);
-
-    let promoted = top_up_working_with_pt(&tor, &cfg, &path, 1, crate::pt::PtBinary::Environment)
-        .await
-        .expect("a failed replenishment is not an error");
+    let workers = crate::workers::AdmissionWorkers::default();
+    let probes = AtomicUsize::new(0);
+    let probe: ProbeCheck<'_> = Box::new(|bridge| {
+        assert_eq!(bridge, &candidate(3));
+        probes.fetch_add(1, Ordering::Relaxed);
+        Box::pin(async {
+            bridge_probe::Outcome::Unmeasured {
+                reason: "local network unreachable".into(),
+            }
+        })
+    });
+    let mut asked = Vec::new();
+    let mut refreshed = false;
+    let promoted = top_up_with(
+        &cfg,
+        1,
+        true,
+        |want| {
+            asked.push(want);
+            drain_with(&path, want, None, &probe, &workers)
+        },
+        || async {
+            assert_eq!(probes.load(Ordering::Relaxed), 1);
+            refreshed = true;
+            Ok(())
+        },
+    )
+    .await
+    .expect("a failed replenishment is not an error");
+    assert!(refreshed);
+    assert_eq!(asked, [1, 1]);
+    assert_eq!(probes.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        CandidatePool::load(pool_path).unwrap().take(1),
+        [candidate(3)]
+    );
     assert_eq!(promoted, 0);
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -252,6 +261,7 @@ async fn scripted_top_up(
     let outcome = top_up_with(
         cfg,
         target,
+        true,
         |want| {
             asked.push(want);
             let promoted = script.pop_front().expect("no drain left in the script");
@@ -264,6 +274,24 @@ async fn scripted_top_up(
     )
     .await;
     (outcome, asked, refreshes)
+}
+
+#[tokio::test]
+async fn cooldown_still_drains_once_without_downloading() {
+    let mut requests = Vec::new();
+    let added = top_up_with(
+        &config_with_a_source(),
+        3,
+        false,
+        |want| {
+            requests.push(want);
+            async { Ok(1) }
+        },
+        || async { anyhow::bail!("unexpected download") },
+    )
+    .await
+    .unwrap();
+    assert_eq!((added, requests), (1, vec![3]));
 }
 
 fn config_with_a_source() -> Config {

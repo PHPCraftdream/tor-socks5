@@ -670,7 +670,7 @@ async fn successful_drain_promotes_sheds_and_a_repeat_drain_sees_nothing() {
     // Idempotent promotion: the same line again adds nothing.
     // (anyhow::Error is not PartialEq, so compare the Ok payload.)
     assert_eq!(
-        promote_bridges_in_config(&path, &[wt]).expect("repeat promotion succeeds"),
+        promote_bridges_in_config(&path, &[wt], true).expect("repeat promotion succeeds"),
         0
     );
 }
@@ -684,10 +684,13 @@ async fn successful_drain_promotes_sheds_and_a_repeat_drain_sees_nothing() {
 async fn confirm_removals_merge_with_a_concurrent_refresh_instead_of_clobbering_it() {
     let (_dir, path, wt) = promotion_fixture();
     let pool_path = CandidatePool::resolve_path(&path);
-    let newcomer: BridgeLine =
-        "obfs4 1.2.3.9:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=CCC iat-mode=0"
-            .parse()
-            .unwrap();
+    // Same relay, different carrier: a post-probe addition is not a stale twin.
+    let newcomer: BridgeLine = wt
+        .to_string()
+        .replace("/bridge", "/replacement")
+        .parse()
+        .unwrap();
+    assert_ne!(key_of(&newcomer), key_of(&wt));
 
     // Park the drain right before its confirm transaction: the config
     // promotion has already succeeded and the pool lock is NOT held.
@@ -766,14 +769,9 @@ fn wt_pool_fixture(
     (dir, path, pool_path)
 }
 
-/// TS18-02 counterfactual: a batch that probes entirely dead promotes
-/// nothing, and the pre-fix early return skipped the confirm — the dead
-/// batch stayed at the head of the on-disk pool forever, so a working
-/// bridge right behind it was never reached. After one drain the dead
-/// entries must be gone from the pool, and the next drain must reach the
-/// good bridge.
+/// A failed pass must advance the queue without losing the attempted prefix.
 #[tokio::test]
-async fn dead_only_drain_confirms_its_batch_and_the_next_drain_reaches_past_it() {
+async fn dead_only_drain_rotates_its_batch_and_the_next_drain_reaches_past_it() {
     let dead: Vec<BridgeLine> = (1..=12).map(|i| wt_candidate(i, "dead")).collect();
     let good = wt_candidate(13, "good");
     let (_dir, path, pool_path) = wt_pool_fixture(dead.iter().cloned().chain([good.clone()]));
@@ -790,23 +788,25 @@ async fn dead_only_drain_confirms_its_batch_and_the_next_drain_reaches_past_it()
         .unwrap();
     assert_eq!(first, 0, "nothing was probed alive, so nothing is promoted");
 
-    // THE core assertion: the confirm ran despite zero promotions — the 12
-    // dead entries are shed and only the good bridge is left.
     let mut pool = CandidatePool::load(pool_path.clone()).unwrap();
-    assert_eq!(
-        pool.len(),
-        1,
-        "the dead batch must be shed even with no promotion"
-    );
-    assert_eq!(
-        pool.take(10),
-        vec![good.clone()],
-        "the good bridge must be the only candidate left"
-    );
+    assert_eq!(pool.take(1), std::slice::from_ref(&good));
+    assert_eq!(pool.take(12), dead);
 
-    let added = drain_with(&path, 1, Some(&check(true)), &reachable_probe(), &aw())
+    let mixed: ProbeCheck<'static> = Box::new(move |bridge| {
+        if bridge == &wt_candidate(13, "good") {
+            Box::pin(async {
+                bridge_probe::Outcome::Reachable {
+                    latency: Duration::ZERO,
+                }
+            })
+        } else {
+            dead_probe(bridge)
+        }
+    });
+    let added = drain_with(&path, 12, Some(&check(true)), &mixed, &aw())
         .await
         .unwrap();
+    assert_eq!(CandidatePool::load(pool_path).unwrap().take(12), dead[11..]);
     assert_eq!(added, 1, "the second drain reaches the good bridge");
     let cfg = Config::load_with_override(Some(&path))
         .unwrap()
@@ -893,7 +893,7 @@ async fn deferred_prefix_rotates_and_the_working_tail_is_reached_within_two_roun
 /// TS18-02 + TS18-03 concurrency guard, sibling of
 /// `confirm_removals_merge_with_a_concurrent_refresh_instead_of_clobbering_it`:
 /// even when the drain promotes NOTHING, its confirm must run on a freshly
-/// loaded pool — shedding the dead, rotating the deferred to the back, and
+/// loaded pool — rotating both kinds of failure to the back, and
 /// merging with (never clobbering) a newcomer a concurrent refresh merged
 /// in between.
 #[tokio::test]
@@ -948,13 +948,7 @@ async fn confirm_of_dead_and_rotation_merges_with_a_concurrent_refresh_instead_o
     gate.release();
     assert_eq!(drain.await.unwrap().unwrap(), 0, "nothing was promoted");
 
-    // THE core assertion: the newcomer survives the stale-snapshot hazard,
-    // the dead d2 is shed even with zero promotions, and the deferred d1
-    // sits behind it.
+    // No positive control: both attempted entries survive in queue order.
     let mut pool = CandidatePool::load(pool_path).unwrap();
-    assert_eq!(
-        pool.take(10),
-        vec![newcomer, d1],
-        "newcomer first, then the rotated deferred; the dead entry is gone"
-    );
+    assert_eq!(pool.take(10), vec![newcomer, d1, d2]);
 }

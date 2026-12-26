@@ -12,9 +12,9 @@ The SDK-9 step opens the Tor client surface of this crate. Everything below
 is public now:
 
 - `tor_setup` — builds arti `Settings` from the ktav config file with
-  `build_tor_settings(cfg, config_path)`; the probing of bridges, the
-  preferred-pool fallbacks and the built-in seed fallbacks, the health-store
-  updates and the pruning of dead bridges all happen inside.
+  `build_tor_settings(cfg, config_path)`. It probes bridges, can fall back to
+  the preferred pool and the optional `<stem>.seeds` file next to the main
+  config, updates the health store and prunes dead bridges.
   `build_tor_settings_with_pt(cfg, config_path, pt)` takes the
   pluggable-transport binary as an argument; `arti_base_dir` and
   `restricted_owner_settings`/`validate_owner_routes` cover the state dir
@@ -94,12 +94,12 @@ receiving owner.
   the core of the CLI's `bridges fetch` command. `config_path` is required
   (no `Option`, H13/D-H1): a path to a nonexistent config file is the typed
   `NoConfigFile` error, returned before any file I/O beyond the existence
-  check — the SDK never creates a default config file. It: bootstraps Tor
-  from the
-  configured bridges (built-in seeds as fallback), refresh the candidate
-  pool from the configured HTTPS sources, optionally probe-and-promote
+  check — the SDK never creates a default config file. It bootstraps Tor
+  from configured bridges (falling back to the optional `<stem>.seeds` file
+  if `use_seeds` is on), refreshes the candidate pool from the configured
+  HTTPS sources, optionally probes and promotes candidates
   (`FetchBridgesParams { timeout, count, probe, pt_binary, cancel }`), and
-  merge into the config; returns `FetchBridgesOutcome { added, promoted,
+  merges into the config; returns `FetchBridgesOutcome { added, promoted,
   pool_len }` or the typed `FetchBridgesError` (`NoConfigFile`,
   `PreProxies`, `NoBridgeSources`, `Cancelled`, `Other`). Not cancel-safe:
   cancellation is observed at every stage but aborts network I/O and file

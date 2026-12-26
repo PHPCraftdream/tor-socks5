@@ -468,7 +468,7 @@ pub(super) async fn cold_start_rescue_fetch(
     let mut round = tokio::select! {
         biased;
         _ = stop_rx.changed() => return ColdStartRescue::StopRequested,
-        round = bridge_probe::probe_round_with_policy(unique.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
+        round = bridge_probe::probe_public_round_with_policy(unique.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
     };
     persist_and_rank_probe_async(&unique, &mut round, bridge_health).await;
     ColdStartRescue::Alive(std::mem::take(&mut round.alive))

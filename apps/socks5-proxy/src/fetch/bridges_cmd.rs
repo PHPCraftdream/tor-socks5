@@ -1,7 +1,7 @@
-//! `tor-socks5 bridges fetch` command: bootstrap Tor (with the configured
-//! bridges, or built-in seeds as a fallback), fetch fresh bridges from the
-//! configured HTTPS sources, probe them, and merge the live newcomers into
-//! the config.
+//! `tor-socks5 bridges fetch` command: bootstrap Tor with configured bridges
+//! (falling back to the optional `<stem>.seeds` file if `use_seeds` is on),
+//! fetch fresh bridges from the configured HTTPS sources, probe them, and
+//! merge the live newcomers into the config.
 
 use std::future::Future;
 use std::path::Path;
