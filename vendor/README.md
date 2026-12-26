@@ -151,7 +151,7 @@ longer trusted.
 
 ### `tor-dirmgr` (0.48.0)
 
-Four fixes: a hard 30-second total timeout on the whole bridge-descriptor
+A hard 30-second total timeout on the whole bridge-descriptor
 fetch (0.48 still has no overall fetch timeout); parallelism 12 / initial
 retry 5 s defaults for the bridge pool (small-pool policy, not a security
 fix); `SharedMutArc` poison recovery instead of bricking the netdir on any
@@ -159,6 +159,13 @@ panic inside `mutate()` (recover-with-possible-staleness); and
 `SQLITE_BUSY`/`SQLITE_LOCKED` reclassified from fatal `Internal` to
 `CacheAccessFailed` — an honest classification of transient AV/indexer/sync
 file locks on Windows.
+
+The TROVE-2026-073 backport (Arti 2.9.0, #2690) saturates cache expiry dates
+and checks the consensus request cutoff. If adding the tolerance overflows,
+the reset deadline remains at `valid_until`. Cleanup also retains
+unreferenced blobs whose modification times fall outside the supported
+calendar range. Review this extra local safeguard separately when syncing
+the upstream fix (see PROVENANCE.md).
 
 ### `tor-chanmgr` (0.48.0)
 
@@ -228,6 +235,7 @@ One row per patch group. Marker names are the identifiers in the
 | pool parallelism/retry defaults | tor-dirmgr | src/bridgedesc.rs | parallelism 12, initial retry 5 s | carried (0.48 keeps 4 / 30 s; small-pool policy) |
 | `SharedMutArc` poison recovery | tor-dirmgr | src/shared_ref.rs | `unwrap_or_else(into_inner)` instead of panic on `mutate()` | carried (0.48 still bricks the netdir) |
 | sqlite lock classification | tor-dirmgr | src/err.rs | `SQLITE_BUSY`/`SQLITE_LOCKED` → `CacheAccessFailed`, not fatal `Internal` | carried |
+| TROVE-2026-073 date-math backport | tor-dirmgr | src/lib.rs, src/state.rs, src/storage/sqlite.rs, src/time_arith.rs | saturating cache date math, checked reset and cutoff; backport of Arti 2.9.0 fix (#2690), compared with the 0.49.0 archive | carried (remove on sync with upstream fix) |
 | `terminate_all_channels` | tor-chanmgr | src/lib.rs, src/mgr.rs, src/mgr/state.rs, src/builder.rs | force-close half-open channels after sleep/resume / network change | carried |
 | `connect_build_timeout` | tor-chanmgr | src/builder.rs | non-direct channel-build total 10 s → 45 s (PT handshake budget) | carried |
 | `proxy_warning_redaction` | tor-chanmgr | src/lib.rs | предупреждение о нелокальном прокси без учётных данных | локальный |

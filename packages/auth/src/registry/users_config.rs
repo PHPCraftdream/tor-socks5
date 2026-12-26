@@ -64,6 +64,9 @@ impl UsersConfig {
     /// Load the registry from disk. A missing file is **not** an error
     /// — it means "no users configured" and yields an empty registry.
     pub fn load(path: &Path) -> Result<Self> {
+        // Best-effort sweep of temps left by a dead writer (TS17-01/04):
+        // canonical names only, and a temp whose owner is provably dead.
+        persist_lock::cleanup_temp_files(path);
         match fs::read_to_string(path) {
             Ok(src) => {
                 let cfg: UsersConfig = ktav::from_str(&src)
@@ -492,6 +495,68 @@ users: [
         let reloaded = UsersConfig::load(&path).unwrap();
         let names: Vec<&str> = reloaded.users.iter().map(|u| u.name.as_str()).collect();
         assert_eq!(names, ["alice", "bob", "carol"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_sweeps_a_stale_temp_left_by_a_dead_writer() {
+        let dir = tmp_dir();
+        let path = dir.join("users-stale.ktav");
+        // Canonical temp name with no companion lock: its owner provably
+        // died, so the very first load must sweep it away.
+        let stale = dir.join(persist_lock::temp_file_name(
+            path.file_name().unwrap().to_str().unwrap(),
+            4_000_000_000,
+            7,
+        ));
+        fs::write(&stale, b"half-written").unwrap();
+        // The orphan companion lock a dead writer leaves behind when it got
+        // as far as the rename (or died before unlinking it): swept too.
+        let lock = stale.with_file_name(format!(
+            "{}.lock",
+            stale.file_name().unwrap().to_string_lossy()
+        ));
+        fs::write(&lock, "").unwrap();
+        assert!(stale.exists() && lock.exists());
+
+        UsersConfig::load(&path).unwrap();
+        assert!(!stale.exists(), "stale temp must be swept on load");
+        assert!(!lock.exists(), "orphan companion lock must be swept too");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_leaves_a_live_writers_temp_alone() {
+        let dir = tmp_dir();
+        let path = dir.join("users-live.ktav");
+        let mut guard = persist_lock::TempFileGuard::create(&path, 1).expect("guard created");
+        guard.write_all(b"users: []\n").expect("payload written");
+
+        // The guard holds the companion lock: a concurrent reader's cleanup
+        // must not touch the temp, and the load itself must succeed.
+        UsersConfig::load(&path).unwrap();
+        assert!(guard.temp_path().exists(), "live temp must survive a load");
+
+        // Publish: the reader now sees the real file.
+        guard.finish().expect("publish");
+        let loaded = UsersConfig::load(&path).unwrap();
+        assert!(loaded.users.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_users_file_has_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp_dir();
+        let path = dir.join("users-perm.ktav");
+        UsersConfig {
+            users: vec![user("alice", true)],
+        }
+        .save(&path)
+        .unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "users file must be owner-only");
         let _ = fs::remove_dir_all(&dir);
     }
 
