@@ -324,8 +324,8 @@ mod tests {
             json!({"line": LINE2}),
         )
         .unwrap();
-        // Seed a nonadjacent duplicate of LINE plus a documentation-range
-        // bridge that add() would reject; both are written directly.
+        // Seed a nonadjacent duplicate of LINE plus a third, documentation-range
+        // bridge; both are written directly.
         let mut seeded = Config::load_with_override(Some(&path))
             .unwrap()
             .into_config();
@@ -338,11 +338,13 @@ mod tests {
         let listed = run(&path, super::super::Action::BridgeList, json!({})).unwrap();
         let count: usize = serde_json::from_value(listed["configured_count"].clone()).unwrap();
         assert_eq!(listed["ids"].as_array().unwrap().len(), count);
+        assert_eq!(count, 3);
         let id = listed["ids"][0].as_str().unwrap().to_string();
         run(&path, super::super::Action::BridgeRemove, json!({"id": id})).unwrap();
+        // Both copies of the removed identity are gone.
         let listed = run(&path, super::super::Action::BridgeList, json!({})).unwrap();
-        assert_eq!(listed["configured_count"], 1);
-        assert_eq!(listed["ids"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["configured_count"], 2);
+        assert!(!listed["ids"].as_array().unwrap().contains(&json!(id)));
     }
 
     #[test]

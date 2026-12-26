@@ -58,11 +58,15 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
             .insert(leaf.as_str().into(), replacement.clone())
             .is_some();
         if present {
-            edit_value_segments(&old, &segments, &replacement)
+            edit_value_segments(&old, &segments, &replacement).context("targeted Ktav edit")?
         } else {
-            insert_value_segments(&old, &segments, &replacement)
+            // A section written as dotted keys takes no in-place insert; an
+            // appended dotted line is equivalent and is verified below.
+            match insert_value_segments(&old, &segments, &replacement) {
+                Ok(body) => body,
+                Err(_) => append_dotted(&old, section, leaf, &replacement)?,
+            }
         }
-        .context("targeted Ktav edit")?
     } else {
         let mut map = ktav::ObjectMap::default();
         map.insert(leaf.as_str().into(), replacement);
@@ -77,6 +81,22 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
         "targeted edit changed unrelated Ktav values"
     );
     write_atomic(path, &body)
+}
+
+fn append_dotted(old: &str, section: &str, leaf: &str, value: &ktav::Value) -> Result<String> {
+    let mut one = ktav::ObjectMap::default();
+    one.insert(leaf.into(), value.clone());
+    let line = ktav::to_string(&ktav::Value::Object(one)).context("render Ktav leaf")?;
+    let newline = if old.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut body = old.to_owned();
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push_str(newline);
+    }
+    body.push_str(section);
+    body.push('.');
+    body.push_str(line.trim_end());
+    body.push_str(newline);
+    Ok(body)
 }
 
 impl crate::Config {
