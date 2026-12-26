@@ -7,7 +7,7 @@ use futures::FutureExt;
 use tokio::io::{duplex, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufStream, ReadBuf};
 use tokio::time::{advance, timeout};
 
-use super::{relay, RelayParty, RelayRemote, HALF_CLOSE_GRACE};
+use super::{relay, RelayParty, RelayRemote, HALF_CLOSE_IDLE};
 
 #[tokio::test(start_paused = true)]
 async fn buffered_pipeline_reaches_peer_before_any_client_read_or_eof() {
@@ -123,46 +123,106 @@ async fn first_eof_bounds_even_permanently_pending_shutdown() {
     };
     let start = tokio::time::Instant::now();
     let result = timeout(
-        HALF_CLOSE_GRACE * 2,
+        HALF_CLOSE_IDLE * 2,
         relay(&mut client, &mut remote, 3, RelayRemote::Tor, b""),
     )
     .await
     .expect("shutdown must not strand the relay");
     assert!(remote.shutdown_polled);
-    assert!(start.elapsed() >= HALF_CLOSE_GRACE);
-    assert!(start.elapsed() < HALF_CLOSE_GRACE + std::time::Duration::from_secs(1));
+    assert!(start.elapsed() >= HALF_CLOSE_IDLE);
+    assert!(start.elapsed() < HALF_CLOSE_IDLE + std::time::Duration::from_secs(1));
     assert_eq!(result.first_closing_party, RelayParty::Client);
     assert_eq!(result.error.unwrap().kind(), io::ErrorKind::TimedOut);
     assert_eq!(result.io_error_side, RelayParty::Unknown);
 }
 
 #[tokio::test(start_paused = true)]
-async fn quiet_relay_survives_then_remote_eof_starts_fixed_drain_budget() {
-    let (mut client, mut sender) = duplex(32);
+async fn quiet_relay_has_no_deadline_until_first_eof() {
+    assert_eq!(HALF_CLOSE_IDLE, std::time::Duration::from_secs(300));
+    let (mut client, _sender) = duplex(32);
     let (mut remote, mut receiver) = duplex(32);
     let run = relay(&mut client, &mut remote, 4, RelayRemote::Upstream, b"");
     tokio::pin!(run);
     assert!(futures::poll!(&mut run).is_pending());
-    advance(HALF_CLOSE_GRACE * 10).await;
-    receiver.write_all(b"ok").await.unwrap();
+    advance(HALF_CLOSE_IDLE * 10).await;
     assert!(futures::poll!(&mut run).is_pending());
-    let mut response = [0; 2];
-    assert!(matches!(
-        sender.read(&mut response).now_or_never(),
-        Some(Ok(2))
-    ));
-    assert_eq!(&response, b"ok");
     receiver.shutdown().await.unwrap();
     assert!(futures::poll!(&mut run).is_pending());
-    advance(HALF_CLOSE_GRACE / 2).await;
-    sender.write_all(b"late").await.unwrap();
-    assert!(futures::poll!(&mut run).is_pending());
-    let result = timeout(HALF_CLOSE_GRACE * 3 / 4, run)
-        .await
-        .expect("traffic must not renew grace");
+    let start = tokio::time::Instant::now();
+    let result = timeout(HALF_CLOSE_IDLE * 2, run).await.unwrap();
+    assert!(start.elapsed() >= HALF_CLOSE_IDLE);
+    assert!(start.elapsed() < HALF_CLOSE_IDLE + std::time::Duration::from_secs(1));
     assert_eq!(result.first_closing_party, RelayParty::Upstream);
-    assert_eq!(result.bytes_client_to_remote, 4);
     assert_eq!(result.error.unwrap().kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn active_half_close_drains_to_completion_in_either_direction() {
+    for first in [RelayParty::Client, RelayParty::Upstream] {
+        let (mut client, mut a) = duplex(32);
+        let (mut remote, mut b) = duplex(32);
+        let (sender, receiver) = if first == RelayParty::Client {
+            (&mut b, &mut a)
+        } else {
+            (&mut a, &mut b)
+        };
+        receiver.shutdown().await.unwrap();
+        let run = relay(&mut client, &mut remote, 6, RelayRemote::Upstream, b"");
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        for byte in 1..=4 {
+            advance(HALF_CLOSE_IDLE * 3 / 4).await;
+            assert!(futures::poll!(&mut run).is_pending());
+            sender.write_all(&[byte]).await.unwrap();
+            assert!(futures::poll!(&mut run).is_pending());
+            assert_eq!(receiver.read_u8().now_or_never().unwrap().unwrap(), byte);
+        }
+        sender.shutdown().await.unwrap();
+        let result = timeout(HALF_CLOSE_IDLE, run).await.unwrap();
+        assert!(result.error.is_none());
+        assert_eq!(result.first_closing_party, first);
+        assert_eq!(
+            result.bytes_client_to_remote + result.bytes_remote_to_client,
+            4
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_eof_during_backpressure_cannot_excuse_earlier_tor_failure() {
+    for error in [
+        io::Error::from(tor_proto::Error::CircuitClosed),
+        io::Error::from(io::ErrorKind::NotConnected),
+    ] {
+        let kind = error.kind();
+        let (mut client, mut peer) = duplex(7);
+        client.write_all(b"blocked").await.unwrap();
+        let mut remote = MockIo {
+            cells: b"payload",
+            error: Some(error),
+            ..MockIo::default()
+        };
+        let result = {
+            let run = relay(&mut client, &mut remote, 7, RelayRemote::Tor, b"");
+            tokio::pin!(run);
+            // Tor returns all cells and the error synchronously; client write stalls.
+            assert!(futures::poll!(&mut run).is_pending());
+            peer.shutdown().await.unwrap();
+            assert!(futures::poll!(&mut run).is_pending());
+            let mut bytes = [0; 7];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"blocked");
+            timeout(HALF_CLOSE_IDLE, run).await.unwrap()
+        };
+        assert!(remote.shutdown_polled);
+        assert_eq!(result.first_closing_party, RelayParty::Client);
+        assert_eq!(result.bytes_remote_to_client, 7);
+        assert_eq!(result.io_error_side, RelayParty::Tor);
+        assert_eq!(result.error.unwrap().kind(), kind);
+        let mut bytes = [0; 7];
+        peer.read_exact(&mut bytes).now_or_never().unwrap().unwrap();
+        assert_eq!(&bytes, b"payload");
+    }
 }
 
 #[tokio::test(start_paused = true)]

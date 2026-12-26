@@ -392,22 +392,25 @@ set `TCP_NODELAY` and a 60-second TCP keepalive idle time on accepted sockets
 on a best-effort basis.
 
 All listeners share 256 handler slots. Before waiting for a slot, each listener
-reserves one of 32 connections per canonical non-loopback source IP. This counts
+reserves one of 192 connections per canonical non-loopback source IP. This counts
 waiting sockets across listeners and groups IPv4-mapped IPv6 addresses with IPv4.
 The server closes excess per-IP connections before the handshake. Loopback skips
 only the per-IP check. Both limits share one warning interval across listeners
 (at most one warning every 30 seconds).
 
 Hosts apply destination policy and establish Tor or upstream egress before
-sending SDK `Reply::Established`. While the dial is pending, client EOF or a
-read error cancels it unless the SDK has buffered pipeline bytes or a socket
-peek finds queued data. A FIN alone means abandonment; a FIN after early data
-is a valid half-close.
+sending SDK `Reply::Established`. A client FIN without early data cancels the
+pending dial. If the SDK has buffered pipeline bytes or a socket peek finds
+queued data, a FIN is a valid half-close. While the dial remains pending after
+early data, the server checks for socket errors and peeks without consuming
+bytes once per second. Whether these checks detect a later reset depends on
+the operating system.
 
 After success, the server writes and flushes the bytes from
 `IncomingRequest::take_pipeline()` exactly once before relaying unread client
 bytes. The relay has no general idle timeout. The first EOF in either direction
-starts an absolute 30-second deadline for draining, flushing and shutdown.
+starts a 5-minute half-close inactivity timeout for draining, flushing and
+shutdown. Each successful write in the remaining direction resets the timer.
 A Tor read reset counts as EOF only if it carries `tor_proto::Error::CircuitClosed`,
 the client closed first and the relay wrote response bytes to the client.
 

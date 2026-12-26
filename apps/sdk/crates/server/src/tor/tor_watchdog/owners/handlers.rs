@@ -75,9 +75,9 @@ pub(super) struct ConnectionTracking {
     pub(super) next_conn_id: Arc<AtomicU64>,
 }
 
-// Reserve most of the 256 global slots for other clients. Local applications
+// Leave 64 of the 256 global slots for other IPs. Local applications
 // commonly multiplex all their connections through one loopback address.
-const MAX_PER_IP: usize = 32;
+const MAX_PER_IP: usize = 192;
 const SATURATION_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 fn accept_backoff(kind: ErrorKind) -> Option<Duration> {
@@ -422,7 +422,7 @@ mod tests {
         let handlers = Arc::new(HandlerTasks::new());
         let other_listener = handlers.clone();
         let ip = IpAddr::from([192, 0, 2, 1]);
-        let mut slots: Vec<_> = (0..MAX_PER_IP)
+        let mut slots: Vec<_> = (0..192)
             .map(|_| handlers.reserve_peer(ip).unwrap().unwrap())
             .collect();
         assert!(other_listener.reserve_peer(ip).is_err());

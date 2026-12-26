@@ -736,7 +736,7 @@ to print them all. See [`docs/`](docs/) for the source:
 ## SOCKS5 and HTTP CONNECT limits
 
 All proxy listeners share **256 connection slots**. When all slots are busy,
-new connections wait. Each non-loopback source IP can have **32 connections**
+new connections wait. Each non-loopback source IP can have **192 connections**
 across all listeners, including those waiting for a slot. IPv4 and its IPv4-mapped
 IPv6 form count as one address. Clients behind the same NAT share the limit.
 The server closes excess connections before the handshake. Loopback is exempt
@@ -745,8 +745,8 @@ listeners, logged at most once every 30 seconds.
 
 The server tries to enable `TCP_NODELAY` and TCP keepalive with a 60-second
 idle time. There is no general relay idle timeout. Once either side reaches EOF,
-the other direction has up to 30 seconds to finish. Traffic does not reset
-that deadline.
+a 5-minute half-close inactivity timeout starts. Each successful write in
+the remaining direction resets the timer.
 
 ## Authentication (optional)
 
