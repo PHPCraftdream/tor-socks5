@@ -22,6 +22,24 @@ pub(super) async fn store() -> (
     (dir, worker, handle)
 }
 
+#[tokio::test]
+async fn onion_questions_are_not_recorded() {
+    let (dir, worker, handle) = store().await;
+    let mut context = ctx(vec![], vec![]);
+    context.statistics = Some(handle.clone());
+    record_question(&context, &question("control.example.", RecordType::A));
+    let control = handle.status().accepted;
+    record_question(&context, &question("hidden.onion.", RecordType::A));
+    let after_onion = handle.status().accepted;
+
+    drop(context);
+    worker.shutdown().await.unwrap();
+    drop(handle);
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+    assert_eq!(control, 1);
+    assert_eq!(after_onion, control);
+}
+
 /// Counterfactual: count only cacheable/successful backend results drops valid
 /// terminal REFUSED packets; counting retry attempts would inflate requests.
 #[tokio::test]

@@ -2,7 +2,14 @@
 
 Optional local DNS server speaking the plain DNS wire format over UDP/TCP (no HTTP/DoH frontend): client queries are answered by resolving them through public DNS-over-HTTPS providers, and every DoH request itself is tunnelled through the already-established Tor connection rather than the direct network.
 
-Answers are cached by normalized DNS question (name/type/class), preserving full
+Bounded HTTP/1.1 connection reuse requires the same live Tor client identity
+and the same DoH provider. The provider can link queries on that connection.
+
+`onion` and its descendants return local NXDOMAIN before overrides, cache or
+statistics. No new onion questions are recorded; existing history is not purged.
+
+The cache is indexed without changing its limits. Answers are keyed by
+normalized DNS question (name/type/class), preserving full
 packets and rcodes, including SOA-backed NXDOMAIN/NODATA. A and AAAA are separate
 queries, not merged address lists. Localhost/subdomains and loopback PTR are
 answered locally before any override or tunnel lookup. Own non-loopback bound-IP
@@ -14,6 +21,8 @@ use IPv4 coverage. Each bound IPv6 UDP/TCP socket's actual `IPV6_V6ONLY` option
 is read: only dual-stack unspecified sockets add derived IPv4 wildcard coverage
 at the bound port. Getter errors fail binding; socket options are not forced.
 
+Foreground UDP/TCP misses for the same normalized name/type/class share one
+lookup. Up to 16 additional requests can join; further requests get SERVFAIL.
 Local/cache replies bypass admission. Misses share 64 backend slots across UDP
 and TCP; UDP overload receives bounded SERVFAIL without waiting or queued work.
 One absolute 30-second miss deadline includes tunnel acquisition and every
@@ -32,10 +41,13 @@ accepted statistics/final popularity, then drains active cache publication befor
 the serialized final save. Only
 SERVFAIL is a temporary DNS failure; other valid terminal rcodes are forwarded.
 
-The listener also persists payload-free query popularity and refreshes observed
-popular question tuples at startup and every two hours. Background resolution
-uses the same local policy, overrides, Tor provider pool and recursion guards,
-bypasses fresh cache hits, and retains valid cache entries on failure. One
+Popularity publication is unchanged. Startup and two-hour scans consider
+observed popular question tuples. Between scans, serial TTL-based revisits
+track up to 4,096 targets with a minimum interval of 60 seconds per target.
+Refresh skips entries with more than 60 seconds of TTL remaining. Background
+resolution uses the same local policy, overrides, Tor provider pool and recursion
+guards and retains valid entries on failure. Stale answers are never served.
+These behaviors add no settings. One
 sequential background exchange shares the 64 backend slots while reserving
 foreground headroom; prefetch itself never counts as client traffic. Statistics
 are sensitive local browsing metadata; protect the cache directory. Store schema,

@@ -72,17 +72,13 @@ pub enum OverrideResolver {
 /// children of a domain never captures the bare parent domain itself; an
 /// operator who wants both lists both entries.
 ///
-/// Both inputs are lowercased with [`str::to_ascii_lowercase`] and then
-/// compared as ASCII bytes. Hostnames are ASCII on the wire -- international
-/// names arrive punycode-encoded (`xn--...`) -- so byte-wise ASCII matching
-/// is exact, not an approximation.
+/// Both inputs are compared as ASCII bytes without allocating lowercase copies.
+/// Hostnames are ASCII on the wire -- international names arrive punycode-encoded (`xn--...`) -- so byte-wise ASCII matching is exact, not an approximation.
 ///
 /// Implementation: the classic greedy single-`*` backtracking walk over the
 /// two byte slices (two pointers; on a mismatch after a star, extend the
 /// star's match by one and retry). No regex or glob crates.
 pub fn matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
     let pattern = pattern.as_bytes();
     let host = host.as_bytes();
 
@@ -102,7 +98,9 @@ pub fn matches(pattern: &str, host: &str) -> bool {
             star_index = Some(pattern_index);
             star_match_start = host_index;
             pattern_index += 1;
-        } else if pattern_index < pattern.len() && pattern[pattern_index] == host[host_index] {
+        } else if pattern_index < pattern.len()
+            && pattern[pattern_index].eq_ignore_ascii_case(&host[host_index])
+        {
             pattern_index += 1;
             host_index += 1;
         } else if let Some(star) = star_index {
@@ -144,6 +142,11 @@ pub async fn resolve_via_dns_server(
     server: SocketAddr,
     listeners: &[SocketAddr],
 ) -> Result<ResolvedAnswer, DnsServerError> {
+    if crate::doh_client::is_onion(question) {
+        return Err(DnsServerError::PlainDns(
+            "onion names must not use a plain DNS resolver".into(),
+        ));
+    }
     tokio::time::timeout(
         PLAIN_DNS_TIMEOUT,
         resolve_with_server(question, server, listeners),
@@ -335,6 +338,11 @@ pub async fn resolve_via_system(
     question: &Query,
     listeners: &[SocketAddr],
 ) -> Result<ResolvedAnswer, DnsServerError> {
+    if crate::doh_client::is_onion(question) {
+        return Err(DnsServerError::SystemResolver(
+            "onion names must not use a plain DNS resolver".into(),
+        ));
+    }
     static CONFIG_READ_GATE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     let gate = CONFIG_READ_GATE
