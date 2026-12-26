@@ -49,12 +49,18 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   receive SERVFAIL. Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. Payload-free popularity
-  publication is unchanged. Refresh skips entries with more than 60 seconds
-  of TTL left. Between startup and two-hour scans, serial TTL-based revisits
-  track up to 4,096 targets, at least 60 seconds apart per target. Prefetch
-  reserves foreground capacity and never counts itself. No stale answers are
-  served. These behaviors require no new settings.
+  absolute 30-second miss deadline produce SERVFAIL. DNS serves while the
+  separate, payload-free statistics store opens, without accounting or prefetch;
+  early queries are not replayed. After forced cancellation, a same-path reopen
+  in the same process waits for the previous writer. Query statistics publish
+  popular names and retain observed types/classes. Batches flush at 256 events
+  or 4 seconds after the first event, whichever comes first; an explicit Refresh
+  or shutdown flushes pending events immediately without waiting for the batch
+  deadline. Prefetch runs at startup and after two-hour popularity scans, uses
+  existing routes with foreground headroom, and never counts itself. Refresh
+  skips entries with more than 60 seconds of TTL left. Between scans, serial
+  TTL-based revisits track up to 4,096 targets, at least 60 seconds apart per
+  target. No stale answers are served. No new settings are required.
   Statistics are sensitive local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Android embedding** — a JNI FFI crate (`packages/android-ffi`) exposes

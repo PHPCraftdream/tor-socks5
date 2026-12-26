@@ -25,7 +25,7 @@ fn context(
         overrides: Default::default(),
         endpoints: Default::default(),
         route_probe: local::route_probe(),
-        statistics: None,
+        statistics: Arc::default(),
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Default::default(),
