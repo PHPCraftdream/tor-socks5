@@ -9,6 +9,7 @@
 //! Inspected lockfile: Tokio 1.52.3, tokio-util 0.7.18, Hickory 0.26.1,
 //! tracing 0.1.44, anyhow 1.0.102 (no downcast_mut use).
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -22,6 +23,9 @@ use crate::query_statistics::{PopularCursor, PopularSnapshot, PopularTarget, Sta
 use crate::ResolvedAnswer;
 
 const PERIOD: Duration = Duration::from_secs(7200);
+const MAX_REVISITS: usize = 4096;
+const MIN_REVISIT_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_LEAD: Duration = Duration::from_secs(30);
 type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 // Private RPITIT + Send interfaces: narrow IO seams, not public extension APIs.
@@ -77,8 +81,8 @@ impl Maintenance for StatisticsWorker {
 
 /// Run startup evaluation followed by independent two-hour maintenance.
 ///
-/// `refresh` is uniquely owned, requires Send but not Sync, and is invoked once
-/// per target sequentially. Shutdown drops pending network/page work and every
+/// `refresh` is uniquely owned, requires Send but not Sync, and runs serially
+/// for initial lookups and TTL revisits. Shutdown drops pending work and every
 /// snapshot; the integration owner must subsequently drain statistics.
 /// cancel-safe: NO — maintenance may already have published when cancelled.
 /// Cancellation is terminal here, never drop-and-retry within the same tick;
@@ -96,34 +100,77 @@ where
     schedule(statistics, refresh, shutdown).await
 }
 
+// Only questions survive paging. The slot breaks deadline ties in snapshot order.
+#[derive(Default)]
+struct Plan {
+    due: BTreeMap<(Instant, usize), Query>,
+}
+
+impl Plan {
+    async fn lookup<Refresh, Exchange>(
+        &mut self,
+        refresh: &mut Refresh,
+        question: Query,
+        slot: usize,
+        boundary: Instant,
+    ) where
+        Refresh: FnMut(Query) -> Exchange + Send,
+        Exchange: Future<Output = Option<ResolvedAnswer>> + Send,
+    {
+        if crate::doh_client::is_onion(&question) {
+            return;
+        }
+        let Some(answer) = refresh(question.clone()).await else {
+            tracing::warn!("DNS popular prefetch lookup failed");
+            return;
+        };
+        // Cache hits report remaining TTL. Recompute after every exchange;
+        // the lead stays inside the server's 60-second bypass window.
+        let ttl = answer.ttl;
+        if ttl.is_zero() || self.due.len() >= MAX_REVISITS {
+            return;
+        }
+        let delay = (ttl - MAX_LEAD.min(ttl / 10)).max(MIN_REVISIT_INTERVAL);
+        let now = Instant::now();
+        if delay < boundary.saturating_duration_since(now) {
+            self.due.insert((now + delay, slot), question);
+        }
+    }
+}
+
 // A cycle returns ownership of FnMut so there is never a shared borrow (and
 // therefore no accidental Sync bound), even across independent maintenance.
 /// cancel-safe: yes for disposable prefetch — each page await is read-only;
 /// each exchange await is caller-owned cancellable cache refresh. Dropping the
 /// future drops its snapshot, cursor, bounded page and current exchange.
-async fn cycle<S, Refresh, Exchange>(snapshot: S, mut refresh: Refresh) -> Refresh
+async fn cycle<S, Refresh, Exchange>(
+    snapshot: S,
+    mut refresh: Refresh,
+    boundary: Instant,
+) -> (Refresh, Plan)
 where
     S: Snapshot,
     Refresh: FnMut(Query) -> Exchange + Send,
     Exchange: Future<Output = Option<ResolvedAnswer>> + Send,
 {
+    let mut plan = Plan::default();
     let mut after = None;
     loop {
         let page = match snapshot.page(after).await {
             Ok(page) => page,
             Err(_) => {
                 tracing::warn!("DNS popular prefetch page failed; retry next maintenance tick");
-                return refresh;
+                return (refresh, plan);
             }
         };
         if page.is_empty() {
-            return refresh;
+            return (refresh, plan);
         }
         after = page.last().map(S::cursor);
         for target in page {
-            if refresh(S::question(target)).await.is_none() {
-                tracing::warn!("DNS popular prefetch lookup failed");
-            }
+            let slot = plan.due.len();
+            plan.lookup(&mut refresh, S::question(target), slot, boundary)
+                .await;
             // Ready fake/cache futures must not monopolize the scheduler: the
             // bounded page is not an excuse to starve maintenance or shutdown.
             tokio::task::yield_now().await;
@@ -153,17 +200,49 @@ where
     // against yesterday's persisted list. Skip, never replay missed deadlines.
     let mut ticks = tokio::time::interval_at(Instant::now(), PERIOD);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut idle = Some(refresh);
-    let mut active: Option<Pending<'_, Refresh>> = None;
+    let mut boundary = Instant::now();
+    let mut active_boundary = boundary;
+    let mut idle = Some((refresh, Plan::default()));
+    let mut active: Option<Pending<'_, (Refresh, Plan)>> = None;
     loop {
+        let next = idle
+            .as_ref()
+            .and_then(|(_, plan)| plan.due.first_key_value().map(|(&(when, _), _)| when));
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
-            _ = ticks.tick() => {},
-            refresh = active_result(&mut active) => {
-                active = None; // drop completed cycle AND its generation
-                idle = Some(refresh);
-                continue; // no replay/start on completion
+            tick = ticks.tick() => {
+                // Match Skip's next aligned deadline, even after missed ticks.
+                boundary = tick + PERIOD;
+                let now = Instant::now();
+                if boundary <= now {
+                    let late = now - boundary;
+                    boundary += PERIOD * ((late.as_secs() / PERIOD.as_secs() + 1) as u32);
+                }
+                if let Some((_, plan)) = &mut idle {
+                    plan.due.clear();
+                }
+            },
+            (refresh, completed_plan) = active_result(&mut active) => {
+                active = None;
+                // A busy publication skips the cycle, not the expiry of its plan.
+                let plan = if active_boundary == boundary {
+                    completed_plan
+                } else {
+                    Plan::default()
+                };
+                idle = Some((refresh, plan));
+                continue;
+            }
+            _ = tokio::time::sleep_until(next.unwrap_or(boundary)), if next.is_some() => {
+                let (mut refresh, mut plan) = idle.take().unwrap();
+                let ((_, slot), question) = plan.due.pop_first().unwrap();
+                active = Some(Box::pin(async move {
+                    plan.lookup(&mut refresh, question, slot, boundary).await;
+                    tokio::task::yield_now().await;
+                    (refresh, plan)
+                }));
+                continue;
             }
         }
         // Retain this operation across cycle completion; never recreate a
@@ -175,16 +254,17 @@ where
                 biased;
                 _ = shutdown.cancelled() => return Ok(()),
                 result = &mut publication => break result,
-                refresh = active_result(&mut active) => {
+                (refresh, _) = active_result(&mut active) => {
                     active = None;
-                    idle = Some(refresh);
+                    idle = Some((refresh, Plan::default()));
                 }
             }
         };
         match snapshot {
             Ok(snapshot) => {
-                if let Some(refresh) = idle.take() {
-                    active = Some(Box::pin(cycle(snapshot, refresh)));
+                if let Some((refresh, _)) = idle.take() {
+                    active_boundary = boundary;
+                    active = Some(Box::pin(cycle(snapshot, refresh, boundary)));
                 }
                 // Otherwise publication drops here: active snapshot + this
                 // temporary snapshot are at most two leases. No current-list

@@ -19,7 +19,7 @@ fn post_request_carries_exact_headers_and_body() {
              Content-Type: application/dns-message\r\n\
              Content-Length: {}\r\n\
              User-Agent: tor-socks5/0.1\r\n\
-             Connection: close\r\n\
+             Connection: keep-alive\r\n\
              \r\n",
         body.len()
     )
@@ -79,7 +79,8 @@ async fn reads_whole_response_in_one_chunk() {
     wire.extend_from_slice(&body);
     let mut reader = ChunkReader::new(&[&wire]);
     let parsed = read_dns_body(&mut reader).await.expect("body read");
-    assert_eq!(parsed, body);
+    assert!(parsed.reusable);
+    assert_eq!(parsed.body, body);
 }
 
 #[tokio::test]
@@ -95,7 +96,8 @@ async fn body_starts_exactly_at_httparse_header_len() {
 
     let parsed = read_dns_body(&mut reader).await.expect("body read");
     assert!(header_len < first.len());
-    assert_eq!(parsed, body);
+    assert!(parsed.reusable);
+    assert_eq!(parsed.body, body);
 }
 
 #[tokio::test]
@@ -104,7 +106,7 @@ async fn non_200_status_is_an_error() {
     let mut reader = ChunkReader::new(&[wire]);
     let error = read_dns_body(&mut reader).await.expect_err("503 must fail");
     assert!(
-        matches!(error, DnsServerError::DohExchange(ref text) if text.contains("503")),
+        matches!(error, ExchangeError::Protocol(DnsServerError::DohExchange(ref text)) if text.contains("503")),
         "error should carry the status: {error:?}"
     );
 }
@@ -117,7 +119,22 @@ async fn oversized_content_length_is_rejected() {
     let error = read_dns_body(&mut reader)
         .await
         .expect_err("over-cap must fail");
-    assert!(matches!(error, DnsServerError::DohExchange(_)));
+    assert!(matches!(error, ExchangeError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn eof_delimited_reply_is_not_persistent_and_surplus_is_rejected() {
+    let no_length = b"HTTP/1.1 200 OK\r\n\r\nbody";
+    let mut reader = ChunkReader::new(&[no_length]);
+    let reply = read_dns_body(&mut reader).await.unwrap();
+    assert_eq!(reply.body, b"body");
+    assert!(!reply.reusable);
+    let surplus = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxy";
+    let mut reader = ChunkReader::new(&[surplus]);
+    assert!(matches!(
+        read_dns_body(&mut reader).await,
+        Err(ExchangeError::Protocol(_))
+    ));
 }
 
 #[tokio::test]
@@ -127,5 +144,228 @@ async fn chunked_transfer_encoding_is_rejected() {
     let error = read_dns_body(&mut reader)
         .await
         .expect_err("chunked must fail");
-    assert!(matches!(error, DnsServerError::DohExchange(_)));
+    assert!(matches!(error, ExchangeError::Protocol(_)));
+}
+
+#[tokio::test]
+async fn rejects_ambiguous_invalid_truncated_and_oversized_bodies() {
+    for fields in [
+        "Content-Length: 1\r\nContent-Length: 2",
+        "Content-Length: 1\r\nContent-Length: 1",
+        "Content-Length: +1",
+        "Content-Length: bogus",
+        "Transfer-Encoding: gzip\r\nContent-Length: 1",
+    ] {
+        let wire = format!("HTTP/1.1 200 OK\r\n{fields}\r\n\r\nx");
+        assert!(read_dns_body(&mut wire.as_bytes()).await.is_err());
+    }
+    let head = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx";
+    for rest in [&b""[..], &b"yz"[..]] {
+        let mut reader = ChunkReader::new(&[head, rest]);
+        assert!(read_dns_body(&mut reader).await.is_err());
+    }
+    let large = vec![0; MAX_DNS_RESPONSE_BYTES + 1];
+    let mut reader = ChunkReader::new(&[b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", &large]);
+    assert!(read_dns_body(&mut reader).await.is_err());
+}
+
+fn endpoint() -> DohProvider {
+    DohProvider {
+        ip: IpAddr::from([192, 0, 2, 1]),
+        hostname: "dns.example".into(),
+        path: "/dns-query".into(),
+    }
+}
+
+fn lookup(name: &str) -> DnsQuery {
+    build_query(&Query::query(
+        name.parse().unwrap(),
+        hickory_proto::rr::RecordType::A,
+    ))
+    .unwrap()
+}
+
+fn reply(query: &DnsQuery, version: &str, fields: &str, framed: bool) -> Vec<u8> {
+    let mut message = Message::response(query.id, OpCode::Query);
+    message.add_query(query.question.clone());
+    let body = message.to_vec().unwrap();
+    let mut head = format!("HTTP/{version} 200 OK\r\n{fields}");
+    if framed {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
+    let mut wire = head.into_bytes();
+    wire.extend(body);
+    wire
+}
+
+// Each dial has its own write log. Responses become readable only after flush.
+struct Script {
+    reader: ChunkReader,
+    writes: Vec<Vec<u8>>,
+    pending: Vec<u8>,
+}
+
+impl AsyncWrite for Script {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.pending.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let request = std::mem::take(&mut self.pending);
+        self.writes.push(request);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for Script {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        assert!(!self.writes.is_empty() && self.pending.is_empty());
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+#[derive(Default)]
+struct Harness {
+    idle: Idle<Script, Arc<u8>>,
+    dials: std::cell::Cell<usize>,
+}
+
+impl Harness {
+    async fn run(
+        &self,
+        key: &Arc<u8>,
+        provider: &DohProvider,
+        query: &DnsQuery,
+        chunks: &[&[u8]],
+    ) -> Result<ResolvedAnswer, DnsServerError> {
+        pooled_exchange(&self.idle, key, provider, query, Arc::ptr_eq, || {
+            self.dials.set(self.dials.get() + 1);
+            std::future::ready(Ok(Script {
+                reader: ChunkReader::new(chunks),
+                writes: Vec::new(),
+                pending: Vec::new(),
+            }))
+        })
+        .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_distinct_posts_use_one_stream_and_respect_identity() {
+    let h = Harness::default();
+    let key = Arc::new(1);
+    let mut p = endpoint();
+    let a = lookup("first.test.");
+    let b = lookup("second.test.");
+    let first = reply(&a, "1.1", "", true);
+    let second = reply(&b, "1.1", "", true);
+    h.run(&key, &p, &a, &[&first, &second, &second])
+        .await
+        .unwrap();
+    h.run(&key.clone(), &p, &b, &[]).await.unwrap();
+    assert_eq!(h.dials.get(), 1);
+    {
+        let idle = h.idle.lock().await;
+        let writes = &idle.as_ref().unwrap().io.writes;
+        assert_eq!(
+            writes,
+            &vec![
+                build_post_request(&p.hostname, &p.path, &a.bytes),
+                build_post_request(&p.hostname, &p.path, &b.bytes),
+            ]
+        );
+    }
+    // A valid extra reply on every old stream prevents stale retry from
+    // concealing a mistaken identity match.
+    let other = Arc::new(1);
+    for change in 0..4 {
+        match change {
+            0 => (),
+            1 => p.path.push_str("/other"),
+            2 => p.hostname = "other.example".into(),
+            _ => p.ip = IpAddr::from([192, 0, 2, 2]),
+        }
+        h.run(&other, &p, &b, &[&second, &second]).await.unwrap();
+        assert_eq!(h.dials.get(), change + 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_and_absolute_age_are_independent() {
+    let h = Harness::default();
+    let key = Arc::new(1);
+    let p = endpoint();
+    let q = lookup("age.test.");
+    let wire = reply(&q, "1.1", "", true);
+    let chunks = [wire.as_slice(); 20];
+    h.run(&key, &p, &q, &chunks).await.unwrap();
+    tokio::time::advance(IDLE_LIMIT).await;
+    h.run(&key, &p, &q, &chunks).await.unwrap();
+    assert_eq!(h.dials.get(), 2);
+    for i in 1..=15 {
+        tokio::time::advance(Duration::from_secs(4)).await;
+        h.run(&key, &p, &q, &chunks).await.unwrap();
+        assert_eq!(h.dials.get(), if i == 15 { 3 } else { 2 });
+    }
+}
+
+#[tokio::test]
+async fn close_and_http_10_return_answers_without_pooling() {
+    let key = Arc::new(1);
+    let p = endpoint();
+    let q = lookup("close.test.");
+    for (version, fields, framed) in [
+        (
+            "1.1",
+            "Connection: foo, ClOsE\r\nConnection: keep-alive\r\n",
+            true,
+        ),
+        ("1.0", "Connection: keep-alive\r\n", true),
+        ("1.1", "Connection: close\r\n", false),
+        ("1.0", "", false),
+    ] {
+        let h = Harness::default();
+        let wire = reply(&q, version, fields, framed);
+        h.run(&key, &p, &q, &[&wire]).await.unwrap();
+        assert!(h.idle.lock().await.is_none());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_retries_once_but_bad_framing_and_wrong_dns_do_not_retry() {
+    let key = Arc::new(1);
+    let p = endpoint();
+    let q = lookup("retry.test.");
+    let wire = reply(&q, "1.1", "", true);
+    let h = Harness::default();
+    h.run(&key, &p, &q, &[&wire]).await.unwrap();
+    h.run(&key, &p, &q, &[&wire]).await.unwrap();
+    assert_eq!(h.dials.get(), 2);
+    assert!(h.run(&key, &p, &q, &[]).await.is_err());
+    assert_eq!(h.dials.get(), 3);
+    assert!(h.idle.lock().await.is_none());
+    for bad in [
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxy".to_vec(),
+        reply(&lookup("wrong.test."), "1.1", "", true),
+    ] {
+        let h = Harness::default();
+        h.run(&key, &p, &q, &[&wire, &bad]).await.unwrap();
+        assert!(h.run(&key, &p, &q, &[&wire]).await.is_err());
+        assert_eq!(h.dials.get(), 1);
+        assert!(h.idle.lock().await.is_none());
+    }
 }

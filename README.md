@@ -37,12 +37,21 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   opt selected names out to the OS resolver or plain DNS. Localhost/loopback policy
   runs without upstream work, as does own-IP PTR (including wildcard coverage
   derived from actual UDP/TCP socket options) unless explicitly overridden.
-  Local/cache answers bypass the shared
+  `onion` and its descendants return local NXDOMAIN before overrides, cache or
+  statistics. No new onion questions are recorded; existing history is not purged.
+  Bounded HTTP/1.1 reuse requires the same live Tor client identity and DoH
+  provider; the provider can link queries on a shared connection.
+  The indexed cache keeps the same limits. Up to 16 additional foreground UDP/TCP
+  misses per normalized name/type/class can join one lookup; further requests
+  receive SERVFAIL. Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. Payload-free query statistics
-  persist popular names and observed types/classes; startup/two-hour background
-  refresh uses existing routes with foreground headroom and never counts itself.
+  absolute 30-second miss deadline produce SERVFAIL. Payload-free popularity
+  publication is unchanged. Refresh skips entries with more than 60 seconds
+  of TTL left. Between startup and two-hour scans, serial TTL-based revisits
+  track up to 4,096 targets, at least 60 seconds apart per target. Prefetch
+  reserves foreground capacity and never counts itself. No stale answers are
+  served. These behaviors require no new settings.
   Statistics are sensitive local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.

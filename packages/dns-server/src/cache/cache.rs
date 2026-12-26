@@ -2,7 +2,8 @@
 //! Packet bytes and original timestamps are immutable; reads age a decoded copy.
 //! Persistence never writes an aged copy or restamps the original resolution.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -25,18 +26,127 @@ pub const DNS_CACHE_CAP: usize = 4096;
 const MAX_PACKET: usize = 65_535;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
-type Entries = HashMap<Query, Entry>;
+type IndexKey = (OffsetDateTime, u64);
+type MonoKey = (Instant, u64);
+
+/// Entries plus expiry indexes. IDs make the indexes independent of Query::Ord.
+#[derive(Default)]
+struct Entries {
+    entries: HashMap<Query, Entry>,
+    wall_expiry: BTreeMap<IndexKey, Query>,
+    mono_expiry: BTreeMap<MonoKey, Query>,
+    payload_bytes: usize,
+    next_id: u64,
+    ids: HashMap<Query, u64>,
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values()
+    }
+
+    fn remove(&mut self, key: &Query) {
+        let Some(entry) = self.entries.remove(key) else {
+            return;
+        };
+        let id = self.ids.remove(key).expect("indexed entry");
+        self.wall_expiry.remove(&(wall_deadline(&entry), id));
+        self.mono_expiry.remove(&(mono_deadline(&entry), id));
+        self.payload_bytes -= entry.packet.len();
+    }
+
+    // Admission removes any prior key before checking pressure.
+    fn insert(&mut self, key: Query, entry: Entry) {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        self.payload_bytes += entry.packet.len();
+        self.wall_expiry
+            .insert((wall_deadline(&entry), id), key.clone());
+        self.mono_expiry
+            .insert((mono_deadline(&entry), id), key.clone());
+        self.ids.insert(key.clone(), id);
+        self.entries.insert(key, entry);
+    }
+
+    fn expire(&mut self, now: OffsetDateTime, instant: Instant) {
+        while let Some((&(deadline, _), key)) = self.wall_expiry.first_key_value() {
+            if deadline > now {
+                break;
+            }
+            self.remove(&key.clone());
+        }
+        while let Some((&(deadline, _), key)) = self.mono_expiry.first_key_value() {
+            if deadline > instant {
+                break;
+            }
+            self.remove(&key.clone());
+        }
+    }
+
+    // The minimum across all entries and both clocks is one of the two heads.
+    fn earliest(&self, now: OffsetDateTime, instant: Instant) -> Option<&Query> {
+        let (&(wall, _), wall_key) = self.wall_expiry.first_key_value()?;
+        let (&(mono, _), mono_key) = self.mono_expiry.first_key_value()?;
+        let wall_left = wall_age(now, wall).unwrap_or_default();
+        Some(if wall_left <= mono.saturating_duration_since(instant) {
+            wall_key
+        } else {
+            mono_key
+        })
+    }
+
+    fn hit(&mut self, query: &Query, now: OffsetDateTime, instant: Instant) -> Option<&Entry> {
+        // Hickory hashes the FQDN flag. Borrow absolute wire queries and
+        // normalize relative public queries exactly as on admission.
+        let key = if query.name().is_fqdn() {
+            Cow::Borrowed(query)
+        } else {
+            Cow::Owned(admitted_query(query))
+        };
+        let key = key.as_ref();
+        let entry = self.entries.get(key)?;
+        let age = entry.age(now, instant);
+        if age >= entry.ttl {
+            self.remove(key);
+            return None;
+        }
+        // Retain the greatest observed age even if wall time jumps back.
+        // Ordinary monotonic aging already follows the original deadline.
+        let old = mono_deadline(entry);
+        let deadline = instant.max(entry.admitted) + (entry.ttl - age);
+        let entry = self.entries.get_mut(key)?;
+        if deadline < old {
+            let id = self.ids[key];
+            let indexed = self.mono_expiry.remove(&(old, id)).expect("indexed entry");
+            entry.initial_age = age;
+            entry.admitted = instant.max(entry.admitted);
+            self.mono_expiry.insert((deadline, id), indexed);
+        }
+        Some(entry)
+    }
+}
+
+fn wall_deadline(entry: &Entry) -> OffsetDateTime {
+    entry.resolved_at + entry.ttl
+}
+
+fn mono_deadline(entry: &Entry) -> Instant {
+    entry.admitted + entry.ttl.saturating_sub(entry.initial_age)
+}
 
 fn admitted_query(query: &Query) -> Query {
     let mut key = query.clone();
     key.name.set_fqdn(true);
     key
-}
-
-fn same_question(left: &Query, right: &Query) -> bool {
-    left.name().eq_ignore_root(right.name())
-        && left.query_type() == right.query_type()
-        && left.query_class() == right.query_class()
 }
 
 #[derive(Clone)]
@@ -95,7 +205,7 @@ pub struct DnsCache {
 impl DnsCache {
     /// Construct an empty cache.
     pub fn new() -> Self {
-        Self::from_entries(HashMap::new())
+        Self::from_entries(Entries::default())
     }
 
     fn from_entries(entries: Entries) -> Self {
@@ -120,32 +230,9 @@ impl DnsCache {
         now: OffsetDateTime,
         instant: Instant,
     ) -> Option<ResolvedAnswer> {
-        let entry = {
-            let mut entries = lock_entries(&self.entries);
-            // Hickory hashes the FQDN flag. Absolute wire queries use borrowed
-            // O(1) lookup; relative public queries use a bounded allocation-free
-            // scan because Borrow<Query> cannot change that hash/equality.
-            let entry = if query.name().is_fqdn() {
-                entries.get_mut(query)?
-            } else {
-                entries
-                    .iter_mut()
-                    .find(|(key, _)| same_question(key, query))?
-                    .1
-            };
-            if entry.remaining(now, instant).is_zero() {
-                if query.name().is_fqdn() {
-                    entries.remove(query);
-                } else {
-                    entries.retain(|key, _| !same_question(key, query));
-                }
-                return None;
-            }
-            // Retain the greatest observed age even if wall time jumps back.
-            entry.initial_age = entry.age(now, instant);
-            entry.admitted = instant;
-            entry.clone()
-        };
+        let entry = lock_entries(&self.entries)
+            .hit(query, now, instant)?
+            .clone();
         let age = entry.age(now, instant);
         let mut message = Message::from_vec(&entry.packet).ok()?;
         let seconds = u32::try_from(age.as_secs()).unwrap_or(u32::MAX);
@@ -167,6 +254,13 @@ impl DnsCache {
         })
     }
 
+    pub(crate) fn remaining_ttl(&self, query: &Query) -> Option<Duration> {
+        let now = OffsetDateTime::now_utc();
+        let instant = Instant::now();
+        let mut state = lock_entries(&self.entries);
+        Some(state.hit(query, now, instant)?.remaining(now, instant))
+    }
+
     /// Admit only useful NOERROR or SOA-backed NXDOMAIN/NODATA packets.
     /// Caller TTL can shorten, but cannot extend, the packet's DNS lifetime.
     pub fn insert(&self, query: &Query, answer: &ResolvedAnswer) {
@@ -180,6 +274,9 @@ impl DnsCache {
         now: OffsetDateTime,
         instant: Instant,
     ) {
+        if crate::doh_client::is_onion(query) {
+            return;
+        }
         let Some(policy_ttl) = cache_ttl(query, &answer.message) else {
             return;
         };
@@ -229,7 +326,7 @@ impl DnsCache {
 
     /// Whether no query tuples are remembered.
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        lock_entries(&self.entries).is_empty()
     }
 
     /// Best-effort bounded disk read and validation on the blocking pool.
@@ -270,8 +367,9 @@ impl DnsCache {
             let instant = Instant::now();
             let snapshot = {
                 let mut entries = lock_entries(&entries);
-                entries.retain(|_, entry| !entry.remaining(now, instant).is_zero());
+                entries.expire(now, instant);
                 entries
+                    .entries
                     .values()
                     .map(|entry| {
                         let mut snapshot = entry.clone();
@@ -309,18 +407,14 @@ fn lock_entries(entries: &Mutex<Entries>) -> MutexGuard<'_, Entries> {
 }
 
 fn admit(entries: &mut Entries, key: Query, entry: Entry, now: OffsetDateTime, instant: Instant) {
-    entries.retain(|_, existing| !existing.remaining(now, instant).is_zero());
+    entries.expire(now, instant);
     entries.remove(&key);
-    let mut bytes: usize = entries.values().map(|value| value.packet.len()).sum();
-    while entries.len() >= DNS_CACHE_CAP || bytes + entry.packet.len() > MAX_PAYLOAD {
-        let victim = entries
-            .iter()
-            .min_by_key(|(_, value)| value.remaining(now, instant))
-            .map(|(key, _)| key.clone());
-        let Some(victim) = victim else { break };
-        if let Some(removed) = entries.remove(&victim) {
-            bytes -= removed.packet.len();
-        }
+    while entries.len() >= DNS_CACHE_CAP || entries.payload_bytes + entry.packet.len() > MAX_PAYLOAD
+    {
+        let Some(victim) = entries.earliest(now, instant).cloned() else {
+            break;
+        };
+        entries.remove(&victim);
     }
     entries.insert(key, entry);
 }
