@@ -53,6 +53,9 @@ SERVFAIL is a temporary DNS failure; other valid terminal rcodes are forwarded.
 Popularity publication is unchanged. Startup and two-hour scans consider
 observed popular question tuples. Between scans, serial TTL-based revisits
 track up to 4,096 targets with a minimum interval of 60 seconds per target.
+That floor covers every prefetch attempt of a target — primary scans, deferred
+attempts and revisits, including failed lookups and zero-TTL answers — so a
+target exchanged seconds before a new scan starts waits out the floor first.
 Refresh skips entries with more than 60 seconds of TTL remaining. Background
 resolution uses the same local policy, overrides, Tor provider pool and recursion
 guards and retains valid entries on failure. Stale answers are never served.
