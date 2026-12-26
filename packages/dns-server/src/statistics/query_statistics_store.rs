@@ -25,6 +25,10 @@ use rusqlite::{params, Connection};
 
 use super::*;
 
+#[cfg(test)]
+#[path = "query_statistics_restore_tests.rs"]
+mod restore_tests;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
  id INTEGER PRIMARY KEY CHECK(id=1),
@@ -68,7 +72,7 @@ CREATE TABLE IF NOT EXISTS popular_targets (
 ";
 
 /// Subsequent restore pages: prepared once, keyset-seek per page.
-pub(super) const RESTORE_NEXT_PAGE_SQL: &str =
+const RESTORE_NEXT_PAGE_SQL: &str =
     "SELECT rowid,domain FROM query_seconds WHERE rowid>?1 ORDER BY rowid LIMIT 128";
 
 #[derive(Default)]
@@ -86,6 +90,8 @@ pub(super) struct Store {
     generation: i64,
     leases: Vec<(i64, Weak<GenerationLease>)>,
     fault: Option<String>,
+    #[cfg(test)]
+    batch_commits: Option<mpsc::UnboundedSender<usize>>,
 }
 
 fn utc_second() -> i64 {
@@ -241,6 +247,8 @@ impl Store {
             generation,
             leases: Vec::with_capacity(2),
             fault: None,
+            #[cfg(test)]
+            batch_commits: None,
         };
         // No live lease can cross process restart. Generation IDs themselves
         // remain monotonic; future rows cannot advance the persisted clock.
@@ -352,6 +360,11 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn observe_batch_commits(&mut self, observer: mpsc::UnboundedSender<usize>) {
+        self.batch_commits = Some(observer);
+    }
+
     fn save_batch(&mut self, events: &[Event], now: i64, health: &Health) -> Result<BatchClasses> {
         if events.len() > BATCH_CAPACITY {
             return Err(anyhow!("statistics batch exceeds capacity"));
@@ -429,6 +442,11 @@ impl Store {
                 i64::try_from(unsaved)?, i64::try_from(classes.invalid)?],
         )?;
         tx.commit()?;
+        // Acknowledge only successful event transactions, not attempts or maintenance.
+        #[cfg(test)]
+        if let Some(observer) = &self.batch_commits {
+            let _ = observer.send(events.len());
+        }
         self.highwater = highwater;
         Ok(classes)
     }
@@ -475,7 +493,9 @@ impl Store {
         transaction.execute("DELETE FROM domain_summary", [])?;
         transaction.execute(
             "INSERT INTO domain_summary(domain,count,refreshed_at,last_seen)
-            SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds GROUP BY domain",
+            SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds
+            WHERE domain <> 'onion.' AND domain NOT GLOB '*.onion.'
+            GROUP BY domain",
             [self.highwater],
         )?;
         if !final_refresh {

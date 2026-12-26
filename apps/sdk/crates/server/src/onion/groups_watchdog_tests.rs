@@ -9,9 +9,13 @@ use tokio_util::sync::CancellationToken;
 use tor_socks5_onion::host::{OnionHostStatus, ServiceFailure, ServiceState, ServiceStatus};
 
 use super::{
-    group_health, maintained, supervise, verdict, wait_for_stop, GenerationEnd, GenerationVerdict,
-    GroupHealth, GROUP_START_WINDOW,
+    group_health, maintained, stale_window, supervise, verdict, wait_for_stop, GenerationEnd,
+    GenerationVerdict, GroupHealth, GROUP_START_WINDOW,
 };
+
+fn activity() -> tor_socks5_onion::host::GroupActivity {
+    tor_socks5_onion::host::GroupActivity::default()
+}
 
 fn host_status(status: ServiceStatus) -> OnionHostStatus {
     OnionHostStatus {
@@ -272,6 +276,26 @@ fn the_watchdog_section_decides_whether_a_group_is_maintained() {
     }));
 }
 
+#[test]
+fn stale_window_has_a_minimum_grace_period() {
+    assert_eq!(
+        stale_window(Duration::from_secs(180)),
+        Duration::from_secs(330)
+    );
+    assert_eq!(
+        stale_window(Duration::from_secs(329)),
+        Duration::from_secs(330)
+    );
+    assert_eq!(
+        stale_window(Duration::from_secs(330)),
+        Duration::from_secs(330)
+    );
+    assert_eq!(
+        stale_window(Duration::from_secs(600)),
+        Duration::from_secs(600)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_client_that_never_gets_reachable_is_recreated_at_its_start_window() {
     let (_sender, mut status) = watch::channel(host_status(ServiceStatus::WaitingForSlot));
@@ -283,14 +307,12 @@ async fn a_client_that_never_gets_reachable_is_recreated_at_its_start_window() {
         GROUP_START_WINDOW,
         Duration::from_secs(180),
         false,
+        &activity(),
+        &mut super::RestartBudgets::default(),
     )
     .await;
     assert_eq!(end, GenerationEnd::Restart);
-    assert_eq!(
-        started.elapsed(),
-        GROUP_START_WINDOW,
-        "a client that never publishes gets its start window, then a new client"
-    );
+    assert_eq!(started.elapsed(), GROUP_START_WINDOW);
 }
 
 #[tokio::test(start_paused = true)]
@@ -305,43 +327,132 @@ async fn a_client_that_loses_its_services_is_recreated_after_the_stale_window() 
         std::future::pending::<()>().await;
     });
     let stale = Duration::from_secs(180);
-    let end = supervise(&mut status, &token, GROUP_START_WINDOW, stale, false).await;
+    let end = supervise(
+        &mut status,
+        &token,
+        GROUP_START_WINDOW,
+        stale,
+        false,
+        &activity(),
+        &mut super::RestartBudgets::default(),
+    )
+    .await;
     assert_eq!(end, GenerationEnd::Restart);
     assert_eq!(
         started.elapsed(),
-        Duration::from_secs(30) + stale,
-        "the stale window counts from the moment the services stopped being reachable"
+        Duration::from_secs(30) + Duration::from_secs(330)
     );
+}
+
+async fn assert_activity_delays_restart(record_activity: bool) {
+    let (sender, mut status) = watch::channel(host_status(ServiceStatus::Running));
+    let token = CancellationToken::new();
+    let activity = activity();
+    let active_activity = activity.clone();
+    let now = tokio::time::Instant::now();
+    let active = if record_activity {
+        active_activity.record();
+        None
+    } else {
+        Some(active_activity.forwarding())
+    };
+    let mut budgets = super::RestartBudgets::default();
+    let supervisor = async {
+        let end = supervise(
+            &mut status,
+            &token,
+            GROUP_START_WINDOW,
+            Duration::from_secs(180),
+            false,
+            &activity,
+            &mut budgets,
+        )
+        .await;
+        (end, now.elapsed())
+    };
+    let ((end, elapsed), ()) = tokio::join!(supervisor, async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        sender.send_replace(host_status(ServiceStatus::Bootstrapping));
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        if record_activity {
+            active_activity.record();
+        }
+        tokio::time::sleep(Duration::from_secs(59)).await;
+        drop(active);
+    },);
+    assert_eq!(end, GenerationEnd::Restart);
+    let minimum_elapsed = if record_activity {
+        Duration::from_secs(631)
+    } else {
+        Duration::from_secs(360)
+    };
+    assert!(elapsed >= minimum_elapsed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_forwarding_lease_delays_the_stale_restart() {
+    assert_activity_delays_restart(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recorded_activity_delays_the_stale_restart() {
+    assert_activity_delays_restart(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn sustained_reachability_then_loss_resets_both_restart_budgets() {
+    let (sender, mut status) = watch::channel(host_status(ServiceStatus::Running));
+    let token = CancellationToken::new();
+    let mut budgets = super::RestartBudgets {
+        restarts: 7,
+        failed_restarts: 2,
+    };
+    let activity = activity();
+    let end = tokio::join!(
+        supervise(
+            &mut status,
+            &token,
+            GROUP_START_WINDOW,
+            Duration::from_secs(180),
+            true,
+            &activity,
+            &mut budgets,
+        ),
+        async {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            sender.send_replace(host_status(ServiceStatus::Bootstrapping));
+        },
+    )
+    .0;
+    assert_eq!(end, GenerationEnd::Restart);
+    assert_eq!(budgets.restarts, 0);
+    assert_eq!(budgets.failed_restarts, 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_reachable_client_is_left_alone_until_shutdown() {
     let (sender, mut status) = watch::channel(host_status(ServiceStatus::Running));
     let token = CancellationToken::new();
+    let canceller = token.clone();
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(3600)).await;
         sender.send_replace(host_status(ServiceStatus::DegradedReachable));
         tokio::time::sleep(Duration::from_secs(3600)).await;
         sender.send_replace(host_status(ServiceStatus::Running));
-    });
-    let canceller = token.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(7200)).await;
         canceller.cancel();
     });
+    let activity = activity();
     let end = supervise(
         &mut status,
         &token,
         GROUP_START_WINDOW,
         Duration::from_secs(180),
         true,
+        &activity,
+        &mut super::RestartBudgets::default(),
     )
     .await;
-    assert_eq!(
-        end,
-        GenerationEnd::Cancelled,
-        "a group that keeps a reachable service is never re-created"
-    );
+    assert_eq!(end, GenerationEnd::Cancelled);
 }
 
 #[tokio::test(start_paused = true)]
@@ -355,6 +466,8 @@ async fn cancelling_the_server_token_ends_the_supervisor() {
         GROUP_START_WINDOW,
         Duration::from_secs(180),
         false,
+        &activity(),
+        &mut super::RestartBudgets::default(),
     )
     .await;
     assert_eq!(end, GenerationEnd::Cancelled);
@@ -374,6 +487,8 @@ async fn an_all_failed_host_gets_one_more_client_before_giving_up() {
         GROUP_START_WINDOW,
         Duration::from_secs(180),
         true,
+        &activity(),
+        &mut super::RestartBudgets::default(),
     )
     .await;
     assert_eq!(end, GenerationEnd::AllFailed);
@@ -389,6 +504,8 @@ async fn an_all_failed_host_without_budget_stops_the_group() {
         GROUP_START_WINDOW,
         Duration::from_secs(180),
         false,
+        &activity(),
+        &mut super::RestartBudgets::default(),
     )
     .await;
     assert_eq!(end, GenerationEnd::Stop);
@@ -409,6 +526,8 @@ async fn a_fatal_host_ends_the_generation_at_once() {
         GROUP_START_WINDOW,
         Duration::from_secs(180),
         true,
+        &activity(),
+        &mut super::RestartBudgets::default(),
     )
     .await;
     assert_eq!(end, GenerationEnd::Stop, "a fatal failure stops the group");
@@ -441,6 +560,8 @@ async fn one_failed_service_does_not_stop_a_running_group() {
         GROUP_START_WINDOW,
         Duration::from_secs(180),
         false,
+        &activity(),
+        &mut super::RestartBudgets::default(),
     )
     .await;
     assert_eq!(

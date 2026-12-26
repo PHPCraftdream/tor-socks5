@@ -22,6 +22,26 @@ pub(super) async fn store() -> (
     (dir, worker, handle)
 }
 
+#[tokio::test]
+async fn onion_questions_are_not_recorded() {
+    let (dir, worker, handle) = store().await;
+    let context = ctx(vec![], vec![]);
+    assert!(context.statistics.set(handle.clone()).is_ok());
+    record_question(&context, &question("control.example.", RecordType::A));
+    let control = handle.status().accepted;
+    for host in ["hidden.onion.", "OnIoN.", "nested.Hidden.ONION."] {
+        record_question(&context, &question(host, RecordType::A));
+    }
+    let after_onion = handle.status().accepted;
+
+    drop(context);
+    worker.shutdown().await.unwrap();
+    drop(handle);
+    tokio::fs::remove_dir_all(dir).await.unwrap();
+    assert_eq!(control, 1);
+    assert_eq!(after_onion, control);
+}
+
 /// Counterfactual: count only cacheable/successful backend results drops valid
 /// terminal REFUSED packets; counting retry attempts would inflate requests.
 #[tokio::test]
@@ -133,7 +153,7 @@ async fn owned_lifecycle_stops_network_then_drains_statistics_before_cache_save(
         let (reply_tx, reply_rx) = oneshot::channel();
         let reply = handle.clone();
         let service = serve_owned_lifecycle(
-            (vec![Arc::new(udp)], vec![tcp], vec![]),
+            (vec![Arc::new(udp)], vec![tcp], vec![], None),
             context,
             async move {
                 open_rx.await.unwrap();
@@ -466,9 +486,10 @@ async fn pending_open_serves_then_releases_both_sockets_before_late_cleanup() {
         let (entered, pending) = oneshot::channel();
         let (release, gate) = oneshot::channel();
         let (stopped, closed) = oneshot::channel();
+        let (updates, mut addresses) = tokio::sync::watch::channel(vec![addr]);
         let reply = handle.clone();
         let service = serve_owned_lifecycle(
-            (vec![Arc::new(udp)], vec![tcp], vec![]),
+            (vec![Arc::new(udp)], vec![tcp], vec![], Some(updates)),
             context,
             async move {
                 entered.send(()).unwrap();
@@ -499,6 +520,10 @@ async fn pending_open_serves_then_releases_both_sockets_before_late_cleanup() {
             }
             shutdown.cancel();
             closed.await.unwrap();
+            assert!(
+                addresses.changed().await.is_err(),
+                "listener updates must close before the late open completes"
+            );
             let _udp = UdpSocket::bind(addr).await.unwrap();
             let _tcp = TcpListener::bind(addr).await.unwrap();
             release.send(()).expect("open must still be owned");

@@ -215,6 +215,163 @@ fn stop<F: Future<Output = Result<()>>>(mut future: Pin<&mut F>, token: &Cancell
         Poll::Pending => panic!("shutdown did not cancel pending work"),
     }
 }
+fn answer_with_ttl(seconds: u64) -> Option<ResolvedAnswer> {
+    Some(ResolvedAnswer {
+        message: hickory_proto::op::Message::query(),
+        ttl: Duration::from_secs(seconds),
+        resolved_at: time::OffsetDateTime::UNIX_EPOCH,
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn revisits_use_remaining_ttl_release_snapshot_and_skip_onion() {
+    let state = Shared::default();
+    let mut store = maintenance(&state, 1);
+    store.questions.push(Query::query(
+        Name::from_ascii("hidden.OnIoN.").unwrap(),
+        RecordType::A,
+    ));
+    let mut ttls = [100, 600, 1, 0].into_iter();
+    let refresh = |q: Query| {
+        state
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Event::Lookup(q.name().to_ascii()));
+        std::future::ready(answer_with_ttl(ttls.next().unwrap()))
+    };
+    let token = CancellationToken::new();
+    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone()));
+    let lookup = || Event::Lookup("target-0000.example.".into());
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
+    assert_eq!(event(run.as_mut(), &state), lookup());
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 2));
+    settle(run.as_mut(), &state);
+    assert!(state.lock().unwrap().live.is_empty());
+    for delay in [90, 570, 60] {
+        tokio::time::advance(Duration::from_secs(delay - 1)).await;
+        settle(run.as_mut(), &state);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(event(run.as_mut(), &state), lookup());
+        settle(run.as_mut(), &state);
+    }
+    tokio::time::advance(Duration::from_secs(6000)).await;
+    settle(run.as_mut(), &state);
+    stop(run.as_mut(), &token);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_revisit_defers_only_its_next_scan_until_sixty_seconds() {
+    let state = Shared::default();
+    let mut store = maintenance(&state, 2);
+    let mut ttls = [7220, 0, 0, 0, 0].into_iter();
+    let refresh = |q: Query| {
+        state
+            .lock()
+            .unwrap()
+            .events
+            .push_back(Event::Lookup(q.name().to_ascii()));
+        std::future::ready(answer_with_ttl(ttls.next().unwrap()))
+    };
+    let token = CancellationToken::new();
+    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone()));
+    let lookup = |i: usize| Event::Lookup(format!("target-{i:04}.example."));
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
+    assert_eq!(event(run.as_mut(), &state), lookup(0));
+    assert_eq!(event(run.as_mut(), &state), lookup(1));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 2));
+    settle(run.as_mut(), &state);
+    tokio::time::advance(Duration::from_secs(7190)).await;
+    assert_eq!(event(run.as_mut(), &state), lookup(0));
+    settle(run.as_mut(), &state);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(2));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(2, 0));
+    assert_eq!(event(run.as_mut(), &state), lookup(1));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(2, 2));
+    settle(run.as_mut(), &state);
+    assert!(state.lock().unwrap().live.is_empty());
+    tokio::time::advance(Duration::from_secs(49)).await;
+    settle(run.as_mut(), &state);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(event(run.as_mut(), &state), lookup(0));
+    settle(run.as_mut(), &state);
+    stop(run.as_mut(), &token);
+}
+
+#[tokio::test(start_paused = true)]
+async fn plan_caps_questions_not_initial_lookups_and_excludes_tick_ties() {
+    let mut plan = Plan::default();
+    let boundary = Instant::now() + PERIOD;
+    let mut calls = 0;
+    let mut refresh = |_: Query| {
+        calls += 1;
+        std::future::ready(answer_with_ttl(if calls == 1 { 7230 } else { 100 }))
+    };
+    for (slot, question) in questions(4098).into_iter().enumerate() {
+        plan.lookup(&mut refresh, question, slot, boundary).await;
+    }
+    assert_eq!(calls, 4098);
+    assert_eq!(plan.due.len(), 4096);
+    assert_eq!(plan.due.first_key_value().unwrap().0 .1, 1);
+    assert_eq!(plan.due.last_key_value().unwrap().0 .1, 4096);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stalled_revisit_skips_publication_and_discards_other_due_work() {
+    let state = Shared::default();
+    let mut store = maintenance(&state, 2);
+    let gate = CancellationToken::new();
+    let mut calls = 0;
+    let refresh = |q: Query| {
+        calls += 1;
+        let wait = calls == 3;
+        let gate = gate.clone();
+        let state = state.clone();
+        async move {
+            let _guard = IoGuard::new(&state);
+            state
+                .lock()
+                .unwrap()
+                .events
+                .push_back(Event::Lookup(q.name().to_ascii()));
+            if wait {
+                gate.cancelled().await;
+            }
+            answer_with_ttl(100)
+        }
+    };
+    let token = CancellationToken::new();
+    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone()));
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
+    for i in 0..2 {
+        assert_eq!(
+            event(run.as_mut(), &state),
+            Event::Lookup(format!("target-{i:04}.example."))
+        );
+    }
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 2));
+    settle(run.as_mut(), &state);
+    tokio::time::advance(Duration::from_secs(90)).await;
+    assert_eq!(
+        event(run.as_mut(), &state),
+        Event::Lookup("target-0000.example.".into())
+    );
+    tokio::time::advance(Duration::from_secs(7110)).await;
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(2));
+    settle(run.as_mut(), &state);
+    assert!(state.lock().unwrap().live.is_empty());
+    gate.cancel();
+    settle(run.as_mut(), &state);
+    tokio::time::advance(Duration::from_secs(100)).await;
+    settle(run.as_mut(), &state);
+    assert_eq!(state.lock().unwrap().maximum_io, 1);
+    stop(run.as_mut(), &token);
+}
+
 fn ready_gate() -> CancellationToken {
     let gate = CancellationToken::new();
     gate.cancel();

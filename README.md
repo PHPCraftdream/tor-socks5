@@ -28,8 +28,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
     fingerprint mismatch). See [`docs/guide/bridges.md`](docs/guide/bridges.md).
 - **obfs4 + webtunnel** pluggable transports, run in-process (the binary re-execs itself as the
   PT — no second executable to ship).
-- **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed, with an HMAC success
-  cache and **trust-on-first-use** account provisioning.
+- **User authentication** (RFC 1929 or HTTP Proxy-Authorization Basic), Argon2id-hashed (`m=19456`,
+  legacy `m=5120` hashes stay verifiable and are upgraded on password rotation), with an HMAC success
+  cache and **trust-on-first-use** account provisioning. The users registry is validated at load:
+  names 1–255 UTF-8 bytes without colon/control characters, canonical PHC hashes only
+  (the `init` trust-on-first-use sentinel is the one exception), no duplicate
+  names; at most four Argon2 login jobs run concurrently (~76 MiB).
 - **Upstream SOCKS5 egress** — chain `client → tor-socks5 → upstream → target` instead of using
   Tor, with optional upstream auth.
 - **Local DNS server (optional)** — preserves typed DNS packets and negative answers
@@ -37,16 +41,32 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   opt selected names out to the OS resolver or plain DNS. Localhost/loopback policy
   runs without upstream work, as does own-IP PTR (including wildcard coverage
   derived from actual UDP/TCP socket options) unless explicitly overridden.
-  Local/cache answers bypass the shared
+  `onion` and its descendants return local NXDOMAIN before overrides, cache or
+  statistics. No new onion questions are recorded; existing history is not purged.
+  Bounded HTTP/1.1 reuse requires the same live Tor client identity and DoH
+  provider; the provider can link queries on a shared connection.
+  The indexed cache keeps the same limits. Up to 16 additional foreground UDP/TCP
+  misses per normalized name/type/class can join one lookup; further requests
+  receive SERVFAIL. Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. DNS serves while the optional
-  statistics store opens. Early queries are not counted or replayed. Query statistics
-  persist popular names and observed types/classes. Batches flush at 256 events
-  or 20 ms after the first event, whichever comes first. Startup/two-hour background
-  refresh uses existing routes with foreground headroom and never counts itself.
+  absolute 30-second miss deadline produce SERVFAIL. DNS serves while the
+  separate, payload-free statistics store opens, without accounting or prefetch;
+  early queries are not replayed. After forced cancellation, a same-path reopen
+  in the same process waits for the previous writer. Query statistics publish
+  popular names and retain observed types/classes. Batches flush at 256 events
+  or 4 seconds after the first event, whichever comes first; an explicit Refresh
+  or shutdown flushes pending events immediately without waiting for the batch
+  deadline. Prefetch runs at startup and after two-hour popularity scans, uses
+  existing routes with foreground headroom, and never counts itself. Refresh
+  skips entries with more than 60 seconds of TTL left. Between scans, serial
+  TTL-based revisits track up to 4,096 targets, at least 60 seconds apart per
+  target. No stale answers are served. No new settings are required.
   Statistics are sensitive local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
+- **Android embedding** — a JNI FFI crate (`packages/android-ffi`) exposes
+  `nativeStart` / `nativeStop` / `nativeGetStatus` for Java/Kotlin apps; see
+  [`docs/android/embedding.md`](docs/android/embedding.md).
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.
 - **Non-blocking logging** to stderr / stdout / file, configurable level and per-target filters.
 
@@ -352,6 +372,8 @@ curl --socks5-hostname 127.0.0.1:1080 https://check.torproject.org/
 > A working bridge is required to bootstrap. Once Tor is up, `tor-socks5 bridges fetch` can
 > discover more bridges for you.
 
+For optional authenticated monitoring, see [MCP setup](docs/mcp.md).
+
 ## Configuration
 
 Config is a [Ktav](https://github.com/ktav-lang/rust) file. Resolution order:
@@ -594,7 +616,11 @@ Onion services live in their own file next to the main config, `tor-socks5.onion
 (`<stem>.onion.ktav`, like `tor-socks5.bridges.ktav`), and that file is the only source of the
 services. Each entry launches one service at startup and forwards its onion ports to local
 `host:port` targets: `ports: [ 80=127.0.0.1:8080 ]` publishes an onion address whose port 80
-reaches a local web server. `nickname` must match `A-Za-z0-9_-` (max 25 chars); `enabled`
+reaches a local web server. Hosting permits 32–256 forwarded streams per service, with 16 concurrent circuit handlers and 16
+streams per circuit; total forwarded streams are capped
+at 512 across all hosts in the process. At most 4 services start at once across hosts, and bridge
+group startup retries reset after 600 s reachable. See the [full onion-service guide](docs/guide/ops/onion-service.md)
+for limits and group retry windows. `nickname` must match `A-Za-z0-9_-` (max 25 chars); `enabled`
 defaults to `true`, so a service can be paused by setting it to `false`; an enabled service needs
 at least one port. The file also holds the service's identity:
 
@@ -660,12 +686,10 @@ vanity tables, security and diagnostics — is in
 `a-z 0-9 _ -` (at most 25 bytes) and `bridges` is 1 to 8 (default 2) and needs the group name; a
 wrong value is refused before any key is made or the file is touched.
 
-Setting `circuit_hops` (2..=4, default `4`) on a service shortens the server-side
-onion circuits — a latency-for-anonymity trade intended for censorship
-circumvention; all enabled services must use the same value. With `2`,
-introduction and rendezvous circuits are `[bridge, target]`; descriptor
-uploads keep three hops, because HsDirs reject posts from a bridge-adjacent
-circuit.
+Explicit shortening wins: `tor.circuit_hops: 2` on any Tor client, or `circuit_hops: 2` or `3` on an enabled service, disables vanguards client-wide with one startup warning (including settings inherited by bridge-group services). Hosting otherwise uses Auto Lite with normal `3`/`4` paths. Ordinary exit circuits remain three hops and are unchanged. These settings are restart-only.
+
+Legacy `onion_services` in the main config must be migrated with `tor-socks5 config migrate`; service identities are then carried into the process keystore at startup. Nickname matching is case-sensitive, and case-only aliases are rejected. Replacing or removing services also replaces or removes their keystore copies — in the process keystore and, for bridge-group services, in the group store (`arti-data/group-<name>/state/keystore`), including group directories left obsolete in the standard layout.
+
 
 ```ktav
 services: [

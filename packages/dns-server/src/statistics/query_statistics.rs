@@ -30,7 +30,7 @@ const INGRESS_CAPACITY: usize = 4096;
 const BATCH_CAPACITY: usize = 256;
 /// Monotonic flush delay for a partial batch: events are saved either when
 /// BATCH_CAPACITY is reached or BATCH_DELAY elapses since the first event.
-const BATCH_DELAY: Duration = Duration::from_millis(20);
+const BATCH_DELAY: Duration = Duration::from_secs(4);
 const WINDOW_SECONDS: i64 = 2_592_000;
 const PAGE_SIZE: usize = 128;
 

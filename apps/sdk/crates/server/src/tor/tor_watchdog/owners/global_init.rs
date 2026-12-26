@@ -510,7 +510,11 @@ impl GlobalInit {
         self.cancel.cancel();
     }
 
-    pub(super) fn start(settings: Settings, hooks: Option<&TestRunHooks>) -> Result<Arc<Self>> {
+    pub(super) fn start(
+        settings: Settings,
+        hooks: Option<&TestRunHooks>,
+        metrics: crate::ServerMetrics,
+    ) -> Result<Arc<Self>> {
         #[cfg(not(test))]
         let _ = hooks;
         #[cfg(test)]
@@ -531,6 +535,9 @@ impl GlobalInit {
                 return Self::start_job(move |_cancel| {
                     let _entered = runtime.enter();
                     let tunnel = TorTunnel::create_unbootstrapped_with(settings)?;
+                    // Keep the weak probe valid only while this constructor owns the tunnel.
+                    let probe = tor_socks5_runtime::tor_watchdog::TorHandle::new(tunnel.clone());
+                    metrics.observe(&probe);
                     let (entered, release) = gate;
                     let _ = entered.send(());
                     let _ = release.recv();
@@ -557,6 +564,9 @@ impl GlobalInit {
             let _entered = runtime.enter();
             let deadline = Instant::now() + BOOTSTRAP_TIMEOUT;
             let tunnel = TorTunnel::create_unbootstrapped_with(settings)?;
+            // Keep the weak probe valid only while this constructor owns the tunnel.
+            let probe = tor_socks5_runtime::tor_watchdog::TorHandle::new(tunnel.clone());
+            metrics.observe(&probe);
             runtime.block_on(async {
                 let outcome = tokio::select! {
                     biased;

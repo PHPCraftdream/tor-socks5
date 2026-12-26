@@ -27,6 +27,8 @@ fn diag_ctx(
         endpoints: Arc::new(RwLock::new(endpoints)),
         route_probe: local::route_probe(),
         statistics: Arc::default(),
+        coalescer: Default::default(),
+        pool: Default::default(),
         client_access: Arc::new(client_access),
     }
 }

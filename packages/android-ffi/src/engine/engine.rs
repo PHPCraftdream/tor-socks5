@@ -125,6 +125,53 @@ const CIRCUIT_VERIFY_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
 /// user actively watching a scan result needs.
 const CIRCUIT_VERIFY_PROBE_TIMEOUT: Duration = Duration::from_secs(90);
 
+const MAIN_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tear down the engine's Tokio runtime, waiting up to `timeout` for in-flight
+/// tasks. Blocking tasks parked past the deadline are abandoned (their threads
+/// are detached); the caller's thread always returns within `timeout` + epsilon.
+fn shutdown_engine_runtime(rt: tokio::runtime::Runtime, timeout: Duration) {
+    rt.shutdown_timeout(timeout);
+}
+
+#[cfg(test)]
+mod shutdown_engine_runtime_tests {
+    use super::*;
+
+    /// A `spawn_blocking` task parked forever must not stall the helper: with a
+    /// zero timeout, `shutdown_engine_runtime` returns promptly and the parked
+    /// worker is only released afterwards, once the runtime is already down.
+    #[test]
+    fn zero_timeout_returns_despite_blocked_spawn_blocking() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (outcome_tx, outcome_rx) = std::sync::mpsc::channel::<()>();
+        rt.spawn_blocking(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(30));
+            let _ = outcome_tx.send(());
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("spawn_blocking task must start (test-timeout guard)");
+
+        shutdown_engine_runtime(rt, Duration::ZERO);
+
+        // The parked worker thread is still alive; releasing it lets the
+        // detached blocking thread finish cleanly instead of leaking a parked
+        // receiver forever.
+        assert!(release_tx.send(()).is_ok());
+        outcome_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("worker must finish after release");
+    }
+}
+
 /// Engine status, used internally and formatted for the JNI status protocol.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum EngineStatus {
@@ -184,6 +231,7 @@ pub(crate) struct BridgeHealthContext {
     pub bridges_cfg: BridgesConfig,
     /// Resolver policy for hostname-bearing bridge lines.
     pub resolver_policy: bridge_probe::ResolverPolicy,
+    pub(crate) stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// Connection policy shared by the accept loop and each spawned client task.
@@ -242,7 +290,7 @@ fn clear_shared_state(generation: u64, config_path: Option<&std::path::Path>) {
 ///
 /// This function:
 /// 1. Attaches to the JVM for the lifetime of the thread.
-/// 2. Creates a Tokio runtime with 4 worker threads.
+/// 2. Creates a Tokio runtime with eight worker threads.
 /// 3. Probes bridges for reachability.
 /// 4. Bootstraps the Tor client with event callbacks.
 /// 5. Binds the SOCKS5 listener.
@@ -266,15 +314,13 @@ pub(crate) fn engine_main(
     bridge_health: BridgeHealthContext,
     generation: u64,
 ) {
-    // Attach to the JVM for the entire lifetime of this thread. The guard
-    // detaches on drop — `_attach` (and the `vm` it borrows) are the FIRST
-    // locals declared here so that they are the LAST ones dropped: every
-    // value holding the callback's `GlobalRef` (moved into the closure
-    // below and dropped inside it) is therefore released while the thread
-    // is still attached, never hitting jni's detached-thread GlobalRef-drop
-    // path. The `JavaVM` handle is Arc-cloned out first because `AttachGuard`
-    // borrows the `JavaVM` it was created from, and `java_callback` itself
-    // must stay movable into the closure below.
+    // Sweep stale verification scratch batches once during engine startup.
+    if let Some(config) = bridge_health.config_path.as_deref() {
+        if let Err(error) = crate::jni_verify::sweep_verification(config) {
+            warn!(error = %error, "verification scratch sweep failed");
+        }
+    }
+
     let vm = java_callback.vm_arc();
     let _attach = match vm.attach_current_thread() {
         Ok(guard) => guard,
@@ -300,26 +346,27 @@ pub(crate) fn engine_main(
     let java_callback_outer = Arc::clone(&java_callback);
     let failed_flag_outer = Arc::clone(&failed_already_emitted);
 
-    // Wrap everything in catch_unwind to prevent panic unwinding.
-    let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        // Build Tokio runtime. 8 workers, not 4: bootstrap's dirmgr/chanmgr
-        // reactors need enough throughput to avoid ChanTimeout under a guard-
-        // descriptor fetch burst (see docs/checkpoints/obfs4-connect-
-        // investigation.md) -- the CLI angel runs 16 for the same reason.
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(8)
-            .enable_all()
-            .thread_name("torsocks5-rt")
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                let msg = format!("failed to create Tokio runtime: {e}");
-                error!("{}", msg);
-                return Err(anyhow::anyhow!(msg));
-            }
-        };
+    // Build Tokio runtime with eight worker threads.
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .thread_name("torsocks5-rt")
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let msg = format!("failed to create Tokio runtime: {e}");
+            error!("{}", msg);
+            set_final_status(EngineStatus::Error(msg.clone()));
+            java_callback_outer.emit_detached(BootstrapEvent::Failed(msg.clone()), generation);
+            let _ = done_tx.send(());
+            return;
+        }
+    };
 
+    // Wrap everything in catch_unwind to prevent panic unwinding. `&rt` is
+    // captured; `AssertUnwindSafe` covers the future's owned state.
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
         rt.block_on(async move {
             engine_async(
                 settings,
@@ -335,6 +382,8 @@ pub(crate) fn engine_main(
         })
     }));
 
+    shutdown_engine_runtime(rt, MAIN_RUNTIME_SHUTDOWN_TIMEOUT);
+
     // Set final status based on result. Any error that reaches here without
     // having already gone through the bootstrap-event `Failed` path (e.g.
     // the bridge-probe-empty error, a listener bind failure, or a panic)
@@ -347,7 +396,7 @@ pub(crate) fn engine_main(
             let msg = format!("{:#}", e);
             error!("engine error: {}", msg);
             if !failed_flag_outer.load(Ordering::SeqCst) {
-                java_callback_outer.emit(BootstrapEvent::Failed(msg.clone()));
+                java_callback_outer.emit_detached(BootstrapEvent::Failed(msg.clone()), generation);
             }
             EngineStatus::Error(msg)
         }
@@ -359,7 +408,7 @@ pub(crate) fn engine_main(
                 .unwrap_or("unknown panic");
             error!("engine panic: {}", panic_msg);
             let msg = format!("engine panicked: {}", panic_msg);
-            java_callback_outer.emit(BootstrapEvent::Failed(msg.clone()));
+            java_callback_outer.emit_detached(BootstrapEvent::Failed(msg.clone()), generation);
             EngineStatus::Error(msg)
         }
     };
@@ -448,15 +497,7 @@ async fn engine_async(
                     set_final_status(EngineStatus::Starting(pct));
                 }
                 BootstrapEvent::Ready => {
-                    // Not forwarded to Java here: this closure runs on a task spawned by
-                    // `TorTunnel::forward_bootstrap_events`, independent of `engine_async`'s
-                    // own `wait_bootstrapped().await` below -- there is no ordering guarantee
-                    // between the two, so emitting Ready here can call Java's onReady() before
-                    // `set_final_status(EngineStatus::On(..))` runs. A caller that reacts to
-                    // onReady() by immediately calling nativeGetStatus() can then observe a
-                    // stale "Starting:N" even though Tor is already up. `engine_async` sets the
-                    // status and emits this event itself, in that order, right after the SOCKS
-                    // listener is actually bound.
+                    // Suppress the bootstrap watcher event; readiness is emitted after the listener is bound.
                     return;
                 }
                 BootstrapEvent::Blocked(_) => {
@@ -498,8 +539,14 @@ async fn engine_async(
         // further down, which is never reached if bridges never come up -- nativeStop would
         // then block for its full 10s timeout instead of returning immediately.
         let preferred = preferred_transport_bridges(&settings.bridges, &bridge_health);
-        let active_probe_bridges =
-            select_active_probe_bridges_async(&preferred, &bridge_health).await;
+        let Ok(active_probe_bridges) = crate::jni_verify::cancel::cancellable(
+            stop_rx.clone(),
+            select_active_probe_bridges_async(&preferred, &bridge_health),
+        )
+        .await
+        else {
+            return Ok(());
+        };
         let probing_all_configured = active_probe_bridges.len() == settings.bridges.len();
         info!(
             count = active_probe_bridges.len(),
@@ -515,7 +562,15 @@ async fn engine_async(
             round = bridge_probe::probe_round_with_policy(active_probe_bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
         };
 
-        persist_and_rank_probe_async(&active_probe_bridges, &mut round, &bridge_health).await;
+        if crate::jni_verify::cancel::cancellable(
+            stop_rx.clone(),
+            persist_and_rank_probe_async(&active_probe_bridges, &mut round, &bridge_health),
+        )
+        .await
+        .is_err()
+        {
+            return Ok(());
+        }
         let mut alive = std::mem::take(&mut round.alive);
 
         // A stale health store must not make a new installation unusable. If none of the
@@ -536,7 +591,15 @@ async fn engine_async(
                 }
                 round = bridge_probe::probe_round_with_policy(settings.bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
             };
-            persist_and_rank_probe_async(&settings.bridges, &mut round, &bridge_health).await;
+            if crate::jni_verify::cancel::cancellable(
+                stop_rx.clone(),
+                persist_and_rank_probe_async(&settings.bridges, &mut round, &bridge_health),
+            )
+            .await
+            .is_err()
+            {
+                return Ok(());
+            }
             alive = std::mem::take(&mut round.alive);
         }
 
@@ -636,15 +699,11 @@ async fn engine_async(
 
     info!(listen_addr = %actual_addr, "SOCKS5 proxy is listening");
 
-    // Set status to On, then tell Java -- in that order, so nativeGetStatus() never lags
-    // behind onReady() (see the suppressed BootstrapEvent::Ready arm above for why the
-    // event isn't forwarded from there instead).
-    // The verified set is the honest answer until warm-up narrows it: these are
-    // the bridges the working circuit was built from.
+    // Publish readiness after binding the listener.
     crate::set_active_bridges(bridge_health.config_path.as_deref(), &settings.bridges);
     set_final_status(EngineStatus::On(actual_addr));
     reached_ready.store(true, Ordering::SeqCst);
-    java_callback.emit(BootstrapEvent::Ready);
+    java_callback.emit_detached(BootstrapEvent::Ready, generation);
     set_current_tunnel(Some(tunnel.clone()));
 
     // A TorClient created with `create_unbootstrapped` is not in Arti's `running` state yet;
@@ -803,16 +862,23 @@ mod bootstrap;
 mod bridges;
 #[path = "engine_egress.rs"]
 mod egress;
+#[path = "handoff.rs"]
+mod handoff;
+#[path = "engine_source_filter.rs"]
+mod source_filter;
 
 use bootstrap::*;
 pub(crate) use bootstrap::{LIVE_PROBE_PORT, LIVE_PROBE_TARGET};
 use bridges::*;
 pub(crate) use bridges::{
     bridge_store_path, bridge_store_write_lock, get_current_tunnel, persist_and_rank_probe,
-    take_auto_fetched_bridges, take_pruned_bridges,
+    take_auto_fetched_bridges, take_auto_fetched_bridges_for_path, take_pruned_bridges,
+    take_pruned_bridges_for_path,
 };
 pub(crate) use egress::PostRouting;
 use egress::RoutedTor;
+pub(crate) use handoff::remember_config_path;
+pub(crate) use source_filter::filter_fetch_sources;
 
 #[cfg(test)]
 #[path = "tests/engine_tests.rs"]
@@ -825,3 +891,7 @@ mod lifecycle_tests;
 #[cfg(test)]
 #[path = "tests/engine_pre_tests.rs"]
 mod pre_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_source_filter_tests.rs"]
+mod source_filter_tests;

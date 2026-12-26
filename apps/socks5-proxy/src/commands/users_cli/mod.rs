@@ -33,7 +33,8 @@ pub enum UsersAction {
         name: String,
         /// Create the account in trust-on-first-use mode: no password
         /// is set now; the first non-empty password presented at login
-        /// is adopted and persisted as the real hash.
+        /// is adopted and persisted as the real hash (it must be 1..255
+        /// bytes, like every password).
         #[arg(long)]
         init: bool,
         /// Permit this account to open connections to `.onion` hidden
@@ -214,7 +215,8 @@ fn cmd_add(
 
 /// Create a user in trust-on-first-use mode: the stored hash is the
 /// `init` sentinel, so the first non-empty password presented at login
-/// is adopted and persisted as the real hash. No password is read here.
+/// is adopted and persisted as the real hash (1..255 bytes, like every
+/// password). No password is read here.
 fn cmd_add_init(
     users_path: &Path,
     name: &str,
@@ -226,7 +228,7 @@ fn cmd_add_init(
     registry(users_path).add_init(new)?;
     println!(
         "user \"{name}\" added in init mode (onion: {}) — the first password presented at login \
-         will be set as its password ({})",
+         will be set as its password (1..255 bytes) ({})",
         onion_label(allow_onion),
         users_path.display()
     );

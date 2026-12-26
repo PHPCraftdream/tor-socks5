@@ -74,6 +74,19 @@ fn add_rejects_an_empty_password() {
 }
 
 #[test]
+fn add_rejects_an_overlong_password() {
+    let dir = Scratch::new("overlong");
+    let registry = dir.registry();
+    let long = "x".repeat(256);
+    let err = registry.add(new_user("alice"), &long).unwrap_err();
+    assert!(matches!(
+        err,
+        RegistryError::PasswordTooLong(n) if n == 256
+    ));
+    assert!(registry.load().unwrap().users.is_empty());
+}
+
+#[test]
 fn init_account_gets_a_real_password_later() {
     let dir = Scratch::new("init");
     let registry = dir.registry();
@@ -87,6 +100,108 @@ fn init_account_gets_a_real_password_later() {
     let hash = registry.load().unwrap().find("alice").unwrap().hash.clone();
     assert_ne!(hash, INIT_SENTINEL);
     assert!(verify_hash(&hash, "real-pass").unwrap());
+}
+
+#[test]
+fn init_sentinel_registry_loads_and_passes_validation() {
+    let dir = Scratch::new("init-load");
+    let registry = dir.registry();
+    registry.add_init(new_user("alice")).unwrap();
+
+    let users = registry.load().unwrap();
+    assert_eq!(users.find("alice").unwrap().hash, INIT_SENTINEL);
+    users.validate().unwrap();
+}
+
+#[test]
+fn add_init_rejects_an_invalid_name() {
+    let dir = Scratch::new("init-name");
+    let registry = dir.registry();
+    let long = "x".repeat(256);
+    for bad in ["", "bad:name", long.as_str()] {
+        let err = registry
+            .add_init(NewUser {
+                name: bad.to_string(),
+                ..NewUser::default()
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("user name"), "{bad:?}: {err}");
+    }
+    assert!(registry.load().unwrap().users.is_empty());
+}
+
+#[test]
+fn name_bounds_follow_the_documented_convention() {
+    let dir = Scratch::new("name-bounds");
+    let registry = dir.registry();
+
+    let long = "x".repeat(255);
+    registry
+        .add(
+            NewUser {
+                name: long.clone(),
+                ..NewUser::default()
+            },
+            "pw",
+        )
+        .unwrap();
+    assert!(registry.load().unwrap().find(&long).is_some());
+
+    let longer = "x".repeat(256);
+    let err = registry
+        .add(
+            NewUser {
+                name: longer.clone(),
+                ..NewUser::default()
+            },
+            "pw",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("user name too long"), "{err}");
+    let err = registry
+        .add(
+            NewUser {
+                name: "a:b".into(),
+                ..NewUser::default()
+            },
+            "pw",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("colon"), "{err}");
+    let err = registry
+        .add(
+            NewUser {
+                name: "a\tb".into(),
+                ..NewUser::default()
+            },
+            "pw",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("control"), "{err}");
+}
+
+#[test]
+fn rotating_to_the_same_password_succeeds() {
+    let dir = Scratch::new("rotate-same");
+    let registry = dir.registry();
+    registry.add(new_user("alice"), "same-pass").unwrap();
+    let old_hash = registry.load().unwrap().find("alice").unwrap().hash.clone();
+
+    registry.set_password("alice", "same-pass").unwrap();
+    let users = registry.load().unwrap();
+    let new_hash = users.find("alice").unwrap().hash.clone();
+    assert_ne!(new_hash, old_hash, "re-hash must draw a fresh salt");
+    assert!(verify_hash(&new_hash, "same-pass").unwrap());
+    assert!(!verify_hash(&new_hash, "other").unwrap());
+    users.validate().unwrap();
+
+    // And the rotation is repeatable.
+    registry.set_password("alice", "same-pass").unwrap();
+    assert!(verify_hash(
+        &registry.load().unwrap().find("alice").unwrap().hash,
+        "same-pass"
+    )
+    .unwrap());
 }
 
 #[test]

@@ -3,43 +3,94 @@ use super::*;
 
 #[tokio::test(start_paused = true)]
 async fn partial_batch_flushes_at_first_event_deadline() {
+    use tokio::time::{advance, timeout, Instant};
+
     let fixture = Fixture::new();
     let health = Arc::new(Health::default());
-    let (tx, rx) = mpsc::channel::<Command>(16);
+    let (tx, rx) = mpsc::channel(16);
     let (done, finished) = oneshot::channel();
-    let worker = store::serve(
-        fixture.store(),
-        rx,
-        tx.downgrade(),
-        health.clone(),
-        || NOW,
-        done,
-    );
+    let (observer, mut commits) = mpsc::unbounded_channel();
+    let mut store = fixture.store();
+    store.observe_batch_commits(observer);
+    let worker = store::serve(store, rx, tx.downgrade(), health.clone(), || NOW, done);
     tokio::pin!(worker);
-    let tx = QueryStatistics { tx, health };
+    let statistics = QueryStatistics { tx, health };
     let query = question("delay.test", RecordType::A, DNSClass::IN);
-    for _ in 0..3 {
-        assert_eq!(tx.record_at(&query, NOW), RecordOutcome::Accepted);
-    }
-    assert_eq!(tx.status().accepted, 3);
+    let start = Instant::now();
 
-    // Poll once to drain ingress and arm the timer without advancing time.
+    for arrival in 0..3 {
+        if arrival != 0 {
+            advance(Duration::from_millis(1700)).await;
+        }
+        assert_eq!(statistics.record_at(&query, NOW), RecordOutcome::Accepted);
+        // Poll ingress at each arrival (0, 1.7, 3.4s) before advancing time.
+        tokio::select! {
+            biased;
+            () = &mut worker => panic!("collector exited during ingress"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(commits.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    // Poll just before the original 4s deadline; no successful transaction yet.
+    advance(Duration::from_millis(599)).await;
     tokio::select! {
         biased;
         () = &mut worker => panic!("collector exited before deadline"),
         () = std::future::ready(()) => {}
     }
-    assert_eq!(tx.status().saved, 0);
-    tokio::time::advance(BATCH_DELAY + Duration::from_millis(1)).await;
+    assert_eq!(commits.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(statistics.status().pending, 3);
+
+    // No refresh, shutdown, or further arrival can trigger this flush. Await
+    // the post-commit acknowledgement; a reset to 7.4s misses this budget.
+    let committed = tokio::select! {
+        biased;
+        () = &mut worker => panic!("collector exited before acknowledging flush"),
+        result = timeout(Duration::from_millis(101), commits.recv()) => {
+            result.expect("flush missed original 4s deadline")
+        }
+    };
+    assert_eq!(committed, Some(3));
+    assert!((Duration::from_secs(4)..=Duration::from_millis(4100)).contains(&start.elapsed()));
+    assert_eq!(commits.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(statistics.status().saved, 3);
+
+    // Refresh and shutdown must each persist a pending singleton without
+    // moving virtual time, rather than waiting for the next 4s deadline.
+    let after_timer = Instant::now();
+    assert_eq!(statistics.record_at(&query, NOW), RecordOutcome::Accepted);
+    let (reply, refreshed) = oneshot::channel();
+    assert!(statistics.tx.try_send(Command::Refresh(reply)).is_ok());
+    let snapshot = tokio::select! {
+        biased;
+        () = &mut worker => panic!("collector exited before refresh"),
+        result = timeout(Duration::from_millis(100), refreshed) => {
+            result.unwrap().unwrap().unwrap()
+        }
+    };
+    assert_eq!(commits.try_recv(), Ok(1));
+    assert_eq!(Instant::now(), after_timer);
+    drop(snapshot);
+
+    assert_eq!(statistics.record_at(&query, NOW), RecordOutcome::Accepted);
     tokio::select! {
         biased;
         () = &mut worker => panic!("collector exited before shutdown"),
         () = std::future::ready(()) => {}
     }
-    assert_eq!(tx.status().saved, 3);
-    drop(tx);
-    worker.await;
+    assert_eq!(commits.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    statistics.health.stopping.store(true, Ordering::Release);
+    assert!(statistics.tx.try_send(Command::Wake).is_ok());
+    timeout(Duration::from_millis(100), &mut worker)
+        .await
+        .unwrap();
     finished.await.unwrap().unwrap();
+    assert_eq!(commits.recv().await, Some(1));
+    assert_eq!(commits.recv().await, None);
+    assert_eq!(Instant::now(), after_timer);
+    assert_eq!(statistics.status().saved, 5);
+    assert_eq!(statistics.status().pending, 0);
 }
 
 /// Red if receipt<=collector-now is restored: ledger/popularity lose all 101.
