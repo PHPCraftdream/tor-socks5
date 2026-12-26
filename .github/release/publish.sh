@@ -4,7 +4,22 @@
 # (в тестах подменяется stub'ом).
 #
 # === Контракт для тестов ===
-# Входные данные (только env, аргументов нет):
+# Аргументы: без аргументов (обычный режим публикации) или ровно один аргумент
+# `--preflight`. Любой другой аргумент — ошибка exit 1 (без gh-вызовов).
+#
+# Режим --preflight (только чтение): выполняет все проверки обычного режима,
+# которые не мутируют — шаг 0 (validate-tag.sh + сверка PRERELEASE), шаг 1
+# (комплект/симлинки/пустые файлы, побайтная сверка .sha256, source-companion
+# verify), шаг 2 (read-only gh: состояние релиза) и шаг 2.5 (tag identity:
+# refs/tags/$TAG == SOURCE_COMMIT). Затем exit 0 ДО любых мутаций:
+#   - absent|draft → в $GITHUB_OUTPUT пишется multiline-блок `subjects<<EOF`
+#     с точными путями всех 28 валидированных файлов (по одному на строку,
+#     без glob) для actions/attest subject-path;
+#   - published → вывода нет (outputs.subjects пуст — workflow пропускает
+#     attestation), скрипт продолжает работу и завершается обычным no-op
+#     (проверка полноты/класса ассетов).
+# Без GITHUB_OUTPUT блок subjects печатается в stdout в том же формате.
+# Входные данные (env):
 #   TAG           — имя тега (vX.Y.Z или vX.Y.Z-prerelease); повторно валидируется
 #                   через .github/release/validate-tag.sh, класс сверяется с PRERELEASE;
 #   PRERELEASE    — true|false (из validate-tag.sh);
@@ -43,6 +58,15 @@
 set -euo pipefail
 
 fail() { echo "ОШИБКА (publish.sh): $*" >&2; exit 1; }
+
+# === Разбор аргументов: без аргументов или ровно --preflight ===
+PREFLIGHT=false
+case "${1:-}" in
+  "") [ $# -eq 0 ] || fail "пустой аргумент недопустим (допустимо: без аргументов или --preflight)" ;;
+  --preflight) PREFLIGHT=true ;;
+  *) fail "неизвестный аргумент: '$1' (допустимо только --preflight)" ;;
+esac
+[ $# -le 1 ] || fail "ожидается не более одного аргумента (--preflight)"
 
 [ -n "${TAG:-}" ] || fail "не задан env TAG"
 [ -n "${PRERELEASE:-}" ] || fail "не задан env PRERELEASE"
@@ -220,6 +244,16 @@ id_of_draft_from_list() {
       then error("релиз не является валидным draft") else .id end
   ' || fail "не удалось извлечь ID draft-релиза из списка"
 }
+
+# === Preflight: exit после read-only проверок (published идёт дальше в no-op) ===
+if [ "$PREFLIGHT" = "true" ] && [ "$state" != "published" ]; then
+  {
+    echo 'subjects<<EOF'
+    for f in $expected_files; do printf '%s/%s\n' "$ARTIFACTS_DIR" "$f"; done
+    echo 'EOF'
+  } >> "${GITHUB_OUTPUT:-/dev/stdout}"
+  exit 0
+fi
 
 # === Общая проверка ассетов по ответу API ===
 # For EACH of the 28 expected names: exactly one asset, .size is a number > 0,

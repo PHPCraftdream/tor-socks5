@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
 """Offline-тесты НАСТОЯЩИХ release-хелперов (.github/release/validate-tag.sh,
 publish.sh) как дочерних процессов + узкая проверка wiring'а release.yml.
-
-`gh` подменяется stub'ом (gh_mock.py) в начале PATH: состояние — JSON-файл,
-журнал вызовов — JSONL с меткой mutation. jq/sha256sum/stat/cmp — РЕАЛЬНЫЕ
-инструменты Ubuntu. GH_TOKEN — фиктивный, REMOTE_REPO — fixture owner/name.
-Запуск: python3 -I .github/install/tests/test_release.py   (только Ubuntu)
+gh подменяется stub'ом (gh_mock.py); jq/sha256sum/stat/cmp — реальные инструменты
+Ubuntu. Запуск: python3 -I .github/install/tests/test_release.py (только Ubuntu).
 """
 
 import json
@@ -130,7 +127,6 @@ class ValidateTagTests(unittest.TestCase):
                 p = self.run_vt([tag])
                 self.assertNotEqual(p.returncode, 0)
                 self.assertEqual(p.stdout, b"")
-        # без argv и без TAG; пустой argv при заданном TAG (fallback запрещён)
         p = self.run_vt()
         self.assertNotEqual(p.returncode, 0)
         p = self.run_vt([""], env_tag="v1.2.3")
@@ -148,14 +144,11 @@ class PublisherTests(unittest.TestCase):
         self.source_fixture = source_tests.SourceFixture(self)
         self.source_fixture.install_cargo_stub(self.bin_dir)
 
-    # --- helpers -------------------------------------------------------
 
     def gh_state(self, **kw):
         state = {"releases": kw.pop("releases", []),
                  "tags": kw.pop("tags", [TAG]), "next_id": kw.pop("next_id", 100),
-                 # commits/refs/tags/<TAG> --jq .sha: remote-коммит тега
                  "tag_sha": kw.pop("tag_sha", self.source_fixture.commit),
-                 # прежний stable latest; сдвигается только успешным stable PATCH
                  "latest_tag": kw.pop("latest_tag", "v0.9.0")}
         state.update(kw)
         path = os.path.join(self.area.path, "gh-state.json")
@@ -187,7 +180,7 @@ class PublisherTests(unittest.TestCase):
         return d
 
     def run_publish(self, state_path, tag=TAG, prerelease="false",
-                    artifacts_dir=None):
+                    artifacts_dir=None, preflight=False):
         env = dict(os.environ)
         env["PATH"] = self.bin_dir + os.pathsep + env["PATH"]
         env["GH_MOCK_STATE"] = state_path
@@ -199,11 +192,19 @@ class PublisherTests(unittest.TestCase):
         env["REMOTE_REPO"] = REMOTE_REPO
         env["GH_TOKEN"] = "dummy-token-for-offline-tests"
         env["SOURCE_COMMIT"] = self.source_fixture.commit
+        env["GITHUB_OUTPUT"] = os.path.join(self.area.path,
+                                            "github-output.txt")
         log_path = os.path.join(self.area.path, "gh-log.jsonl")
         if os.path.exists(log_path):
             os.remove(log_path)
-        return fx.run_cmd(["bash", fx.PUBLISH_SH], env=env,
+        argv = ["bash", fx.PUBLISH_SH] + (["--preflight"] if preflight else [])
+        return fx.run_cmd(argv, env=env,
                           cwd=self.source_fixture.repo_root)
+
+    def github_output(self):
+        with open(os.path.join(self.area.path, "github-output.txt"),
+                  encoding="utf-8") as f:
+            return f.read()
 
     def assets_of(self, state, tag=TAG):
         for r in state["releases"]:
@@ -211,7 +212,6 @@ class PublisherTests(unittest.TestCase):
                 return r
         return None
 
-    # --- сценарии публикации ---------------------------------------------
 
     def test_absent_create_upload_publish(self):
         d = self.make_artifacts(TAG)
@@ -233,30 +233,24 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(asset["state"], "uploaded")
             self.assertEqual(asset["size"],
                              os.path.getsize(os.path.join(d, asset["name"])))
-        # PATCH: типизированные поля, make_latest — STRING 'legacy'
         self.assertEqual(state["patch_body"],
                          {"draft": False, "prerelease": False,
                           "make_latest": "legacy"})
         self.assertEqual(state["make_latest"], "legacy")
         self.assertEqual(state["latest_tag"], TAG)
-        # точные имена с ТОЧКОЙ перед расширением, без старой опечатки
         self.assertIn("tor-socks5-%s-%s.tar.gz.sha256" % (TAG, UNIX_TARGETS[0]),
                       names)
         self.assertFalse(any("-target-" in n for n in names))
         muts = mutations(read_log(
             os.path.join(self.area.path, "gh-log.jsonl")))
-        # 1 create + 28 uploads + 1 PATCH; list/sha/GET/readback — read-only
         self.assertEqual(len(muts), 30)
         create = muts[0]["argv"]
         self.assertIn("--draft", create)
         self.assertIn("--verify-tag", create)
-        # ФАКТИЧЕСКАЯ последовательность: list → sha → create → list(refresh) →
-        # fresh GET → 28 uploads → GET → sha → PATCH → GET readback
         self.assertEqual(call_kinds(read_log(
             os.path.join(self.area.path, "gh-log.jsonl"))),
             ["list", "sha", "create", "list", "get-by-id"]
             + ["upload"] * 28 + ["get-by-id", "sha", "patch", "get-by-id"])
-        # by-tag GET не используется (draft'ы им не отдаются)
         log_all = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
         self.assertFalse(has_call(log_all, "releases/tags/"))
 
@@ -276,7 +270,6 @@ class PublisherTests(unittest.TestCase):
         log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
         muts = mutations(log)
         self.assertNotIn("create", muts[0]["argv"])
-        # resume: без create, ID — из пагинированного списка, фазы в порядке
         self.assertEqual(call_kinds(log),
                          ["list", "sha", "get-by-id"]
                          + ["upload"] * 28 + ["get-by-id", "sha", "patch", "get-by-id"])
@@ -311,7 +304,6 @@ class PublisherTests(unittest.TestCase):
 
     def test_published_noop_zero_mutations(self):
         d = self.make_artifacts(TAG)
-        # remote PUBLISHED, но размеры ДРУГИЕ (локальный rebuild) + extra asset
         assets = [{"name": n, "size": os.path.getsize(os.path.join(d, n)) + 5,
                    "state": "uploaded"} for n in expected_names(TAG)]
         assets.append({"name": "user-notes.txt", "size": 3, "state": "uploaded"})
@@ -322,7 +314,6 @@ class PublisherTests(unittest.TestCase):
         self.assertIn("no-op", p.stdout.decode())
         self.assertEqual(mutations(read_log(
             os.path.join(self.area.path, "gh-log.jsonl"))), [])
-        # extra user-asset не тронут
         self.assertTrue(any(a["name"] == "user-notes.txt"
                             for a in read_state(sp)["releases"][0]["assets"]))
 
@@ -369,7 +360,6 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(state["patch_body"]["make_latest"], "false")
         self.assertEqual(state["latest_tag"], "v0.9.0")
 
-    # --- плохие локальные артефакты: fail с НУЛЁМ gh-вызовов --------------
 
     def test_bad_local_artifacts_zero_gh_calls(self):
         tag = TAG
@@ -382,7 +372,6 @@ class PublisherTests(unittest.TestCase):
             return v
 
         def positive(label):
-            # позитивный контроль: чистая копия проходит ДО сети
             sp0 = self.gh_state()
             self.assertEqual(
                 self.run_publish(sp0, artifacts_dir=variant(label)).returncode,
@@ -418,7 +407,6 @@ class PublisherTests(unittest.TestCase):
         v = variant("v-subdir")
         os.makedirs(os.path.join(v, "subdir"))
         variants["subdir"] = v
-        # bad sha / bad format / постороннее имя в checksum
         v = variant("v-bad-sha")
         with open(os.path.join(v, names[0] + ".sha256"), "wb") as f:
             f.write(b"0" * 64 + b"  " + names[0].encode() + b"\n")
@@ -441,7 +429,6 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(read_log(
                     os.path.join(self.area.path, "gh-log.jsonl")), [])
 
-    # --- bad API / структура ----------------------------------------------
 
     def test_bad_api_states_fail_without_mutation(self):
         self.make_artifacts(TAG)
@@ -451,7 +438,6 @@ class PublisherTests(unittest.TestCase):
             {"releases_raw": json.dumps({"a": 1})},              # не array
             {"releases_raw": json.dumps([{"tag_name": TAG}])},   # неверные типы
             {"wrong_types": True, "probe_tag": TAG},
-            # duplicate tag
             {"releases": [{"id": 1, "tag_name": TAG, "draft": True,
                            "prerelease": False, "assets": []},
                           {"id": 2, "tag_name": TAG, "draft": False,
@@ -465,7 +451,6 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(mutations(read_log(os.path.join(
                     self.area.path, "gh-log.jsonl"))), [])
 
-    # --- published, но некомплект: fail без перезаписи ----------------------
 
     def test_published_incomplete_or_class_mismatch(self):
         d = self.make_artifacts(TAG)
@@ -490,10 +475,8 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(mutations(read_log(os.path.join(
                     self.area.path, "gh-log.jsonl"))), [])
 
-    # --- draft-ветка: отказы ДО/ВОКРУГ upload --------------------------------
 
     def test_tag_sha_mismatch_fails_before_mutation(self):
-        # Тег remote указывает не на SOURCE_COMMIT: отказ ДО create/upload
         self.make_artifacts(TAG)
         sp = self.gh_state(tag_sha="0" * 40)
         p = self.run_publish(sp)
@@ -513,8 +496,6 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(mutations(log), [])
 
     def test_tag_sha_rotates_mid_upload_fail_before_patch(self):
-        # Тег передвинули во время upload: вторая сверка (перед PATCH)
-        # обязана отвергнуть mismatch без PATCH
         d = self.make_artifacts(TAG)
         sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
                                       "prerelease": False, "assets": []}],
@@ -533,7 +514,6 @@ class PublisherTests(unittest.TestCase):
 
     def test_failed_upload_no_patch(self):
         d = self.make_artifacts(TAG)
-        # отдельные подслучаи: сбой на archive И сбой на его .sha256
         for label, asset in (("archive", expected_names(TAG)[0]),
                              ("checksum", expected_names(TAG)[1])):
             with self.subTest(case=label):
@@ -547,7 +527,6 @@ class PublisherTests(unittest.TestCase):
                 state = read_state(sp)
                 self.assertTrue(self.assets_of(state)["draft"])
                 self.assertNotIn("patched", state)
-                # latest-pointer не тронут failed upload'ом
                 self.assertEqual(state["latest_tag"], "v0.9.0")
 
     def test_remote_wrong_size_and_pending_no_patch(self):
@@ -571,8 +550,6 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(state["latest_tag"], "v0.9.0")
 
     def test_fresh_get_variants_fail_before_upload(self):
-        # Свежий GET перед upload: typed-предикат обязан отвергнуть каждый
-        # вариант ДО единой загрузки и PATCH
         self.make_artifacts(TAG)
         base = {"id": 7, "tag_name": TAG, "draft": True,
                 "prerelease": False}
@@ -591,7 +568,6 @@ class PublisherTests(unittest.TestCase):
                 p = self.run_publish(sp)
                 self.assertNotEqual(p.returncode, 0)
                 log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-                # fresh GET ДОСТИГНУТ, upload/PATCH отсутствуют
                 self.assertTrue(has_call(log, "releases/7"))
                 self.assertFalse(any("upload" in r["argv"] for r in log))
                 self.assertFalse(any("--method" in r["argv"] for r in log))
@@ -600,8 +576,6 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(state["latest_tag"], "v0.9.0")
 
     def test_typed_readback_rejects_invalid_fields(self):
-        # Readback после успешного PATCH: каждый вариант ломает одно
-        # typed-поле; ассеты полные, иначе негатив упадёт на missing-assets.
         d = self.make_artifacts(TAG)
         good_assets = [{"id": 500 + i, "name": n,
                         "size": os.path.getsize(os.path.join(d, n)),
@@ -627,7 +601,6 @@ class PublisherTests(unittest.TestCase):
                 self.assertNotEqual(p.returncode, 0)
                 self.assertNotIn("Готово", p.stdout.decode())
                 log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-                # The exact call sequence includes 28 uploads, sha, PATCH, readback.
                 self.assertEqual(call_kinds(log),
                                  ["list", "sha", "get-by-id"]
                                  + ["upload"] * 28
@@ -639,7 +612,6 @@ class PublisherTests(unittest.TestCase):
                                   "make_latest": "legacy"})
 
     def test_missing_remote_tag_create_failure_preserves_latest(self):
-        # Сверка sha проходит ДО create; --verify-tag отказывает (тега нет).
         self.make_artifacts(TAG)
         sp = self.gh_state(tags=[], releases=[], latest_tag="v0.9.0")
         p = self.run_publish(sp)
@@ -660,7 +632,6 @@ class PublisherTests(unittest.TestCase):
                            corrupt_get_after_patch=True)
         p = self.run_publish(sp)
         self.assertNotEqual(p.returncode, 0)
-        # PATCH был, но readback (draft=true) отвергнут: успеха НЕ заявлено
         log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
         self.assertEqual(call_kinds(log),
                          ["list", "sha", "get-by-id"]
@@ -673,7 +644,6 @@ class PublisherTests(unittest.TestCase):
                           "make_latest": "legacy"})
 
     def test_fresh_get_network_fail_no_uploads(self):
-        # сетевая ошибка свежего GET: fail без загрузок и PATCH
         self.make_artifacts(TAG)
         sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
                                       "prerelease": False, "assets": []}],
@@ -687,7 +657,6 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(state["latest_tag"], "v0.9.0")
 
     def test_patch_fail_no_publish_no_latest(self):
-        # PATCH падает (сеть): релиз остаётся draft, latest не изменён
         self.make_artifacts(TAG)
         sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
                                       "prerelease": False, "assets": []}],
@@ -699,10 +668,46 @@ class PublisherTests(unittest.TestCase):
         self.assertNotIn("patched", state)
         self.assertEqual(state["latest_tag"], "v0.9.0")
 
-
+    def test_preflight_output_and_failures(self):
+        d = self.make_artifacts(TAG)
+        delim = 'EOF'
+        bad = self.area.subdir("bad-artifacts")
+        shutil.copytree(d, bad, dirs_exist_ok=True)
+        with open(os.path.join(bad, "extra.txt"), "wb") as f:
+            f.write(b"unexpected")
+        full = [{"name": n, "size": os.path.getsize(os.path.join(d, n)),
+                 "state": "uploaded"} for n in expected_names(TAG)]
+        cases = [
+            ({}, d, True),
+            ({"releases": [{"id": 7, "tag_name": TAG, "draft": True,
+                            "prerelease": False, "assets": []}]}, d, True),
+            ({"tag_sha": "0" * 40}, d, False),
+            ({"releases": [{"id": 5, "tag_name": TAG, "draft": False,
+                            "prerelease": False,
+                            "assets": full[:3]}]}, d, False),
+            ({}, bad, False),
+        ]
+        for kw, artifacts, ok in cases:
+            sp = self.gh_state(**kw)
+            out = os.path.join(self.area.path, "github-output.txt")
+            open(out, "w").close()
+            p = self.run_publish(sp, artifacts_dir=artifacts, preflight=True)
+            if ok:
+                self.assertEqual(p.returncode, 0, p.stderr)
+                lines_ = self.github_output().splitlines()
+                self.assertEqual(lines_[0], "subjects<<EOF")
+                self.assertEqual(lines_[-1], delim)
+                self.assertCountEqual(lines_[1:-1],
+                                      [os.path.join(d, n)
+                                       for n in expected_names(TAG)])
+            else:
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(self.github_output(), "")
+            self.assertEqual(mutations(read_log(
+                os.path.join(self.area.path, "gh-log.jsonl"))), [])
 class ReleaseWorkflowWiring(unittest.TestCase):
-    """Узкая проверка РЕАЛЬНЫХ привязок release.yml/ci.yml (не generic YAML
-    validation): ассерты — про привязки метаданных, не про substrings."""
+    """Узкая проверка РЕАЛЬНЫХ привязок release.yml/ci.yml: ассерты — про
+    привязки метаданных, не про substrings."""
 
     def setUp(self):
         with open(fx.RELEASE_YML, "r", encoding="utf-8") as f:
@@ -712,7 +717,6 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                         self.jobs.keys())
 
     def _job_blocks(self):
-        # job-ключи — на отступе ровно 2 под "jobs:"; всё глубже — тело
         jobs, cur = {}, None
         for line in self.lines:
             if (line.startswith("  ") and not line.startswith("   ")
@@ -747,7 +751,6 @@ class ReleaseWorkflowWiring(unittest.TestCase):
         code = [c.strip() for c in self._code_lines(tag_steps[0])
                 if c.strip()]
         self.assertIn("id: tag", code)
-        # job outputs ссылаются именно на этот step
         self.assertIn("tag: ${{ steps.tag.outputs.tag }}", val)
         self.assertIn("prerelease: ${{ steps.tag.outputs.prerelease }}", val)
 
@@ -769,7 +772,6 @@ class ReleaseWorkflowWiring(unittest.TestCase):
         self.assertNotIn("contents: write", perms)
 
     def test_matrix_runner_target_mapping(self):
-        # привязка по ФАКТИЧЕСКИМ include-записям (пары runner/target)
         expected = [
             ("ubuntu-latest", "x86_64-unknown-linux-gnu"),
             ("ubuntu-latest", "x86_64-unknown-linux-musl"),
@@ -818,7 +820,6 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                     'bash .github/release/check-static-elf.sh "$bin"'):
                 if expected not in smoke:
                     raise AssertionError("missing Alpine smoke wiring: " + expected)
-            # readelf/`! grep`-negation не возвращаются в шаг
             for banned in ('readelf -l', 'readelf -d', '! grep -q INTERP',
                            '! grep -q NEEDED'):
                 if banned in smoke:
@@ -960,7 +961,6 @@ class ReleaseWorkflowWiring(unittest.TestCase):
 
         release = self.jobs["release"]
         self.assertIn("SOURCE_COMMIT: ${{ github.sha }}", release)
-        # third-party actions pinned by full commit SHA, not by tag
         self._require_sha_pin(release, "dtolnay/rust-toolchain")
         self.assertLess(release.index("dtolnay/rust-toolchain@"),
                         release.index("name: Publish (draft -> release)"))

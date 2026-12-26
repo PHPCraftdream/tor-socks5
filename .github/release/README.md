@@ -58,6 +58,12 @@ The release installers verify the **SHA256 checksum only**; they do not check
 attestations. The installers' latest-stable selection also does not consider
 `main` builds or prereleases.
 
+Release flow: the workflow first runs a **read-only preflight** that verifies
+the exact set of assets it is about to publish (the 28 artifacts listed above)
+**before** generating any attestations; the publishing job then rechecks those
+same assets before upload. For an already published tag a re-run is a noop and
+skips attestation entirely — existing attestations are left untouched.
+
 The tag must exactly equal `v` + `[package].version` of
 `apps/socks5-proxy/Cargo.toml`, including any prerelease suffix. A tag build is
 run only after a full sprint run (`mode=sprint-full`) of the reusable CI

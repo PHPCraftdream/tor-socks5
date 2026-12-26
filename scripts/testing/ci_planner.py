@@ -526,8 +526,8 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
             for job in sorted(changed_keys(a, b)):
                 if job in ("@name", "@on", "@concurrency", "@env", "@permissions"):
                     if job == "@on" and path.endswith(("/nightly.yml", "/license-bundle.yml", "/license-promote.yml")):
-                        # Ночной schedule не используется планировщиком событий CI.
-                        pass
+                        if path.endswith("/nightly.yml"):
+                            add("release", path + ":" + job)
                     elif not (job == "@env" and path.endswith(("/license-bundle.yml", "/license-promote.yml"))):
                         header_check(job, a.get(job, ""), b.get(job, ""))
                     if job == "@env" and path.endswith(("/license-bundle.yml", "/license-promote.yml")):
@@ -548,6 +548,9 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
                         add("license-offline", path + ":" + job)
                     if path.endswith("/nightly.yml"):
                         add("regression", path + ":" + job)
+                        if job in ("report", "license-audit"):
+                            # Сводный отчёт и license-audit контрактируются release-guard'ами.
+                            add("release", path + ":" + job)
                     if path.endswith("/release.yml") and license_policy:
                         add("license-offline", path + ":" + job)
                 else:
@@ -647,6 +650,8 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
             add("release", path)
         elif path.endswith('/README.md') and graph.owner(path) and path == graph.paths[graph.owner(path)] + '/README.md':
             add("fast", path)
+            if path.startswith("vendor/"):
+                add("vendor-notices", path)  # the notice check reads vendored package roots
         else:
             owner = graph.owner(path)
             if not owner:

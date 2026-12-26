@@ -6,7 +6,7 @@ from support import ROOT, p, RoutingCase
 
 class RoutingSanctions(RoutingCase):
     def test_targeted_mappings(self):
-        for job, expected in (("report", ["fast", "regression"]),
+        for job, expected in (("report", ["fast", "regression", "release"]),
                               ("vendor-extra", ["fast", "regression", "vendor-extra"]),
                               ("features", ["fast", "features", "regression"])):
             path = ".github/workflows/nightly.yml"
@@ -240,6 +240,7 @@ class RoutingSanctions(RoutingCase):
         caps = {'license_policy': True, 'real_tor_channel': False}
         with self.assertRaisesRegex(p.MappingError, 'missing mapping: путь: deny.toml'):
             self.route('deny.toml')
+        self.assertEqual(self.route('vendor/tor-dirclient/README.md')['segments'], ['fast', 'vendor-notices'])
         self.assertEqual(self.route('vendor/README.md', capabilities=caps)['segments'], ['fast'])
         self.assertEqual(self.route('vendor/PROVENANCE.md', capabilities=caps)['segments'], ['fast', 'vendor-notices'])
         with self.assertRaisesRegex(p.MappingError, 'missing mapping'):
@@ -272,6 +273,20 @@ class RoutingSanctions(RoutingCase):
                 with self.assertRaisesRegex(p.MappingError, job + ': expected success'):
                     p.validate_results(full, full_needs)
             full_needs[job]['result'] = 'success'
+
+    def test_nightly_license_audit_job_routing(self):
+        path = '.github/workflows/nightly.yml'
+        old = ('name: Night\njobs:\n  license-audit:\n'
+               '    run: cargo deny check advisories\n')
+        new = old.replace('deny check', 'deny --locked check')
+        for blobs in ({path: (old, new)},
+                      {path: (new, 'on:\n  schedule:\n    - cron: "0 3 * * *"\n' + new)}):
+            result = self.route(path, blobs=blobs, capabilities={'license_policy': True})
+            self.assertIn('release', result['segments'])
+        needs = {job: {'result': 'success' if any(s in result['segments'] for s in selections) else 'skipped'}
+                 for job, selections in p.RESULT_JOBS.items()}
+        needs['plan'] = {'result': 'success'}
+        p.validate_results(result, needs)
 
     def test_events(self):
         calls = []

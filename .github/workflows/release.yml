@@ -210,12 +210,23 @@ jobs:
         with:
           toolchain: stable
 
+      # Preflight: все read-only проверки publish.sh; пишет точный список
+      # файлов для attestation (published no-op -> subjects пуст).
+      - name: Preflight
+        id: preflight
+        env:
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/release/publish.sh --preflight
+
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        if: steps.preflight.outputs.subjects != ''
         with:
-          subject-path: artifacts/tor-socks5-*
+          subject-path: ${{ steps.preflight.outputs.subjects }}
           create-storage-record: false
 
       - name: Publish (draft -> release)
+        if: steps.preflight.outputs.subjects != ''
         env:
           ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
