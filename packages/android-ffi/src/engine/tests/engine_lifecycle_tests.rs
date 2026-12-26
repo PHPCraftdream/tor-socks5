@@ -559,14 +559,30 @@ fn current_generation_teardown_still_clears_shared_state() {
     let before = std::fs::read_to_string(&bridges_file).expect("read bridges file");
     assert!(!before.is_empty(), "active-bridges file must be non-empty");
 
+    // Hold the templock section across teardown: the new cleanup removes the
+    // active-bridges file outright instead of rewriting it through the
+    // temp+rename writer, so a busy templock no longer makes it report the
+    // section busy and leave the file behind.
+    let templock = bridges_file.with_file_name(format!(
+        "{}.templock",
+        bridges_file.file_name().unwrap().to_string_lossy()
+    ));
+    let holder = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&templock)
+        .expect("open templock");
+    persist_lock::file_lock::lock(&holder).expect("lock templock");
+
     // The live generation; the teardown below must recognise it as current.
     let gen = crate::current_engine_generation();
 
     super::clear_shared_state(gen, Some(cfg_path.as_path()));
-    let after = std::fs::read_to_string(&bridges_file).expect("read bridges file");
-    assert_eq!(
-        after, "",
-        "current-generation teardown must clear the active-bridges file"
+    drop(holder);
+    assert!(
+        !bridges_file.exists(),
+        "current-generation teardown must remove the active-bridges file"
     );
 
     super::publish_final_status(gen, EngineStatus::Off);
@@ -745,5 +761,140 @@ fn bridge_store_write_lock_path_guard_excludes_bounded_acquirers() {
         .expect("bounded acquire must succeed once the write lock is released");
     drop(reacquired);
 
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Regression: pruned-bridge handoff admission happens BEFORE the bridge
+/// store save, and acquiring the handoff lock is stop-aware. Old behaviour
+/// (record-then-save with the record's cancellation only logged) would push
+/// the mutated store through `save()` even while the handoff write was
+/// cancelled mid-contention, so the pruned bridges silently vanished from
+/// both the store and the queue. Deterministic: the test holds the handoff
+/// path lock, and the admission poll callback cancels the stop watch on the
+/// first contended attempt -- no threads, no wall-clock waits.
+#[test]
+fn cancelled_handoff_admission_leaves_store_unsaved() {
+    use super::bridges::persist_and_rank_probe_impl;
+    use super::handoff::{pruned_queue_path, take_pruned};
+    use super::{BridgeHealthContext, BridgeLine, BridgeStore, BridgesConfig};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "engine-handoff-admission-cancel-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir temp dir");
+    let cfg_path = dir.join("cfg.ktav");
+    let queue_path = pruned_queue_path(&cfg_path);
+
+    let failing: BridgeLine = "192.0.2.10:443 1111111111111111111111111111111111111111"
+        .parse()
+        .expect("bridge");
+    let healthy: BridgeLine = "192.0.2.11:443 2222222222222222222222222222222222222222"
+        .parse()
+        .expect("bridge");
+
+    // Seed the store so it exists and the upcoming round prunes `failing`
+    // (its first recorded failure, against max_fails=1).
+    let store_path = BridgeStore::resolve_path(cfg_path.as_path());
+    {
+        let mut store = BridgeStore::load(store_path.clone()).expect("load empty store");
+        store.note_probe_round(
+            std::slice::from_ref(&healthy),
+            &[(healthy.clone(), Duration::from_millis(10))],
+            time::OffsetDateTime::now_utc(),
+            Duration::from_secs(3600),
+            24,
+            5,
+        );
+        store.save().expect("seed store");
+    }
+    let saved_bytes = std::fs::read(&store_path).expect("seeded store bytes");
+
+    // Hold the pruned handoff path lock so admission must contend.
+    let held = persist_lock::PathLock::acquire_bounded(&queue_path, Duration::from_millis(50))
+        .expect("hold handoff lock");
+
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let ctx = BridgeHealthContext {
+        config_path: Some(cfg_path.clone()),
+        bridges_cfg: BridgesConfig {
+            max_fails: 1,
+            ..BridgesConfig::default()
+        },
+        resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: Some(stop_rx.clone()),
+    };
+    let mut round = bridge_probe::ProbeRound {
+        alive: vec![(healthy.clone(), Duration::from_millis(10))],
+        unmeasured: Vec::new(),
+    };
+    // Cancel deterministically on the first contended lock attempt.
+    persist_and_rank_probe_impl(
+        &[failing.clone(), healthy.clone()],
+        &mut round,
+        &ctx,
+        |attempt| {
+            if attempt == 1 {
+                stop_tx.send(true).expect("send stop");
+            }
+        },
+    );
+    assert!(
+        *stop_rx.borrow(),
+        "contention hook must have cancelled admission"
+    );
+
+    // The pruned batch must NOT have been published and, crucially, the
+    // mutated store (failing bridge already recorded) must NOT have been
+    // saved either -- the old implementation saved it here.
+    assert!(!queue_path.exists(), "cancelled admission must not publish");
+    assert_eq!(
+        std::fs::read(&store_path).expect("store unchanged"),
+        saved_bytes,
+        "cancelled admission must abort the store save too"
+    );
+    drop(held);
+    assert!(take_pruned(Some(cfg_path.as_path())).is_empty());
+    drop(stop_tx);
+
+    // Control: with the lock free and no stop, the same round admits,
+    // saves, publishes exactly once, and the queue drains exactly once.
+    let (live_tx, live_rx) = tokio::sync::watch::channel(false);
+    let ctx = BridgeHealthContext {
+        stop: Some(live_rx),
+        ..ctx
+    };
+    let mut round = bridge_probe::ProbeRound {
+        alive: vec![(healthy.clone(), Duration::from_millis(10))],
+        unmeasured: Vec::new(),
+    };
+    persist_and_rank_probe_impl(
+        &[failing.clone(), healthy.clone()],
+        &mut round,
+        &ctx,
+        |_| {},
+    );
+    let drained = take_pruned(Some(cfg_path.as_path()));
+    assert_eq!(
+        drained,
+        vec![failing.clone()],
+        "drain must yield the pruned bridge once"
+    );
+    assert!(
+        take_pruned(Some(cfg_path.as_path())).is_empty(),
+        "second drain must be empty"
+    );
+    let store = BridgeStore::load(store_path).expect("reload saved store");
+    assert_eq!(store.len(), 1, "only the healthy bridge must remain");
+    assert_eq!(
+        store.ok_count(&healthy),
+        2,
+        "healthy bridge must carry seed + control round"
+    );
+    drop(live_tx);
     let _ = std::fs::remove_dir_all(dir);
 }

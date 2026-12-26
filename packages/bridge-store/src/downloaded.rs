@@ -16,6 +16,12 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Downloaded origins, independent of health and retirement. Never prune from
 /// a config snapshot: readers can still hold an older list of bridge lines.
+///
+/// Lock order: the companion provenance lock (`<stem>.bridges.downloaded.lock`)
+/// is innermost — acquired here, after any caller-held config lock, never
+/// before one (no reverse path, so no cycle). The file is shared by every
+/// config resolving to the same stem, so all provenance mutation is keyed by
+/// the companion's own path, not the config path that produced it.
 pub struct DownloadedBridges(BTreeMap<BridgeIdentity, String>);
 
 impl DownloadedBridges {
@@ -60,15 +66,21 @@ impl DownloadedBridges {
     }
 
     /// Record candidates not already present in the caller's configured snapshot.
-    /// Blocking: call on an I/O worker before exposing the candidates. Callers
-    /// already holding the config lock must use [`Self::record_added`] instead.
+    /// Blocking: call on an I/O worker before exposing the candidates. The whole
+    /// read-modify-write runs under the companion's own path lock (one
+    /// acquisition, held from load through the durable write — never split).
     pub fn record_candidates(
         config: &Path,
         configured: &[BridgeLine],
         candidates: &[BridgeLine],
     ) -> Result<()> {
-        let lock = PathLock::acquire_bounded(config, CLI_LOCK_WAIT)
-            .context("locking config to record downloaded bridges")?;
+        let added = Self::added_lines(configured, candidates)?;
+        Self::publish(config, &added)
+    }
+
+    /// Lines from `candidates` whose identity is not already in `configured`
+    /// (or repeated within the batch). Pure; no filesystem or lock waits.
+    fn added_lines(configured: &[BridgeLine], candidates: &[BridgeLine]) -> Result<Vec<String>> {
         let mut known: HashSet<_> = configured.iter().map(bridge_identity).collect();
         let mut added = Vec::new();
         for candidate in candidates {
@@ -82,7 +94,7 @@ impl DownloadedBridges {
                 added.push(line);
             }
         }
-        Self::record_added(config, &lock, &added)
+        Ok(added)
     }
 
     fn split(&self, bridges: Vec<BridgeLine>) -> (Vec<BridgeLine>, Vec<BridgeLine>) {
@@ -111,10 +123,29 @@ impl DownloadedBridges {
         round
     }
 
-    /// Under the main config lock, publish only the newly appended lines
-    /// (exclude manual duplicates) BEFORE writing config. Keep the lock until
-    /// both writes finish. A failed config write leaves a conservative mark.
+    /// Under the main config lock (the caller's, kept for config/companion
+    /// ordering), publish the newly appended lines (exclude manual duplicates)
+    /// BEFORE the caller's config write. This method itself acquires the
+    /// companion's own path lock — the caller's `_lock` must be a config lock,
+    /// never the companion lock (a second acquisition would self-deadlock).
+    /// A failed config write leaves a conservative mark.
     pub fn record_added(config: &Path, _lock: &PathLock, added: &[String]) -> Result<()> {
+        Self::publish(config, added)
+    }
+
+    /// One provenance transaction on the companion file: the companion's own
+    /// path lock is held from the load through the durable write, so writers on
+    /// any config sharing this companion serialize completely.
+    fn publish(config: &Path, added: &[String]) -> Result<()> {
+        let path = Self::resolve_path(config);
+        let _lock = PathLock::acquire_bounded(&path, CLI_LOCK_WAIT)
+            .context("locking downloaded bridge origins to record")?;
+        Self::publish_locked(config, added)
+    }
+
+    /// Load-modify-write with the companion lock already held by the caller.
+    fn publish_locked(config: &Path, added: &[String]) -> Result<()> {
+        let path = Self::resolve_path(config);
         let mut origins = Self::load(config)?;
         if added.is_empty() {
             return Ok(());
@@ -123,7 +154,6 @@ impl DownloadedBridges {
             ensure!(!line.contains(['\r', '\n']), "multiline bridge origin");
             origins.0.insert(parse_identity(line)?, line.clone());
         }
-        let path = Self::resolve_path(config);
         let mut file = TempFileGuard::create(&path, SEQUENCE.fetch_add(1, Ordering::Relaxed))?;
         file.write_all(HEADER.as_bytes())?;
         for line in origins.0.values() {
@@ -219,6 +249,41 @@ mod tests {
             assert!(DownloadedBridges::record_candidates(&path, &[], std::slice::from_ref(&b)).is_err());
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
         }
+    }
+
+    /// `node.ktav` and `node.conf` share one companion file but hold different
+    /// config locks, so only the companion's own lock serializes their writers.
+    #[test]
+    fn concurrent_writers_sharing_a_companion_keep_both_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let configs = [dir.path().join("node.ktav"), dir.path().join("node.conf")];
+        let companion = DownloadedBridges::resolve_path(&configs[0]);
+        assert_eq!(DownloadedBridges::resolve_path(&configs[1]), companion);
+        let marks = [variant("first", "0.0.3"), variant("second", "0.0.3")];
+
+        let hold = PathLock::acquire_bounded(&companion, CLI_LOCK_WAIT).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writers: Vec<_> = configs
+            .iter()
+            .zip(&marks)
+            .map(|(config, mark)| {
+                let (config, line, tx) = (config.clone(), mark.to_string(), tx.clone());
+                std::thread::spawn(move || {
+                    let lock = PathLock::acquire_bounded(&config, CLI_LOCK_WAIT).unwrap();
+                    let result = DownloadedBridges::record_added(&config, &lock, &[line]);
+                    tx.send(result).unwrap();
+                })
+            })
+            .collect();
+        // A correct writer can never finish while the companion lock is held.
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(hold);
+        for writer in writers {
+            rx.recv().unwrap().unwrap();
+            writer.join().unwrap();
+        }
+        let loaded = DownloadedBridges::load(&configs[0]).unwrap();
+        assert!(marks.iter().all(|mark| loaded.contains(mark)));
     }
 
     #[test]
