@@ -18,7 +18,10 @@ contains:
 The package command uses the supplied vendor directory and does not fetch Cargo
 registry source. For only Rust 1.100.0 at the reviewed commit and the two reviewed
 musl targets, packaging additionally fetches the fixed, SHA-256-pinned musl
-evidence set described below. No extraction or execution of those downloads
+evidence set described below. Fetching tolerates transient network errors and
+HTTP 408/429/5xx responses with up to three total attempts per pinned musl URL
+(sleeping 1 then 2 seconds between retries); the downloaded bytes are unchanged,
+and any persistent error fails closed. No extraction or execution of those downloads
 occurs; non-musl targets do not gain source downloads or version pins. Plain
 publisher `verify` does not refetch reviewed musl evidence; it validates those
 packaged files against independent hardcoded SHA-256 pins. Separately, `verify`

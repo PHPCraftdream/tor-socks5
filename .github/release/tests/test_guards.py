@@ -19,6 +19,8 @@ NIGHTLY = ".github/workflows/nightly.yml"
 RELEASE = ".github/workflows/release.yml"
 CI = ".github/workflows/ci.yml"
 MANIFEST = "apps/socks5-proxy/Cargo.toml"
+GUARD_CMD = "python3 -I .github/release/tests/test_guards.py"
+PLANNER = "scripts/testing/ci_planner.py"
 
 
 def read(path):
@@ -138,6 +140,9 @@ GLOB_ACTIONS = ".github/actions/**/action.y*ml"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)", re.M)
 PINNED_SHA = re.compile(r"@[0-9a-f]{40}(?=\s|$)")
+JOB_RE = re.compile(r"^  ([A-Za-z][\w-]*):\s*$", re.M)
+STEP_RE = re.compile(r"^      - ", re.M)
+DISABLED_IF = re.compile(r"^\s+if:\s*(?:false|'false'|\"false\")\s*$", re.M)
 
 
 def unpinned_uses_text(text, origin="<mutated>"):
@@ -163,13 +168,50 @@ def unpinned_uses():
     return bad
 
 
-def validate_step_manifest(workflow_text):
-    """The release validate step must hash the socks5-proxy manifest.
+def job_block(workflow_text, job_name):
+    """Text of one top-level job (two-space indent), exclusive of the next job."""
+    m = re.search(rf"^  {re.escape(job_name)}:\s*$", workflow_text, re.M)
+    if not m:
+        return None
+    nxt = JOB_RE.search(workflow_text, m.end())
+    end = nxt.start() if nxt else len(workflow_text)
+    return workflow_text[m.start():end]
 
+
+def steps_of(job_text):
+    """Split a job body into its step texts (six-space '- ' list items)."""
+    starts = [m.start() for m in STEP_RE.finditer(job_text)]
+    starts.append(len(job_text))
+    return [job_text[a:b] for a, b in zip(starts, starts[1:])]
+
+
+def uncommented(step_text, needle):
+    """Uncommented lines of a step containing `needle` (comment runs rejected)."""
+    return [l for l in step_text.splitlines()
+            if needle in l and not l.lstrip().startswith("#")]
+
+
+def step_index(steps, predicate, what, testcase):
+    found = [i for i, s in enumerate(steps) if predicate(s)]
+    testcase.assertEqual(1, len(found), f"expected exactly one {what} step")
+    return found[0]
+
+
+def assert_enabled(testcase, step, what):
+    testcase.assertFalse(DISABLED_IF.search(step), f"{what} step must not be disabled")
+
+
+def validate_step_manifest(workflow_text):
+    """The validate-job step must hash the socks5-proxy manifest.
+
+    Scoped to the `validate` job so mutations elsewhere cannot satisfy it.
     Returns the manifest path from the validate-tag.sh invocation, or None.
     """
+    job = job_block(workflow_text, "validate")
+    if job is None:
+        return None
     m = re.search(
-        r"validate-tag\.sh\s+\"\$\{?GH_REF_NAME\}?\"\s+(\S+)", workflow_text
+        r"validate-tag\.sh\s+\"\$\{?GH_REF_NAME\}?\"\s+(\S+)", job
     )
     return m.group(1) if m else None
 
@@ -177,41 +219,122 @@ def validate_step_manifest(workflow_text):
 class WorkflowGuardsMixin:
     """Shared positive assertions; negatives reuse them under assertRaises."""
 
-    def assert_tag_overrides(self, text):
-        """The plan step must force EVENT=workflow_dispatch and
-        MODE=sprint-full on tag pushes (env lines, one occurrence each)."""
-        def env_line(name, expr):
-            lines = [l for l in text.splitlines() if expr in l]
+    def assert_plan_step_wiring(self, ci_text):
+        """Tag env overrides and the actual planner run must live in the SAME
+        `id: plan` step of the plan job, enabled, with the planner invoked
+        forwarding --event "$EVENT" and --mode "$MODE"."""
+        plan_job = job_block(ci_text, "plan")
+        self.assertIsNotNone(plan_job, "ci.yml must have a plan job")
+        steps = steps_of(plan_job)
+        idx = step_index(steps, lambda s: "id: plan" in s,
+                         "id: plan", self)
+        step = steps[idx]
+        assert_enabled(self, step, "plan")
+
+        for name, expr in (("EVENT", TAG_EVENT_EXPR), ("MODE", TAG_MODE_EXPR)):
+            lines = [l for l in step.splitlines() if expr in l]
             self.assertEqual(1, len(lines), f"expected one {name} line with: {expr}")
             self.assertTrue(lines[0].lstrip().startswith(f"{name}:"),
                             f"{name} must be an env entry: {lines[0]}")
-            return lines[0]
 
-        env_line("EVENT", TAG_EVENT_EXPR)
-        env_line("MODE", TAG_MODE_EXPR)
+        cmds = uncommented(step, PLANNER)
+        self.assertEqual(1, len(cmds),
+                         "exactly one uncommented ci_planner.py invocation required")
+        line = cmds[0]
+        code, _, comment = line.partition(" #")
+        self.assertNotIn("echo", code, "planner command must be executed, not echoed")
+        self.assertRegex(code, r"^\s*python3? -I ",
+                         "planner command must be an anchored python -I invocation")
+        self.assertNotIn(PLANNER, comment, "inline # must not hide the planner command")
+        for flag, forwarded in (("--event", '"$EVENT"'), ("--mode", '"$MODE"')):
+            hits = re.findall(re.escape(flag) + r"\s+(\S+)", code)
+            self.assertEqual(1, len(hits),
+                             f"planner command must pass {flag} exactly once, got: {hits}")
+            self.assertEqual(forwarded, hits[0],
+                             f"{flag} must forward the {forwarded} variable, got: "
+                             f"{hits[0] if hits else None}")
+            self.assertNotIn(flag, comment,
+                             "inline # must not hide planner arguments")
+
+    def assert_guard_suite_in_plan_job(self, ci_text):
+        """The guard suite must run unconditionally inside the plan job —
+        never in a plan-gated job and never under a skipping `if:`."""
+        plan_job = job_block(ci_text, "plan")
+        self.assertIsNotNone(plan_job, "ci.yml must have a plan job")
+        steps = steps_of(plan_job)
+        hits = [i for i, s in enumerate(steps)
+                if uncommented(s, GUARD_CMD)]
+        self.assertEqual(1, len(hits),
+                         f"expected exactly one {GUARD_CMD} step in the plan job")
+        assert_enabled(self, steps[hits[0]], "guard suite")
+        gated = [j for j in job_names(ci_text) if j != "plan"
+                 for s in steps_of(job_block(ci_text, j) or "")
+                 if uncommented(s, GUARD_CMD)]
+        self.assertEqual([], gated,
+                         f"guard suite must not run in gated jobs: {gated}")
 
     def assert_validate_step_manifest(self, text):
         self.assertEqual(MANIFEST, validate_step_manifest(text))
 
-    def assert_attest_order(self, text):
-        """Preflight first, attest consumes its subjects output, final publish last.
+    def assert_release_chain(self, release_text):
+        """Scoped to the release job: enabled preflight (id + --preflight run),
+        enabled actions/attest@40hex consuming preflight subjects (if: and
+        subject-path in the SAME step), then the final publish."""
+        job = job_block(release_text, "release")
+        self.assertIsNotNone(job, "release.yml must have a release job")
+        steps = steps_of(job)
 
-        The final publish is located via rindex and must not be the preflight
-        invocation (which shares the publish.sh prefix).
-        """
-        def locate(needle):
-            try:
-                return text.index(needle)
-            except ValueError:
-                self.fail(f"missing required fragment: {needle!r}")
+        pub_steps = [i for i, s in enumerate(steps)
+                     if uncommented(s, "bash .github/release/publish.sh")]
+        self.assertEqual(2, len(pub_steps),
+                         "release job must have exactly preflight + final publish")
 
-        preflight = locate("bash .github/release/publish.sh --preflight")
-        subjects = locate("subject-path: ${{ steps.preflight.outputs.subjects }}")
-        final = text.rindex("bash .github/release/publish.sh")
-        self.assertLess(preflight, subjects, "preflight must precede attest subject-path")
-        self.assertLess(subjects, final, "attest must precede the final publish")
-        self.assertNotIn("--preflight", text[final:],
-                         "rindex must land on the final publish, not the preflight")
+        pre_i = pub_steps[0]
+        pre = steps[pre_i]
+        assert_enabled(self, pre, "preflight")
+        self.assertIn("id: preflight", pre, "preflight step must carry id: preflight")
+        pre_run = uncommented(pre, "bash .github/release/publish.sh --preflight")
+        self.assertEqual(1, len(pre_run),
+                         "preflight run must invoke publish.sh --preflight")
+
+        att_i = step_index(
+            steps,
+            lambda s: any(re.match(r"^\s*-\s+uses:\s*actions/attest@[0-9a-f]{40}"
+                                   r"(?:\s+#.*)?$", l)
+                          for l in s.splitlines()),
+            "active '- uses: actions/attest@40hex' line", self)
+        att = steps[att_i]
+        assert_enabled(self, att, "attest")
+        att_uses = [l for l in att.splitlines()
+                    if re.match(r"^\s*-\s+uses:\s*actions/attest@[0-9a-f]{40}"
+                                r"(?:\s+#.*)?$", l)]
+        self.assertEqual(1, len(att_uses),
+                         "attest step must carry exactly one active uses: line")
+        att_if = [l for l in att.splitlines()
+                  if re.match(r"^\s*if: steps\.preflight\.outputs\.subjects != ''"
+                              r"(?:\s+#.*)?$", l)]
+        self.assertEqual(1, len(att_if),
+                         "attest must carry the exact active subjects conditional "
+                         "(no appended && false / comment)")
+        att_path = [l for l in att.splitlines()
+                    if re.match(r"^\s*subject-path: "
+                                r"\$\{\{ steps\.preflight\.outputs\.subjects \}\}"
+                                r"(?:\s+#.*)?$", l)]
+        self.assertEqual(1, len(att_path),
+                         "attest subject-path must consume preflight subjects "
+                         "on an exact active line")
+
+        final = steps[pub_steps[1]]
+        assert_enabled(self, final, "final publish")
+        final_run = uncommented(final, "bash .github/release/publish.sh")
+        self.assertTrue(all("--preflight" not in l for l in final_run),
+                        "final publish must not be the preflight invocation")
+        self.assertLess(pre_i, att_i, "preflight must precede attest")
+        self.assertLess(att_i, pub_steps[1], "attest must precede the final publish")
+
+
+def job_names(workflow_text):
+    return JOB_RE.findall(workflow_text)
 
 
 TAG_EVENT_EXPR = "github.ref_type == 'tag' && 'workflow_dispatch'"
@@ -227,14 +350,20 @@ class WorkflowWiringTests(WorkflowGuardsMixin, unittest.TestCase):
         self.assertLess(rel.index("needs: [validate, full-ci]"),
                         rel.index("cargo build --locked --release"))
 
-    def test_attest_preflight_subjects_then_publish(self):
-        self.assert_attest_order(self.read(RELEASE))
+    def test_release_chain_preflight_attest_publish(self):
+        self.assert_release_chain(self.read(RELEASE))
+
+    def test_plan_step_wiring_tag_env_and_planner_args(self):
+        self.assert_plan_step_wiring(self.read(CI))
+
+    def test_guard_suite_runs_in_unconditional_plan_job(self):
+        self.assert_guard_suite_in_plan_job(self.read(CI))
 
     def test_nightly_advisories_locked(self):
         self.assertRegex(self.read(NIGHTLY), r"cargo deny --locked .* check advisories")
 
     def test_ci_wires_guard_suite(self):
-        self.assertIn("python3 -I .github/release/tests/test_guards.py", self.read(CI))
+        self.assertIn(GUARD_CMD, self.read(CI))
 
 
 class WorkflowMutationTests(WorkflowGuardsMixin, unittest.TestCase):
@@ -285,14 +414,14 @@ class WorkflowMutationTests(WorkflowGuardsMixin, unittest.TestCase):
         self.assertNotEqual("./.github/workflows/ci.yml", m.group(1))
 
     def test_tag_push_selects_sprint_full_mode(self):
-        self.assert_tag_overrides(self.read(CI))
+        self.assert_plan_step_wiring(self.read(CI))
 
     def test_mode_mutation_is_caught(self):
         ci = self.read(CI)
         mutated = ci.replace(TAG_MODE_EXPR,
                              "github.ref_type == 'tag' && inputs.mode", 1)
         with self.assertRaises(AssertionError):
-            self.assert_tag_overrides(mutated)
+            self.assert_plan_step_wiring(mutated)
 
     def test_event_mutation_is_caught(self):
         # The planner-relevant EVENT must stay forced to workflow_dispatch
@@ -300,7 +429,93 @@ class WorkflowMutationTests(WorkflowGuardsMixin, unittest.TestCase):
         ci = self.read(CI)
         mutated = ci.replace(TAG_EVENT_EXPR, "github.event_name", 1)
         with self.assertRaises(AssertionError):
-            self.assert_tag_overrides(mutated)
+            self.assert_plan_step_wiring(mutated)
+
+    def test_missing_mode_flag_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace(' --mode "$MODE"', "", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_missing_event_flag_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace(' --event "$EVENT"', "", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_hardcoded_mode_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace('--mode "$MODE"', "--mode affected", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_hardcoded_event_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace('--event "$EVENT"', "--event workflow_dispatch", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_commented_out_planner_run_is_caught(self):
+        ci = self.read(CI)
+        i = ci.index(PLANNER)
+        line_start = ci.rindex("\n", 0, i) + 1
+        mutated = ci[:line_start] + "# " + ci[line_start:]
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_echoed_planner_run_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace("python -I " + PLANNER,
+                             "echo python -I " + PLANNER, 1)
+        self.assertNotEqual(ci, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_inline_comment_hiding_mode_arg_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace('--mode "$MODE" > plan.json',
+                             '# --mode "$MODE" > plan.json', 1)
+        self.assertNotEqual(ci, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_duplicate_mode_flag_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace('--mode "$MODE"', '--mode "$MODE" --mode affected', 1)
+        self.assertNotEqual(ci, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_duplicate_event_flag_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace('--event "$EVENT"',
+                             '--event "$EVENT" --event workflow_dispatch', 1)
+        self.assertNotEqual(ci, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_disabled_plan_step_is_caught(self):
+        ci = self.read(CI)
+        mutated = ci.replace("      - id: plan\n",
+                             "      - id: plan\n        if: false\n", 1)
+        self.assertNotEqual(ci, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_plan_step_wiring(mutated)
+
+    def test_guard_suite_moved_out_of_plan_job_is_caught(self):
+        ci = self.read(CI)
+        plan = job_block(ci, "plan")
+        guard_step = next(s for s in steps_of(plan) if uncommented(s, GUARD_CMD))
+        without = ci.replace(guard_step, "", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_guard_suite_in_plan_job(without)
+        # Re-added under a disabling condition: still caught.
+        disabled = ci.replace(guard_step,
+                              guard_step.replace("shell: bash",
+                                                 "if: false\n        shell: bash", 1), 1)
+        self.assertNotEqual(ci, disabled)
+        with self.assertRaises(AssertionError):
+            self.assert_guard_suite_in_plan_job(disabled)
 
     def test_validate_step_hashes_socks5_proxy_manifest(self):
         self.assert_validate_step_manifest(self.read(RELEASE))
@@ -319,26 +534,119 @@ class WorkflowMutationTests(WorkflowGuardsMixin, unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assert_validate_step_manifest(mutated)
 
+    def test_attest_removed_is_caught(self):
+        rel = self.read(RELEASE)
+        att = next(s for s in steps_of(job_block(rel, "release"))
+                   if re.search(r"uses:\s*actions/attest@", s))
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(rel.replace(att, "", 1))
+
+    def test_attest_replaced_with_other_action_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace("uses: actions/attest@",
+                              "uses: actions/attest-build-provenance@", 1)
+        self.assertNotEqual(rel, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_attest_unpinned_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = re.sub(r"actions/attest@[0-9a-f]{40}",
+                         "actions/attest@v4", rel, count=1)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_attest_disabled_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace(
+            "        if: steps.preflight.outputs.subjects != ''\n"
+            "        with:\n"
+            "          subject-path:",
+            "        if: false\n"
+            "        with:\n"
+            "          subject-path:", 1)
+        self.assertNotEqual(rel, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_attest_wrong_if_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace(
+            "if: steps.preflight.outputs.subjects != ''",
+            "if: steps.preflight.outputs.subjects == ''", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
     def test_attest_wildcard_subject_path_bypass_is_caught(self):
         # Attesting the artifact wildcard directly (no preflight subjects)
-        # must fail the ordering guard.
+        # must fail the chain guard.
         rel = self.read(RELEASE)
         mutated = rel.replace(
             "subject-path: ${{ steps.preflight.outputs.subjects }}",
             "subject-path: artifacts/tor-socks5-*", 1)
         with self.assertRaises(AssertionError):
-            self.assert_attest_order(mutated)
+            self.assert_release_chain(mutated)
+
+    def test_commented_attest_action_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace("- uses: actions/attest@",
+                              "# - uses: actions/attest@", 1)
+        self.assertNotEqual(rel, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_attest_if_appended_and_false_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace(
+            "if: steps.preflight.outputs.subjects != ''",
+            "if: steps.preflight.outputs.subjects != '' && false", 1)
+        self.assertNotEqual(rel, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_attest_subject_path_commented_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace(
+            "          subject-path: ${{ steps.preflight.outputs.subjects }}",
+            "          # subject-path: ${{ steps.preflight.outputs.subjects }}", 1)
+        self.assertNotEqual(rel, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
 
     def test_attest_order_swap_is_caught(self):
         rel = self.read(RELEASE)
-        preflight_line = "bash .github/release/publish.sh --preflight"
-        i = rel.index(preflight_line)
-        # Move the preflight invocation after the final publish.
-        mutated = rel.replace(preflight_line + "\n", "", 1)
-        mutated = mutated.rstrip("\n") + "\n          " + preflight_line + "\n"
-        self.assertGreater(mutated.index(preflight_line), i)
+        job = job_block(rel, "release")
+        steps = steps_of(job)
+        pre = next(s for s in steps if "id: preflight" in s)
+        att = next(s for s in steps
+                   if re.search(r"^\s*-\s+uses:\s*actions/attest@", s, re.M))
+        pos_pre, pos_att = rel.index(pre), rel.index(att)
+        self.assertLess(pos_pre, pos_att)
+        mutated = (rel[:pos_pre] + att + rel[pos_pre + len(pre):pos_att]
+                   + pre + rel[pos_att + len(att):])
         with self.assertRaises(AssertionError):
-            self.assert_attest_order(mutated)
+            self.assert_release_chain(mutated)
+
+    def test_preflight_broken_cli_args_are_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace("--preflight", "--pre-flight", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_preflight_removed_flag_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace("publish.sh --preflight", "publish.sh", 1)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
+
+    def test_preflight_disabled_is_caught(self):
+        rel = self.read(RELEASE)
+        mutated = rel.replace(
+            "      - name: Preflight\n        id: preflight\n",
+            "      - name: Preflight\n        id: preflight\n        if: false\n", 1)
+        self.assertNotEqual(rel, mutated)
+        with self.assertRaises(AssertionError):
+            self.assert_release_chain(mutated)
 
 
 if __name__ == "__main__":
