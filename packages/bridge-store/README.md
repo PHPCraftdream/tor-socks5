@@ -31,10 +31,13 @@ the config snapshot. Absence means no marks (legacy/manual); the configured
 lines cannot reconstruct them. An unreadable or malformed file fails closed
 for probing and recording.
 
-Use `record_added` under the config lock before promotion or `record_candidates`
-before handoff. Marks persist after removal or a failed handoff, so the same
-canonical identity still gets public-only probes if re-added. This policy does
-not constrain independent transport lookups.
+Use `record_added` under the caller's config lock before promotion or
+`record_candidates` before handoff. Both take the companion's own path lock
+(`<stem>.bridges.downloaded.lock`, innermost, after any config lock) for the
+whole load-modify-write, so writers on different configs sharing the same stem
+serialize on the shared file. Marks persist after removal or a failed handoff,
+so the same canonical identity still gets public-only probes if re-added. This
+policy does not constrain independent transport lookups.
 
 ## Usage
 
