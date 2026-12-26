@@ -42,6 +42,12 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   derived from actual UDP/TCP socket options) unless explicitly overridden.
   `onion` and its descendants return local NXDOMAIN before overrides, cache or
   statistics. No new onion questions are recorded; existing history is not purged.
+  `dns_server.history_enabled` and `dns_server.prefetch_enabled` default to `true`;
+  disabling history bypasses history-file access and collection and also disables
+  prefetch, without purging existing history. Disabling prefetch alone keeps
+  collection and statistics maintenance/publication but stops background refresh
+  exchanges. Neither setting disables foreground DNS resolution or the answer
+  cache, which may still store names and packets.
   Bounded HTTP/1.1 reuse requires the same live Tor client identity and DoH
   provider; the provider can link queries on a shared connection.
   The indexed cache keeps the same limits. Up to 16 additional foreground UDP/TCP
@@ -49,19 +55,20 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   receive SERVFAIL. Local/cache answers bypass the shared
   64-miss admission cap; TCP has a separate 64-connection cap. System resolver
   callers wait for bounded capacity within the query budget; overload and the
-  absolute 30-second miss deadline produce SERVFAIL. DNS serves while the
+  absolute 30-second miss deadline produce SERVFAIL. When history is enabled, DNS serves while the
   separate, payload-free statistics store opens, without accounting or prefetch;
   early queries are not replayed. After forced cancellation, a same-path reopen
   in the same process waits for the previous writer. Query statistics publish
   popular names and retain observed types/classes. Batches flush at 256 events
   or 4 seconds after the first event, whichever comes first; an explicit Refresh
   or shutdown flushes pending events immediately without waiting for the batch
-  deadline. Prefetch runs at startup and after two-hour popularity scans, uses
+  deadline. When enabled, prefetch runs at startup and after two-hour popularity scans, uses
   existing routes with foreground headroom, and never counts itself. Refresh
   skips entries with more than 60 seconds of TTL left. Between scans, serial
   TTL-based revisits track up to 4,096 targets, at least 60 seconds apart per
-  target. No stale answers are served. No new settings are required.
-  Statistics are sensitive local browsing metadata; protect the cache directory.
+  target. No stale answers are served. The history and prefetch settings are
+  documented in the DNS guide and shipped example. Statistics are sensitive
+  local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Android embedding** — a JNI FFI crate (`packages/android-ffi`) exposes
   `nativeStart` / `nativeStop` / `nativeGetStatus` for Java/Kotlin apps; see
@@ -592,7 +599,11 @@ dns.system_fallback: false
 ## DNS queries; each is answered via public DoH providers with every
 ## exchange tunnelled through Tor. Requires the Tor egress (a startup
 ## error when upstream.* is enabled). The TTL cache lands in a
-## .dns-cache file next to this config. Details: tor-socks5 help
+## .dns-cache file next to this config. History and prefetch
+## default on; see docs/guide/dns-server.md for the trade-offs.
+dns_server.history_enabled: true
+dns_server.prefetch_enabled: true
+## Details: tor-socks5 help
 ## dns-server.
 dns_server.enabled: false
 ## Bind addresses; one atomic UDP+TCP pair per successful address.

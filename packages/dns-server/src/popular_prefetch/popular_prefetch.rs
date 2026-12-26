@@ -97,7 +97,15 @@ where
     Refresh: FnMut(Query) -> Exchange + Send,
     Exchange: Future<Output = Option<ResolvedAnswer>> + Send,
 {
-    schedule(statistics, refresh, shutdown).await
+    schedule(statistics, refresh, shutdown, true).await
+}
+
+/// Run statistics maintenance/publication without evaluating network refreshes.
+pub(crate) async fn maintain(
+    statistics: &mut StatisticsWorker,
+    shutdown: CancellationToken,
+) -> Result<()> {
+    schedule(statistics, |_| std::future::ready(None), shutdown, false).await
 }
 
 // Only questions survive paging. The slot breaks deadline ties in snapshot order.
@@ -223,6 +231,7 @@ async fn schedule<M, Refresh, Exchange>(
     maintenance: &mut M,
     refresh: Refresh,
     shutdown: CancellationToken,
+    prefetch_enabled: bool,
 ) -> Result<()>
 where
     M: Maintenance,
@@ -298,15 +307,13 @@ where
             }
         };
         match snapshot {
-            Ok(snapshot) => {
+            Ok(snapshot) if prefetch_enabled => {
                 if let Some((refresh, plan)) = idle.take() {
                     active_boundary = boundary;
                     active = Some(Box::pin(cycle(snapshot, refresh, plan, boundary)));
                 }
-                // Otherwise publication drops here: active snapshot + this
-                // temporary snapshot are at most two leases. No current-list
-                // lease survives into the third refresh, no pending cycle.
             }
+            Ok(_) => {}
             Err(_) => {
                 tracing::warn!("DNS popular list maintenance failed; retry next maintenance tick")
             }

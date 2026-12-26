@@ -711,6 +711,8 @@ fn from_file_spares_malformed_temp_names() {
 fn dns_server_defaults_to_disabled_on_loopback_15353() {
     let cfg = DnsServerConfig::default();
     assert!(!cfg.enabled);
+    assert!(cfg.history_enabled);
+    assert!(cfg.prefetch_enabled);
     assert_eq!(cfg.listen, vec!["127.0.0.1:15353"]);
     assert!(!cfg.disable_builtin_providers);
     assert!(cfg.custom_doh_providers.is_empty());
@@ -958,3 +960,5 @@ fn dns_server_override_requires_explicit_resolver() {
 
 #[path = "tests/client_access.rs"]
 mod client_access;
+#[path = "tests/dns_options.rs"]
+mod dns_options;

@@ -29,10 +29,12 @@ type OwnedListeners = (
 /// ordering implementation. Neither the tunnel factory nor these closures need Sync.
 /// cancel-safe: NO — forced drop cannot await statistics or cache publication;
 /// explicit cancellation stops networking, joins prefetch, then awaits the drain.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_owned_lifecycle<T, F, Drain, Drained, Stopped, Make, Save>(
     listeners: OwnedListeners,
     ctx: QueryCtx<T>,
-    opening: impl Future<Output = Result<(QueryStatistics, StatisticsWorker)>>,
+    opening: impl Future<Output = Result<Option<(QueryStatistics, StatisticsWorker)>>>,
+    prefetch_enabled: bool,
     shutdown: CancellationToken,
     drain: Drain,
     networking_stopped: Stopped,
@@ -84,16 +86,21 @@ where
                     drop(refresh_ctx);
                     drop(pool);
                     networking_stopped();
-                    let worker = opening.await.ok().map(|(_, worker)| worker);
+                    let worker = opening
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|(_, worker)| worker);
                     if let Err(error) = drain(worker).await {
                         warn!(%error, "DNS statistics cleanup failed");
                     }
                     return result;
                 }
-                Ok(Ok((handle, worker))) => {
+                Ok(Ok(Some((handle, worker)))) => {
                     let _ = refresh_ctx.statistics.set(handle);
                     Some(worker)
                 }
+                Ok(Ok(None)) => None,
                 Ok(Err(error)) => {
                     warn!(%error, "DNS query accounting degraded: statistics unavailable; prefetch disabled");
                     None
@@ -106,14 +113,23 @@ where
                         return Ok(());
                     }
                     if let Some(worker) = worker.as_mut() {
-                        crate::popular_prefetch::run(
-                            worker,
-                            move |question| {
-                                refresh_question(refresh_ctx.clone(), question, refresh_backend.clone())
-                            },
-                            stop_prefetch.clone(),
-                        )
-                        .await
+                        if prefetch_enabled {
+                            crate::popular_prefetch::run(
+                                worker,
+                                move |question| {
+                                    refresh_question(
+                                        refresh_ctx.clone(),
+                                        question,
+                                        refresh_backend.clone(),
+                                    )
+                                },
+                                stop_prefetch.clone(),
+                            )
+                            .await
+                        } else {
+                            crate::popular_prefetch::maintain(worker, stop_prefetch.clone())
+                                .await
+                        }
                     } else {
                         std::future::pending::<Result<()>>().await
                     }
