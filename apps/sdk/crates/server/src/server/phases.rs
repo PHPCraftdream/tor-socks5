@@ -293,8 +293,10 @@ mod auth_exposure_tests {
 
     #[test]
     fn auth_exposure_guard_requires_registry_for_non_loopback_listener() {
-        let mut cfg = Config::default();
-        cfg.listen = vec!["127.0.0.1:1080".into()];
+        let mut cfg = Config {
+            listen: vec!["127.0.0.1:1080".into()],
+            ..Default::default()
+        };
         assert!(validate_auth_exposure(&cfg, true, true).is_ok());
         cfg.listen = vec!["0.0.0.0:1080".into()];
         assert!(validate_auth_exposure(&cfg, true, true).is_err());
