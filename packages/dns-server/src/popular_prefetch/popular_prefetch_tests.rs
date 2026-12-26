@@ -19,6 +19,7 @@ enum Event {
 #[derive(Default)]
 struct State {
     events: VecDeque<Event>,
+    questions: Vec<Query>,
     live: BTreeSet<usize>,
     dropped_io: usize,
     active_io: usize,
@@ -93,11 +94,11 @@ impl Snapshot for FakeSnapshot {
 struct FakeMaintenance {
     state: Shared,
     generation: usize,
-    questions: Vec<Query>,
     fail_refresh: BTreeSet<usize>,
     fail_page: BTreeSet<usize>,
     page_gate: Option<CancellationToken>,
     refresh_gate: Option<CancellationToken>,
+    refresh_gate_from: usize,
 }
 impl Maintenance for FakeMaintenance {
     type Snapshot = FakeSnapshot;
@@ -110,11 +111,16 @@ impl Maintenance for FakeMaintenance {
             .events
             .push_back(Event::Maintenance(generation));
         if let Some(gate) = &self.refresh_gate {
-            gate.cancelled().await;
+            if self.generation >= self.refresh_gate_from {
+                gate.cancelled().await;
+            }
         }
         if self.fail_refresh.contains(&generation) {
             anyhow::bail!("injected store failure");
         }
+        // Questions are captured per generation at refresh time, after any
+        // gate, so a test can grow the list between generations.
+        let questions = self.state.lock().unwrap().questions.clone();
         let mut state = self.state.lock().unwrap();
         assert!(
             state.live.len() < 2,
@@ -124,7 +130,7 @@ impl Maintenance for FakeMaintenance {
         drop(state);
         Ok(FakeSnapshot {
             generation,
-            questions: self.questions.clone(),
+            questions,
             state: self.state.clone(),
             page_gate: self.page_gate.clone(),
             page_error: self.fail_page.contains(&generation),
@@ -143,14 +149,15 @@ fn questions(n: usize) -> Vec<Query> {
         .collect()
 }
 fn maintenance(state: &Shared, n: usize) -> FakeMaintenance {
+    state.lock().unwrap().questions = questions(n);
     FakeMaintenance {
         state: state.clone(),
         generation: 0,
-        questions: questions(n),
         fail_refresh: BTreeSet::new(),
         fail_page: BTreeSet::new(),
         page_gate: None,
         refresh_gate: None,
+        refresh_gate_from: 1,
     }
 }
 
@@ -227,7 +234,7 @@ fn answer_with_ttl(seconds: u64) -> Option<ResolvedAnswer> {
 async fn revisits_use_remaining_ttl_release_snapshot_and_skip_onion() {
     let state = Shared::default();
     let mut store = maintenance(&state, 1);
-    store.questions.push(Query::query(
+    state.lock().unwrap().questions.push(Query::query(
         Name::from_ascii("hidden.OnIoN.").unwrap(),
         RecordType::A,
     ));
@@ -652,6 +659,124 @@ async fn maintenance_only_publishes_without_page_or_refresh_io() {
 
 // Catches constructing/polling startup maintenance after already-cancelled
 // shutdown, including synchronous closure invocation before a select guard.
+// Counterfactual for the completion-to-next-attempt floor. A cycle stalls on
+// its first page across a maintenance boundary, so its primary attempts (a
+// failed lookup and a zero-TTL answer) complete just after the boundary; the
+// next scan starts seconds later when that cycle ends and the gated gen-2
+// publication completes. Before cooldowns were recorded on every attempt —
+// not only on late due-branch revisits — that scan re-exchanged
+// target-0000/0001 within the same second. With the floor, only the unrelated
+// target-0002 stays immediately eligible, and the protected targets run
+// exactly 60 seconds after completion through the production schedule.
+#[tokio::test(start_paused = true)]
+async fn late_failed_or_zero_ttl_attempts_wait_sixty_seconds_for_next_scan() {
+    let state = Shared::default();
+    let mut store = maintenance(&state, 2);
+    let page_gate = CancellationToken::new();
+    let refresh_gate = CancellationToken::new();
+    store.page_gate = Some(page_gate.clone());
+    store.refresh_gate = Some(refresh_gate.clone());
+    store.refresh_gate_from = 2;
+    let mut answers: VecDeque<Option<u64>> =
+        [None, Some(0), Some(100), None, None].into_iter().collect();
+    let shared = state.clone();
+    let refresh = move |q: Query| {
+        let shared = shared.clone();
+        let ttl = answers.pop_front().unwrap();
+        async move {
+            let _guard = IoGuard::new(&shared);
+            shared
+                .lock()
+                .unwrap()
+                .events
+                .push_back(Event::Lookup(q.name().to_ascii()));
+            ttl.and_then(answer_with_ttl)
+        }
+    };
+    let token = CancellationToken::new();
+    let mut run = std::pin::pin!(schedule(&mut store, refresh, token.clone(), true));
+    let lookup = |i: usize| Event::Lookup(format!("target-{i:04}.example."));
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(1));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 0));
+    // Cycle 1 stalls on its first page; the boundary passes underneath.
+    tokio::time::advance(Duration::from_secs(7201)).await;
+    assert_eq!(event(run.as_mut(), &state), Event::Maintenance(2));
+    page_gate.cancel();
+    assert_eq!(event(run.as_mut(), &state), lookup(0)); // failed exchange
+    assert_eq!(event(run.as_mut(), &state), lookup(1)); // zero-TTL exchange
+    assert_eq!(event(run.as_mut(), &state), Event::Page(1, 2));
+    settle(run.as_mut(), &state);
+    // Grow the population only for generation 2, then release its gated
+    // publication so its scan begins immediately after cycle 1 ends.
+    state.lock().unwrap().questions.push(Query::query(
+        Name::from_ascii("target-0002.example.").unwrap(),
+        RecordType::A,
+    ));
+    refresh_gate.cancel();
+    assert_eq!(event(run.as_mut(), &state), Event::Page(2, 0));
+    // Floor: no premature re-exchange of target-0000/0001; the unrelated
+    // target remains eligible without waiting.
+    assert_eq!(event(run.as_mut(), &state), lookup(2));
+    assert_eq!(event(run.as_mut(), &state), Event::Page(2, 3));
+    settle(run.as_mut(), &state);
+    // The protected attempts run at exactly completion + 60 seconds.
+    tokio::time::advance(Duration::from_secs(59)).await;
+    settle(run.as_mut(), &state);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(event(run.as_mut(), &state), lookup(0));
+    assert_eq!(event(run.as_mut(), &state), lookup(1));
+    settle(run.as_mut(), &state);
+    assert_eq!(state.lock().unwrap().maximum_io, 1);
+    stop(run.as_mut(), &token);
+}
+
+// Saturation: when the cooldown map is full, record_cooldown keeps every live
+// keyed floor and turns the lost deadline into a conservative barrier that the
+// next cycle waits out once before its first page.
+#[tokio::test(start_paused = true)]
+async fn saturated_cooldowns_wait_out_overflow_barrier_before_first_page() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let state = Shared::default();
+    let mut store = maintenance(&state, 1);
+    let mut plan = Plan::default();
+    let start = Instant::now();
+    let boundary = start + PERIOD;
+    let lookups = AtomicUsize::new(0);
+    let mut refresh = |_: Query| {
+        lookups.fetch_add(1, Ordering::Relaxed);
+        std::future::ready(answer_with_ttl(100))
+    };
+    for (slot, question) in questions(COOLDOWN_CAP).into_iter().enumerate() {
+        plan.lookup(&mut refresh, question, slot, boundary).await;
+    }
+    assert_eq!(plan.cooldowns.len(), COOLDOWN_CAP);
+    assert!(plan.overflow.is_none());
+    let extra = questions(COOLDOWN_CAP + 1).pop().unwrap();
+    plan.lookup(&mut refresh, extra, 0, boundary).await;
+    assert_eq!(plan.cooldowns.len(), COOLDOWN_CAP);
+    assert!(plan.overflow.is_some());
+    let filled = lookups.load(Ordering::Relaxed);
+
+    let snapshot = store.refresh().await.unwrap();
+    state.lock().unwrap().events.clear();
+    let mut run = std::pin::pin!(cycle(snapshot, refresh, plan, boundary));
+    assert!(poll_once(run.as_mut()).is_pending());
+    assert!(
+        state.lock().unwrap().events.is_empty(),
+        "no page before the barrier"
+    );
+    let (_, plan) = run.await;
+    assert!(Instant::now() >= start + Duration::from_secs(60));
+    assert_eq!(
+        Vec::from(std::mem::take(&mut state.lock().unwrap().events)),
+        [Event::Page(1, 0), Event::Page(1, 1)]
+    );
+    assert_eq!(lookups.load(Ordering::Relaxed), filled + 1);
+    assert!(plan.overflow.is_none());
+    assert_eq!(plan.cooldowns.len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn already_cancelled_shutdown_performs_no_startup_io() {
     let state = Shared::default();
