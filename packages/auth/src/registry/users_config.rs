@@ -95,6 +95,24 @@ impl UsersConfig {
         dir.join(format!("{stem}.users.ktav"))
     }
 
+    /// Resolve a configured registry path in the same way for CLI commands
+    /// and server startup. Relative overrides are anchored at the main config.
+    pub fn resolve_configured_path(config_path: &Path, configured: &str) -> PathBuf {
+        if configured.is_empty() {
+            return Self::resolve_path(config_path);
+        }
+        let path = PathBuf::from(configured);
+        if path.is_absolute() {
+            path
+        } else {
+            config_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join(path)
+        }
+    }
+
     /// Load the registry from disk. A missing file is **not** an error
     /// — it means "no users configured" and yields an empty registry.
     pub fn load(path: &Path) -> Result<Self> {
@@ -296,6 +314,25 @@ allowed_clients: 192.168.1*
         assert_eq!(
             p.parent().unwrap().to_string_lossy().replace('\\', "/"),
             "/etc"
+        );
+    }
+
+    #[test]
+    fn resolve_configured_path_anchors_relative_overrides_and_keeps_absolute_paths() {
+        assert_eq!(
+            UsersConfig::resolve_configured_path(Path::new("/etc/node.ktav"), ""),
+            PathBuf::from("/etc/node.users.ktav")
+        );
+        assert_eq!(
+            UsersConfig::resolve_configured_path(Path::new("/etc/node.ktav"), "users/custom.ktav"),
+            PathBuf::from("/etc/users/custom.ktav")
+        );
+        assert_eq!(
+            UsersConfig::resolve_configured_path(
+                Path::new("/etc/node.ktav"),
+                "/var/lib/custom.ktav"
+            ),
+            PathBuf::from("/var/lib/custom.ktav")
         );
     }
 

@@ -71,6 +71,7 @@ async fn run_phase_shutdown(
         upstream_user: None,
         upstream_pass: None,
         no_upstream: false,
+        require_auth_for_non_loopback: false,
         pt_binary: tor_socks5_runtime::pt::PtBinary::Environment,
         dns_startup_policy: crate::api::DnsStartupPolicy::Required,
         hooks,
