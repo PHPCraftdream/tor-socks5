@@ -453,7 +453,7 @@ impl AuthState {
                 if let Some(hook) = self.lock_hook.get() {
                     hook();
                 }
-                match PathLock::acquire(path) {
+                match PathLock::acquire_unbounded(path) {
                     Ok(lock) => Some(lock),
                     Err(e) => {
                         tracing::warn!(name = %name, error = %e, "auth: could not take the users registry transaction lock; refusing init login");

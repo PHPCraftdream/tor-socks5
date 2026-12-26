@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::Config;
+use crate::{BridgesConfig, Config};
 
 const LINE: &str = "obfs4 1.2.3.4:80 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=ZZZ iat-mode=0";
 
@@ -208,6 +208,66 @@ fn a_broken_pool_file_is_replaced_by_the_saved_pool() {
     let text = fs::read_to_string(Config::bridges_path(&path)).unwrap();
     assert!(text.starts_with("## "), "{text}");
     assert_eq!(load(&path).bridges.lines, vec![LINE.to_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_default_keeps_an_existing_pool_when_the_main_file_is_absent() {
+    let dir = tmp_dir("create-default-keeps-pool");
+    let path = dir.join("tor-socks5.ktav");
+    let pool_path = Config::bridges_path(&path);
+    let pool_before = format!("## my own notes on the pool\nlines: [\n\t{LINE}\n]\n");
+    fs::write(&pool_path, &pool_before).unwrap();
+    assert!(!path.exists());
+
+    Config::create_default(&path).unwrap();
+
+    assert_eq!(fs::read_to_string(&pool_path).unwrap(), pool_before);
+    let loaded = load(&path);
+    assert_eq!(loaded.bridges.lines, vec![LINE.to_owned()]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_bridges_keeps_use_seeds_and_adds_nothing_else() {
+    let dir = tmp_dir("use-seeds");
+    let path = dir.join("tor-socks5.ktav");
+    fs::write(Config::bridges_path(&path), "use_seeds: true\nlines: []\n").unwrap();
+
+    let mut config = Config::default();
+    config.bridges.lines.push(LINE.to_owned());
+    config.write_bridges(&path).unwrap();
+
+    let text = fs::read_to_string(Config::bridges_path(&path)).unwrap();
+    assert!(text.contains("use_seeds:"), "{text}");
+    assert!(!text.contains("sources:"), "{text}");
+    assert!(!text.contains("min_alive:"), "{text}");
+    let loaded: BridgesConfig = ktav::from_str(&text).unwrap();
+    assert_eq!(loaded.lines, vec![LINE.to_owned()]);
+    assert!(loaded.use_seeds);
+    assert_eq!(loaded.sources, BridgesConfig::default().sources);
+    assert_eq!(loaded.min_alive, BridgesConfig::default().min_alive);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fresh_files_are_owner_only_and_the_header_keeps_comments() {
+    let dir = tmp_dir("fresh-perms");
+    let path = dir.join("tor-socks5.ktav");
+    Config::default().write(&path).unwrap();
+    let pool_path = Config::bridges_path(&path);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let main_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let pool_mode = fs::metadata(&pool_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(main_mode, 0o600);
+        assert_eq!(pool_mode, 0o600);
+    }
+
+    let pool = fs::read_to_string(&pool_path).unwrap();
+    assert!(!pool.contains("comments are not kept"), "{pool}");
     let _ = fs::remove_dir_all(&dir);
 }
 

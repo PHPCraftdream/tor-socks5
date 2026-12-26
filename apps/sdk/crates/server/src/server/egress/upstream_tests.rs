@@ -733,7 +733,7 @@ mod relay_classification_tests {
 
     #[test]
     fn circuit_close_after_client_eof_with_delivered_response_is_normal() {
-        let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "Circuit closed");
+        let error = tor_proto::Error::CircuitClosed.into();
         let tracking = RelayTracking::default();
         tracking.mark_first_close(RelayParty::Client);
         tracking.bytes_remote_to_client.store(8, Ordering::Relaxed);
@@ -743,7 +743,7 @@ mod relay_classification_tests {
 
     #[test]
     fn circuit_close_with_no_delivered_response_remains_an_error() {
-        let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "Circuit closed");
+        let error = tor_proto::Error::CircuitClosed.into();
         let tracking = RelayTracking::default();
         tracking.mark_first_close(RelayParty::Client);
         // The client closed, but ZERO observable response bytes were
@@ -754,17 +754,18 @@ mod relay_classification_tests {
 
     #[test]
     fn tor_circuit_close_before_client_close_remains_an_error() {
-        let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "Circuit closed");
+        let error = tor_proto::Error::CircuitClosed.into();
         let tracking = RelayTracking::default();
 
         assert!(!is_tolerated_circuit_close(&error, &tracking));
     }
 
     #[test]
-    fn unrelated_tor_reset_after_client_close_remains_an_error() {
-        let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "private detail");
+    fn string_impostor_after_client_close_remains_an_error() {
+        let error = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "Circuit closed");
         let tracking = RelayTracking::default();
         tracking.mark_first_close(RelayParty::Client);
+        tracking.bytes_remote_to_client.store(8, Ordering::Relaxed);
 
         assert!(!is_tolerated_circuit_close(&error, &tracking));
     }
@@ -809,7 +810,7 @@ mod relay_circuit_close_tests {
     use crate::upstream::{RelayIo, RelayParty, RelayTracking};
 
     fn circuit_error() -> io::Error {
-        io::Error::new(io::ErrorKind::ConnectionReset, "Circuit closed")
+        tor_proto::Error::CircuitClosed.into()
     }
 
     /// I/O fixture failing EVERY operation with the Arti circuit-close
@@ -872,8 +873,8 @@ mod relay_circuit_close_tests {
 
     /// Tracking precondition that made the OLD suppression predicate fire
     /// globally: the client closed first and a response was delivered.
-    fn tolerated_precondition() -> Arc<RelayTracking> {
-        let tracking = Arc::new(RelayTracking::default());
+    fn tolerated_precondition() -> RelayTracking {
+        let tracking = RelayTracking::default();
         tracking.mark_first_close(RelayParty::Client);
         tracking.bytes_remote_to_client.store(8, Ordering::Relaxed);
         tracking
@@ -899,8 +900,7 @@ mod relay_circuit_close_tests {
         let tracking = tolerated_precondition();
         tracing::subscriber::with_default(subscriber, || {
             let mut inner = CircuitCloseIo;
-            let mut stream =
-                RelayIo::with_tracking(&mut inner, 7, RelayParty::Tor, Arc::clone(&tracking));
+            let mut stream = RelayIo::with_tracking(&mut inner, 7, RelayParty::Tor, &tracking);
             stream.tor_stream = true;
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             let mut pinned = Pin::new(&mut stream);
@@ -921,7 +921,12 @@ mod relay_circuit_close_tests {
                     panic!("the original circuit-close error must be returned");
                 };
                 assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
-                assert_eq!(error.to_string(), "Circuit closed");
+                assert!(matches!(
+                    error
+                        .get_ref()
+                        .and_then(|e| e.downcast_ref::<tor_proto::Error>()),
+                    Some(tor_proto::Error::CircuitClosed)
+                ));
             }
         });
         let captured = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
@@ -964,8 +969,7 @@ mod relay_circuit_close_tests {
         let tracking = tolerated_precondition();
         tracing::subscriber::with_default(subscriber, || {
             let mut inner = CircuitCloseIo;
-            let mut stream =
-                RelayIo::with_tracking(&mut inner, 7, RelayParty::Tor, Arc::clone(&tracking));
+            let mut stream = RelayIo::with_tracking(&mut inner, 7, RelayParty::Tor, &tracking);
             stream.tor_stream = true;
             let mut cx = Context::from_waker(futures::task::noop_waker_ref());
             let mut byte = [0];

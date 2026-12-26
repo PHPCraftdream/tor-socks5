@@ -21,6 +21,9 @@
 /tor-socks5-webtunnel.ktav
 # Runtime state files written next to the config.
 /tor-socks5.users.ktav
+# Bridge snapshots and Ktav backups (real bridge lines are not committed).
+*.bridges.ktav
+*.ktav.bak-*
 # Onion services with their secret identity keys.
 /tor-socks5.onion.ktav
 /tor-socks5.alive-bridges.log
