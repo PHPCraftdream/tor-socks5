@@ -371,6 +371,20 @@ mod tests {
     }
 
     #[test]
+    fn public_addresses_and_keys_survive_tail_and_search() {
+        let body = "listen_addr=[2001:db8:1234::1]:1080 peer=2001:db8:1234::1 public_key=visible";
+        let (_dir, cfg) = fixture(format!("2026-03-04T10:11:14Z  INFO {body}\n"));
+        for (args, tail) in [
+            (json!({}), true),
+            (json!({"text":body}), false),
+            (json!({"regex":regex::escape(body)}), false),
+        ] {
+            let page = query(&cfg, args, tail).unwrap();
+            assert_eq!(page["entries"][0]["message"], body);
+        }
+    }
+
+    #[test]
     fn secrets_are_removed_before_either_matcher_or_paging() {
         for sample in [
             r#"password="needle with spaces""#,
@@ -380,6 +394,22 @@ mod tests {
             r#"Authorization: "Basic prefix needle""#,
             r#"debug="{\"password\":\"prefix \\\"inner\\\" needle\",\"token\":\"needle\"}""#,
             "192.0.2.1:1080|user name:pass needle",
+            "192.0.2.1:1080|user:abc@needle",
+            "192.0.2.1:1080|user:abc'needle",
+            r#"192.0.2.1:1080|user:abc"needle"#,
+            "192.0.2.1:1080|user:abc status=needle",
+            "proxy.example:1080:user:needle",
+            "192.0.2.1:1080:user:needle",
+            "--upstream-pass needle",
+            "--upstream-pass=needle",
+            "--upstream-pass 'prefix'needle",
+            r#"--upstream-pass="prefix"needle"#,
+            "private_key=-----BEGIN PRIVATE KEY----- needle -----END PRIVATE KEY-----",
+            "private_key=-----BEGIN PRIVATE KEY----- needle",
+            "key: needle",
+            "key:: needle",
+            r#"{"key":"needle"}"#,
+            r#"debug="{\"key\":\"prefix needle\"}""#,
             "http://[::1]:80|needle name:pass word",
             "https://example.org/?api_key=needle&user=public",
             "https://example.org/?key=needle",
