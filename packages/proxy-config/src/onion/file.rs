@@ -16,13 +16,16 @@ use crate::onion_services::OnionFile;
 use crate::{Config, OnionServiceEntry, SAVE_SEQ};
 
 /// Ktav comments are `##` lines (a single `#` is content).
-const HEADER: &str = "## Onion services of tor-socks5: the only source of the services.\n\
+pub(crate) const HEADER: &str =
+    "## Onion services of tor-socks5: the only source of the services.\n\
 ## `key` is the secret identity of a service: keep this file private.\n\
 ## The program rewrites this file; comments are kept best effort.\n";
 /// Header older versions generated. A file that still starts with it exactly
 /// gets [`HEADER`] on the next save; any other text, including hand-edited
-/// headers, is left alone.
-const OLD_HEADER: &str = "## Onion services of tor-socks5: the only source of the services.\n\
+/// headers, is left alone. Also matched verbatim by the interrupted-migration
+/// resume check of `config migrate`.
+pub(crate) const OLD_HEADER: &str =
+    "## Onion services of tor-socks5: the only source of the services.\n\
 ## `key` is the secret identity of a service: keep this file private.\n\
 ## The program rewrites this file; comments are not kept.\n";
 

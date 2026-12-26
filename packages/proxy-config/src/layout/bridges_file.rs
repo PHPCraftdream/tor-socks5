@@ -14,12 +14,15 @@ use crate::{BridgesConfig, Config, SAVE_SEQ};
 use persist_lock::{PathLock, CLI_LOCK_WAIT};
 
 /// Ktav comments are `##` lines (a single `#` is content).
-const HEADER: &str = "## Bridge pool of tor-socks5: lines, sources and health thresholds.\n\
+pub(crate) const HEADER: &str =
+    "## Bridge pool of tor-socks5: lines, sources and health thresholds.\n\
 ## The program rewrites this file as the pool changes; comments are preserved where possible.\n";
 /// Header older versions generated. A file that still starts with it exactly
 /// gets [`HEADER`] on the next save; any other text, including hand-edited
-/// headers, is left alone.
-const OLD_HEADER: &str = "## Bridge pool of tor-socks5: lines, sources and health thresholds.\n\
+/// headers, is left alone. Also matched verbatim by the interrupted-migration
+/// resume check of `config migrate`.
+pub(crate) const OLD_HEADER: &str =
+    "## Bridge pool of tor-socks5: lines, sources and health thresholds.\n\
 ## The program rewrites this file as the pool changes; comments are not kept.\n";
 
 impl Config {

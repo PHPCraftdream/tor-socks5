@@ -347,8 +347,10 @@ The configuration is **two files** next to each other:
   creation (and `service install`, which also creates a default config) never overwrite an
   existing bridges file — the pool you already have is preserved. When a sparse existing bridges
   file is saved, keys you omitted that match the built-in defaults are not re-added; a save
-  keeps best-effort comments on single array appends and on cuts of a subsequence of records,
-  and a layout the point editor cannot handle may be rewritten canonically (the saved file
+  keeps best-effort comments on single array appends; a batch removal over an
+  uncommented part may replace that part as a whole (even the whole array), while
+  removals touching commented elements are cut one at a time; and a layout the
+  point editor cannot handle may be rewritten canonically (the saved file
   always reads back as the saved state). The `config migrate` backup is created with exclusive
   access and synced before the new file replaces the old one.
 
@@ -358,9 +360,11 @@ with mode 0600, owned by the user running the writer. Existing SQLite databases 
 `-wal`/`-shm` sidecars and their locks are tightened to 0600 on open; other files created by
 older versions with looser modes are not changed in place — check their permissions manually.
 Protect the containing directories too (including Windows ACLs); run the CLI as the service
-user (on Unix and Windows alike) so the data is not readable by other local accounts. Writers
-take the file lock with a default 15-second wait; the DNS statistics store uses a 2-second
-wait. A reported failure to sync the parent directory after the
+user (on Unix and Windows alike) so the data is not readable by other local accounts. Lock waits: `PathLock::acquire` defaults to 15 seconds; CLI-side saves and the
+production bridge writer wait 60 seconds (`CLI_LOCK_WAIT`); the candidate pool waits
+120 seconds (`POOL_LOCK_WAIT`); the DNS statistics store uses a 2-second wait.
+First-time auth provisioning waits unbounded on the registry transaction lock
+(`PathLock::acquire_unbounded`). A reported failure to sync the parent directory after the
 rename does not mean the save failed — the data itself is in place.
 
 The block below is the **canonical complete reference of the main config**: every section and

@@ -15,6 +15,23 @@ use ktav::edit::{edit_value_segments, insert_value_segments, remove_value_segmen
 use ktav::{ObjectMap, Value};
 use serde::Serialize;
 
+// Test-only counters: every entry into `sync`, and how many of those
+// entries found nothing to change and stopped, so the tests can assert
+// that unchanged members are skipped rather than revisited.
+#[cfg(test)]
+thread_local! {
+    static SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SYNC_UNCHANGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_sync(unchanged: bool) {
+    SYNC_CALLS.with(|calls| calls.set(calls.get() + 1));
+    if unchanged {
+        SYNC_UNCHANGED.with(|count| count.set(count.get() + 1));
+    }
+}
+
 /// The text to write for `value`. With the `old` text of the file it edits
 /// only what changed and keeps everything else; without it, or when the old
 /// text is not a Ktav document, it is `header` followed by the canonical
@@ -73,7 +90,10 @@ fn patch(old: &str, body: &str) -> Option<String> {
 /// there. A container is edited member by member; when that fails, or the
 /// value is a leaf, the whole value at `path` is replaced.
 fn sync(text: &str, path: &[String], old: &Value, new: &Value) -> Result<String, EditError> {
-    if old == new {
+    let unchanged = old == new;
+    #[cfg(test)]
+    note_sync(unchanged);
+    if unchanged {
         return Ok(text.to_owned());
     }
     let members = match (old, new) {
@@ -151,6 +171,16 @@ fn sync_array(
             }
         }
         if cursor == new.len() {
+            if nonmatches.len() > 1 {
+                // Cutting the elements one by one copies the text for each
+                // cut; when nothing inside the array has to be preserved
+                // (ktav refuses to re-render a container holding comments)
+                // one whole-array edit is cheaper. The caller still checks
+                // the result parses back to the saved state.
+                if let Ok(replaced) = edit_value_segments(text, path, &Value::Array(new.to_vec())) {
+                    return Ok(replaced);
+                }
+            }
             let mut current = text.to_owned();
             for index in nonmatches.into_iter().rev() {
                 current = remove_value_segments(&current, &child(path, &index.to_string()))?;

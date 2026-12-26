@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{migrate_config, MigrationOutcome};
+use crate::bridges_file::{HEADER as BRIDGES_HEADER, OLD_HEADER as BRIDGES_OLD_HEADER};
+use crate::onion_file::{HEADER as ONION_HEADER, OLD_HEADER as ONION_OLD_HEADER};
 use crate::Config;
 
 const LINE_A: &str =
@@ -52,6 +54,69 @@ fn file_names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Replaces the generated header of `file` with `old_header`, as a file the
+/// previous version would have written.
+fn with_old_header(file: &str, new_header: &str, old_header: &str) -> String {
+    match file.strip_prefix(new_header) {
+        Some(body) => format!("{old_header}{body}"),
+        None => panic!("{file} does not start with the generated header"),
+    }
+}
+
+/// An old-header sibling file with the same body is a safe resume of an
+/// interrupted migration: the bridges file is kept (rewritten with the new
+/// header) and the migration completes.
+#[test]
+fn an_old_header_bridges_file_with_the_same_body_is_resumed() {
+    let dir = tmp_dir("bridges-old-resume");
+    let path = dir.join("tor-socks5.ktav");
+    fs::write(&path, old_config()).unwrap();
+    migrated(migrate_config(&path).unwrap());
+    let body = fs::read_to_string(Config::bridges_path(&path)).unwrap();
+    fs::write(
+        Config::bridges_path(&path),
+        with_old_header(&body, BRIDGES_HEADER, BRIDGES_OLD_HEADER),
+    )
+    .unwrap();
+
+    // The main config is back in the old layout: the previous run died
+    // between the two writes.
+    fs::write(&path, old_config()).unwrap();
+    let report = migrated(migrate_config(&path).unwrap());
+
+    assert_eq!(report.bridge_lines, 2);
+    assert_eq!(report.bridges_file, Some(Config::bridges_path(&path)));
+    let pool = fs::read_to_string(Config::bridges_path(&path)).unwrap();
+    assert_eq!(pool, body, "the same file is kept as it is");
+    assert!(Config::load_with_override(Some(&path)).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An old-header sibling file with a different body is still a conflict:
+/// the migration stops and nothing is written.
+#[test]
+fn an_old_header_bridges_file_with_a_changed_body_still_conflicts() {
+    let dir = tmp_dir("bridges-old-conflict");
+    let path = dir.join("tor-socks5.ktav");
+    fs::write(&path, old_config()).unwrap();
+    fs::write(
+        Config::bridges_path(&path),
+        format!("{BRIDGES_OLD_HEADER}min_alive: 99\n"),
+    )
+    .unwrap();
+    let names = file_names(&dir);
+
+    let error = migrate_config(&path).unwrap_err().to_string();
+    assert!(error.contains("already exists and differs"), "{error}");
+    assert_eq!(file_names(&dir), names, "no backup was made");
+    assert_eq!(fs::read_to_string(&path).unwrap(), old_config());
+    assert_eq!(
+        fs::read_to_string(Config::bridges_path(&path)).unwrap(),
+        format!("{BRIDGES_OLD_HEADER}min_alive: 99\n")
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -356,6 +421,55 @@ fn an_invalid_onion_section_stops_the_migration_before_any_write() {
     assert!(error.contains("onion_services"), "{error}");
     assert_eq!(fs::read_to_string(&path).unwrap(), old);
     assert!(!Config::onion_path(&path).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An old-header onion file with the same services body is a safe resume.
+#[test]
+fn an_old_header_onion_file_with_the_same_body_is_resumed() {
+    let dir = tmp_dir("onion-old-resume");
+    let path = dir.join("tor-socks5.ktav");
+    let old = format!("listen: 127.0.0.1:1080\n{ONION_SECTION}");
+    fs::write(&path, &old).unwrap();
+    migrated(migrate_config(&path).unwrap());
+    let body = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    fs::write(
+        Config::onion_path(&path),
+        with_old_header(&body, ONION_HEADER, ONION_OLD_HEADER),
+    )
+    .unwrap();
+
+    fs::write(&path, &old).unwrap();
+    let report = migrated(migrate_config(&path).unwrap());
+
+    assert_eq!(report.onion_services, 2);
+    let file = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    assert_eq!(file, body, "the same file is kept as it is");
+    assert!(!fs::read_to_string(&path)
+        .unwrap()
+        .contains("onion_services"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// An old-header onion file with a different services body is a conflict.
+#[test]
+fn an_old_header_onion_file_with_a_changed_body_still_conflicts() {
+    let dir = tmp_dir("onion-old-conflict");
+    let path = dir.join("tor-socks5.ktav");
+    let old = format!("listen: 127.0.0.1:1080\n{ONION_SECTION}");
+    fs::write(&path, &old).unwrap();
+    let existing = format!("{ONION_OLD_HEADER}services: []\n");
+    fs::write(Config::onion_path(&path), &existing).unwrap();
+    let names = file_names(&dir);
+
+    let error = migrate_config(&path).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    assert_eq!(file_names(&dir), names);
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    assert_eq!(
+        fs::read_to_string(Config::onion_path(&path)).unwrap(),
+        existing
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 

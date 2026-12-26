@@ -10,14 +10,15 @@ The atomic save pattern the crate is built around:
 
 ```rust
 use anyhow::Result;
-use persist_lock::{PathLock, TempFileGuard, CLI_LOCK_WAIT};
+use persist_lock::{PathLock, TempFileGuard};
 
 fn save_state(target: &std::path::Path) -> Result<()> {
     // 1. Transaction lock: overlapping writers queue instead of
-    //    publishing over each other's snapshot. Bounded (15s for the
-    //    angel writer, `CLI_LOCK_WAIT` for CLI-side saves), so every
-    //    caller fails with a clear error instead of hanging behind a
-    //    stuck holder.
+    //    publishing over each other's snapshot. `PathLock::acquire`
+    //    waits up to 15s by default; CLI-side saves use
+    //    `PathLock::acquire_bounded(target, CLI_LOCK_WAIT)` (60s), so
+    //    every bounded caller fails with a clear busy error instead of
+    //    hanging behind a stuck holder.
     let tx = PathLock::acquire(target)?;
 
     // 2. Stage the new content in a lock-owned temp file.
@@ -38,7 +39,20 @@ On the read side, `cleanup_temp_files` sweeps temps left behind by provably dead
 
 On Unix every file the crate creates — temp files, their companion `.lock` files, the permanent `<target>.templock` and the sibling transaction locks — is owner-only (`0600`). Stale temp files are unlinked and recreated owner-only rather than reused, so a stale temp never publishes a new save under a dead writer's broad permissions; permanent files that are reused (companion `.lock` files, the `<target>.templock`) are tightened to owner-only on the open handle. On Windows, directory ACLs govern access as usual.
 
-All lock acquisition is bounded — 15s for the angel writer's transaction lock, `CLI_LOCK_WAIT` for CLI-side store transactions — and every wait bound produces a clear busy error (an `io::ErrorKind::WouldBlock` "busy" error) instead of hanging the writer forever, while real lock errors (e.g. locks unsupported on a filesystem) surface with their own error kind — busy and broken are distinguishable.
+Lock waits:
+
+- `PathLock::acquire` — the default transaction lock wait is **15 s**; the temporary
+  (temp-file naming) lock uses the same 15 s bound.
+- CLI-side store transactions and the production bridge writer wait **60 s**
+  (`CLI_LOCK_WAIT`); the candidate-pool transactions wait **120 s** (`POOL_LOCK_WAIT`);
+  the DNS statistics store waits **2 s**.
+- First-time auth provisioning takes the registry transaction lock with
+  `PathLock::acquire_unbounded`, which waits **without any bound** on purpose: an init
+  login must not lose its transaction to a busy sibling process.
+
+Every bounded wait that expires fails with a `io::ErrorKind::WouldBlock` "busy" error
+(downcastable to `io::Error`), while real lock errors (e.g. locks unsupported on a
+filesystem) surface with their own error kind — busy and broken are distinguishable.
 
 ## Publication reports
 
@@ -46,7 +60,9 @@ After the temp-to-target rename succeeds the save **is** in place. `guard.finish
 
 ## Editing a Ktav file in place
 
-`render_update(old, &state, header)` builds the text for a save of a Ktav file: with the old text it edits only the values that differ from `state` (a changed value is replaced, a new key appended, a removed key or array element cut out, using `ktav` point editing), so comments and layout survive. A single new key becomes one append, and removing a run of keys or array elements collapses into one subsequence delete where possible; where a lossless edit does not exist it replaces that part as a whole, and as a last resort it renders the file from scratch; the returned text always parses to exactly `state`.
+`render_update(old, &state, header)` builds the text for a save of a Ktav file: with the old text it edits only the values that differ from `state` (a changed value is replaced, a new key appended, a removed key or array element cut out, using `ktav` point editing), so comments and layout survive. A single new key becomes one append. A run of removals is not always one edit: when the
+affected part carries no comments it may be replaced as a whole (including the whole
+array), while removals touching commented elements are cut one element at a time; where a lossless edit does not exist it replaces that part as a whole, and as a last resort it renders the file from scratch; the returned text always parses to exactly `state`.
 
 ## Example
 

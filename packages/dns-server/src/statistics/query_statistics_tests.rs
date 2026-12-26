@@ -926,10 +926,34 @@ fn database_wal_shm_and_snapshot_permissions_are_owner_only() {
         std::fs::Permissions::from_mode(0o644),
     )
     .unwrap();
-    let _store = fixture.store();
+    // Regression: reopen must also tighten stale world-readable sidecar
+    // files left behind from a prior open, even if SQLite deletes or
+    // recreates them. Handles are created after the first drop(store) and
+    // are kept open across the reopen so their metadata reflects the
+    // tightened mode of the paths SQLite may have deleted/recreated.
+    let mut handles = Vec::new();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = fixture.paths.database.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = std::path::PathBuf::from(sidecar);
+        let file = std::fs::File::create(&sidecar).unwrap();
+        file.set_permissions(std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        handles.push(file);
+    }
+    let store = fixture.store();
     assert_eq!(
         mode_of(&fixture.paths.database),
         0o600,
         "reopened database must be tightened"
     );
+    for (suffix, handle) in ["-wal", "-shm"].iter().zip(handles.iter()) {
+        assert_eq!(
+            handle.metadata().unwrap().permissions().mode() & 0o777,
+            0o600,
+            "reopened store must tighten stale {suffix} sidecar even if SQLite deletes/recreates it"
+        );
+    }
+    drop(store);
+    drop(handles);
 }

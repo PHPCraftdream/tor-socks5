@@ -47,6 +47,18 @@ pub enum MigrationOutcome {
     Migrated(MigrationReport),
 }
 
+/// An interrupted migration may resume into an existing sibling file when
+/// it is byte-identical to what would be written, or is exactly a file the
+/// previous version generated: the old generated header over the same body
+/// the new header would carry. No other comparison is done — anything else
+/// is a conflict.
+fn resume_matches(existing: &str, wanted: &str, old_header: &str, new_header: &str) -> bool {
+    existing == wanted
+        || existing
+            .strip_prefix(old_header)
+            .is_some_and(|body| wanted.strip_prefix(new_header) == Some(body))
+}
+
 /// Convert the config at `path` to the current layout. Idempotent: a config
 /// that is already current is left untouched. Run it while the service is
 /// stopped.
@@ -84,8 +96,16 @@ pub fn migrate_config(path: &Path) -> Result<MigrationOutcome> {
         let wanted = config.bridges_text()?;
         match fs::read_to_string(&bridges_path) {
             // A previous run wrote this file and stopped before the main
-            // config: the same content is a safe resume.
-            Ok(existing) if existing == wanted => {}
+            // config: the same content — or exactly an old-header file with
+            // the same body — is a safe resume.
+            Ok(existing)
+                if resume_matches(
+                    &existing,
+                    &wanted,
+                    crate::bridges_file::OLD_HEADER,
+                    crate::bridges_file::HEADER,
+                ) => {}
+            // Any other file would be replaced, losing the pool it holds.
             Ok(_) => bail!(
                 "{} already exists and differs from the `bridges` section of {}; remove one of them and run the migration again",
                 bridges_path.display(),
@@ -104,8 +124,15 @@ pub fn migrate_config(path: &Path) -> Result<MigrationOutcome> {
         let wanted = crate::onion_file::onion_text(services)?;
         match fs::read_to_string(&onion_path) {
             // A previous run wrote this file and stopped before the main
-            // config: the same content is a safe resume.
-            Ok(existing) if existing == wanted => {}
+            // config: the same content — or exactly an old-header file with
+            // the same body — is a safe resume.
+            Ok(existing)
+                if resume_matches(
+                    &existing,
+                    &wanted,
+                    crate::onion_file::OLD_HEADER,
+                    crate::onion_file::HEADER,
+                ) => {}
             // Any other file would be replaced, losing the services it holds.
             Ok(_) => bail!(
                 "{} already exists and differs from the `onion_services` section of {}; remove one of them and run the migration again",

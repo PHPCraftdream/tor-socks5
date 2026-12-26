@@ -89,7 +89,7 @@ fn utc_second() -> i64 {
 }
 
 /// Owner-only (0600) statistics database on Unix. New files use `create_new`
-/// + mode 0600, so no wider mode ever exists. An existing regular file is
+/// with mode 0600, so no wider mode ever exists. An existing regular file is
 /// tightened through the opened handle (not by path); symlinked or
 /// non-regular paths are refused and failures propagate: opening cannot
 /// proceed without a private database.
