@@ -7,9 +7,12 @@
 //! `resocks5-net`'s; this module only owns the endpoint and credentials,
 //! the whole-setup budget and the error mapping into `anyhow`.
 
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::OnceLock;
+use std::task::Poll;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 
 use anyhow::{bail, Result};
 use resocks5_net::connect::{dial_plain, AnyUpstream, DialOptions, HostPort};
@@ -275,23 +278,20 @@ pub(crate) struct RelayOutcome {
 struct RelayTracking {
     bytes_client_to_remote: AtomicU64,
     bytes_remote_to_client: AtomicU64,
-    first_closer: AtomicU8,
+    first_closer: OnceLock<(RelayParty, tokio::time::Instant)>,
     io_error_side: AtomicU8,
 }
 
 impl RelayTracking {
     fn mark_first_close(&self, party: RelayParty) {
-        let _ = self.first_closer.compare_exchange(
-            RelayParty::Unknown.code(),
-            party.code(),
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        );
+        self.first_closer
+            .get_or_init(|| (party, tokio::time::Instant::now()));
     }
 
     fn first_closing_party(&self) -> RelayParty {
-        RelayParty::from_code(self.first_closer.load(Ordering::Relaxed))
-            .unwrap_or(RelayParty::Unknown)
+        self.first_closer
+            .get()
+            .map_or(RelayParty::Unknown, |&(party, _)| party)
     }
 
     /// Records which side suffered the first I/O failure; first writer wins.
@@ -310,6 +310,9 @@ impl RelayTracking {
     }
 }
 
+/// Bound inactivity after the first read EOF, including flush and shutdown.
+const HALF_CLOSE_IDLE: Duration = Duration::from_secs(5 * 60);
+
 /// Relay bytes, adapting Arti's local full-close to Tokio's EOF contract.
 /// The pipeline is included in byte counts. cancel-safe: NO — cancellation
 /// must end the connection.
@@ -324,21 +327,57 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    let tracking = Arc::new(RelayTracking::default());
-    let mut client =
-        RelayIo::with_tracking(client, conn_id, RelayParty::Client, Arc::clone(&tracking));
+    let tracking = RelayTracking::default();
+    let mut client = RelayIo::with_tracking(client, conn_id, RelayParty::Client, &tracking);
     let remote_party = match remote_kind {
         RelayRemote::Tor => RelayParty::Tor,
         RelayRemote::Upstream => RelayParty::Upstream,
     };
-    let mut remote = RelayIo::with_tracking(remote, conn_id, remote_party, Arc::clone(&tracking));
+    let mut remote = RelayIo::with_tracking(remote, conn_id, remote_party, &tracking);
     remote.tor_stream = matches!(remote_kind, RelayRemote::Tor);
 
     let result = async {
-        tokio::io::AsyncWriteExt::write_all(&mut remote, pipeline).await?;
-        tokio::io::copy_bidirectional(&mut client, &mut remote)
-            .await
-            .map(|_| ())
+        if !pipeline.is_empty() {
+            remote.write_all(pipeline).await?;
+            // Tokio's copy starts with need_flush=false, unaware of these bytes.
+            remote.flush().await?;
+        }
+        let copy = tokio::io::copy_bidirectional(&mut client, &mut remote);
+        tokio::pin!(copy);
+        // Check *after* polling: the same poll can observe EOF and block in
+        // shutdown without another wake. Never arm a timer before that EOF.
+        let mut idle = None;
+        let mut delivered = 0;
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(result) = copy.as_mut().poll(cx) {
+                return Poll::Ready(result.map(|_| ()));
+            }
+            let Some(&(party, at)) = tracking.first_closer.get() else {
+                return Poll::Pending;
+            };
+            // After EOF the remaining direction writes *to* the first closer.
+            let bytes = if party == RelayParty::Client {
+                &tracking.bytes_remote_to_client
+            } else {
+                &tracking.bytes_client_to_remote
+            }
+            .load(Ordering::Relaxed);
+            let timer = idle.get_or_insert_with(|| {
+                delivered = bytes;
+                Box::pin(tokio::time::sleep_until(at + HALF_CLOSE_IDLE))
+            });
+            if bytes != delivered {
+                delivered = bytes;
+                timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + HALF_CLOSE_IDLE);
+            }
+            timer
+                .as_mut()
+                .poll(cx)
+                .map(|()| Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
+        })
+        .await
     }
     .await;
     RelayOutcome {
@@ -352,28 +391,31 @@ where
     }
 }
 
+// A later client EOF or local shutdown cannot retroactively excuse a reset.
+struct ReadFailure {
+    error: std::io::Error,
+    client_closed: bool,
+    write_shutdown: bool,
+}
+
 // Borrows only; only a locally closed Tor read maps NotConnected to EOF.
 struct RelayIo<'a, S: ?Sized> {
     inner: &'a mut S,
     tor_stream: bool,
     conn_id: u64,
     party: RelayParty,
-    tracking: Arc<RelayTracking>,
+    tracking: &'a RelayTracking,
     read_eof: bool,
+    deferred_error: Option<ReadFailure>,
     write_shutdown: bool,
 }
 
 impl<'a, S: ?Sized> RelayIo<'a, S> {
-    #[cfg(test)]
-    fn new(inner: &'a mut S, conn_id: u64, party: RelayParty) -> Self {
-        Self::with_tracking(inner, conn_id, party, Arc::new(RelayTracking::default()))
-    }
-
     fn with_tracking(
         inner: &'a mut S,
         conn_id: u64,
         party: RelayParty,
-        tracking: Arc<RelayTracking>,
+        tracking: &'a RelayTracking,
     ) -> Self {
         Self {
             inner,
@@ -382,6 +424,7 @@ impl<'a, S: ?Sized> RelayIo<'a, S> {
             party,
             tracking,
             read_eof: false,
+            deferred_error: None,
             write_shutdown: false,
         }
     }
@@ -392,12 +435,7 @@ impl<'a, S: ?Sized> RelayIo<'a, S> {
         result: std::task::Poll<std::io::Result<T>>,
     ) -> std::task::Poll<std::io::Result<T>> {
         if let std::task::Poll::Ready(Err(error)) = &result {
-            // Every error here is reported. The single tolerated case — the
-            // Tor read circuit close — has already been converted into `Ok`
-            // by `poll_read` BEFORE it reaches `observe`, so it can never be
-            // suppressed here; the very same error arriving on the write,
-            // flush or shutdown side (or the other party) is always a real
-            // failure and must warn and set the I/O-failure attribution.
+            // Tolerated Tor reads are normalized before reaching observe.
             self.tracking.mark_io_error(self.party);
             tracing::warn!(
                 conn_id = self.conn_id,
@@ -421,51 +459,76 @@ impl<S: tokio::io::AsyncRead + Unpin + ?Sized> tokio::io::AsyncRead for RelayIo<
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let before = buffer.filled().len();
-        let had_capacity = buffer.remaining() != 0;
-        let result = std::pin::Pin::new(&mut *this.inner).poll_read(cx, buffer);
-        // Arti closes the whole stream on write shutdown, unlike TCP half-close.
-        // Drain queued payload first; only its terminal local-close error is EOF.
-        let result = match result {
-            std::task::Poll::Ready(Err(error))
-                if this.tor_stream
-                    && this.write_shutdown
-                    && buffer.filled().len() == before
-                    && error.kind() == std::io::ErrorKind::NotConnected =>
-            {
-                std::task::Poll::Ready(Ok(()))
+        if this.read_eof || buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let start = buffer.filled().len();
+        // Tokio may top up a partially written copy buffer on write Pending.
+        // The writer registered a wake; drain its bytes before surfacing an
+        // error that would otherwise abort the copy and discard those bytes.
+        if start != 0 && this.deferred_error.is_some() {
+            return Poll::Pending;
+        }
+        loop {
+            let before = buffer.filled().len();
+            let result = match this.deferred_error.take() {
+                Some(error) => Poll::Ready(Err(error)),
+                None => std::pin::Pin::new(&mut *this.inner)
+                    .poll_read(cx, buffer)
+                    .map_err(|error| ReadFailure {
+                        error,
+                        client_closed: this.tracking.first_closing_party() == RelayParty::Client,
+                        write_shutdown: this.write_shutdown,
+                    }),
+            };
+            match result {
+                Poll::Ready(Ok(())) if buffer.filled().len() != before => {
+                    // Batch only immediately available Tor cells into Tokio's
+                    // existing bounded copy buffer. Never wait for another cell.
+                    if this.tor_stream && buffer.remaining() != 0 {
+                        continue;
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Pending if before == start => return Poll::Pending,
+                Poll::Pending => return Poll::Ready(Ok(())),
+                Poll::Ready(Err(failure)) => {
+                    if before != start {
+                        this.deferred_error = Some(failure);
+                        return Poll::Ready(Ok(()));
+                    }
+                    let local = failure.write_shutdown
+                        && failure.error.kind() == std::io::ErrorKind::NotConnected;
+                    // Close order is fixed, but delivery can change while draining.
+                    let circuit = failure.client_closed
+                        && is_tolerated_circuit_close(&failure.error, this.tracking);
+                    if !this.tor_stream || !(local || circuit) {
+                        return this.observe("read", Poll::Ready(Err(failure.error)));
+                    }
+                }
+                Poll::Ready(Ok(())) => {}
             }
-            std::task::Poll::Ready(Err(error))
-                if this.tor_stream && is_tolerated_circuit_close(&error, &this.tracking) =>
-            {
-                std::task::Poll::Ready(Ok(()))
-            }
-            result => result,
-        };
-        if matches!(&result, std::task::Poll::Ready(Ok(())))
-            && had_capacity
-            && buffer.filled().len() == before
-        {
             this.read_eof = true;
             this.tracking.mark_first_close(this.party);
+            return Poll::Ready(Ok(()));
         }
-        this.observe("read", result)
     }
 }
 
-/// Arti exposes a circuit close as an I/O reset carrying this stable reason.
+/// Arti exposes a circuit close as an I/O reset carrying its typed error.
 /// It is a normal chain shutdown only when the client has already closed AND
 /// observable response data has actually been written to the client — checked
 /// with the relay's successful remote→client write counter, not the close
 /// predicate alone — otherwise the reset must remain an error.
 fn is_tolerated_circuit_close(error: &std::io::Error, tracking: &RelayTracking) -> bool {
     error.kind() == std::io::ErrorKind::ConnectionReset
-        && error.to_string() == "Circuit closed"
+        && matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<tor_proto::Error>()),
+            Some(tor_proto::Error::CircuitClosed)
+        )
         && tracking.first_closing_party() == RelayParty::Client
-        // >0 delivered response bytes is the observable evidence
-        // available: with the client already closed, data actually
-        // written back is what distinguishes the normal chain shutdown
-        // from a premature remote reset.
         && tracking.bytes_remote_to_client.load(Ordering::Relaxed) > 0
 }
 
@@ -646,7 +709,8 @@ mod relay_diagnostics {
                     "tor" => RelayParty::Tor,
                     _ => RelayParty::Upstream,
                 };
-                let mut stream = RelayIo::new(&mut inner, 42, party);
+                let tracking = RelayTracking::default();
+                let mut stream = RelayIo::with_tracking(&mut inner, 42, party, &tracking);
                 assert!(stream.is_write_vectored());
                 for operation in ["read", "write", "write_vectored", "flush", "shutdown"] {
                     let mut byte = [0];
@@ -694,8 +758,7 @@ mod relay_diagnostics {
         response: &'static [u8],
         request: Vec<u8>,
         closed: bool,
-        error: io::ErrorKind,
-        error_message: &'static str,
+        error: Option<io::Error>,
         reader: Option<std::task::Waker>,
     }
 
@@ -713,7 +776,7 @@ mod relay_diagnostics {
                 return Poll::Ready(Ok(()));
             }
             if this.closed {
-                return Poll::Ready(Err(io::Error::new(this.error, this.error_message)));
+                return Poll::Ready(Err(this.error.take().expect("terminal error read once")));
             }
             this.reader = Some(cx.waker().clone());
             Poll::Pending
@@ -748,7 +811,8 @@ mod relay_diagnostics {
     #[tokio::test]
     async fn relay_diagnostics_tor_local_close_is_eof_without_hiding_other_failures() {
         let mut failing = FailingIo;
-        let mut unclosed_tor = RelayIo::new(&mut failing, 8, RelayParty::Tor);
+        let tracking = RelayTracking::default();
+        let mut unclosed_tor = RelayIo::with_tracking(&mut failing, 8, RelayParty::Tor, &tracking);
         unclosed_tor.tor_stream = true;
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         let mut byte = [0];
@@ -758,32 +822,22 @@ mod relay_diagnostics {
             if error.kind() == io::ErrorKind::NotConnected),
             "Tor read failure before local shutdown must not become EOF"
         );
-        for (side, error, error_message, expect_eof) in [
+        use io::ErrorKind::{ConnectionReset, NotConnected};
+        for (side, error, expect_eof) in [
+            (RelayRemote::Tor, io::Error::from(NotConnected), true),
+            (RelayRemote::Upstream, io::Error::from(NotConnected), false),
             (
                 RelayRemote::Tor,
-                io::ErrorKind::NotConnected,
-                "stream closed",
-                true,
-            ),
-            (
-                RelayRemote::Upstream,
-                io::ErrorKind::NotConnected,
-                "stream closed",
+                io::Error::new(ConnectionReset, "Circuit closed"),
                 false,
             ),
             (
                 RelayRemote::Tor,
-                io::ErrorKind::ConnectionReset,
-                "stream closed",
-                false,
-            ),
-            (
-                RelayRemote::Tor,
-                io::ErrorKind::ConnectionReset,
-                "Circuit closed",
+                tor_proto::Error::CircuitClosed.into(),
                 true,
             ),
         ] {
+            let kind = error.kind();
             let (mut client_peer, mut client) = tokio::io::duplex(64);
             client_peer.write_all(b"request").await.unwrap();
             client_peer.shutdown().await.unwrap();
@@ -791,8 +845,7 @@ mod relay_diagnostics {
                 response: b"response",
                 request: Vec::new(),
                 closed: false,
-                error,
-                error_message,
+                error: Some(error),
                 reader: None,
             };
             let result = tokio::time::timeout(
@@ -807,10 +860,8 @@ mod relay_diagnostics {
             assert_eq!(result.bytes_remote_to_client, 8);
             if expect_eof {
                 assert!(result.error.is_none(), "expected normal EOF: {result:?}");
-                if error_message == "Circuit closed" {
-                    assert_eq!(result.first_closing_party, RelayParty::Client);
-                    assert_eq!(result.io_error_side, RelayParty::Unknown);
-                }
+                assert_eq!(result.first_closing_party, RelayParty::Client);
+                assert_eq!(result.io_error_side, RelayParty::Unknown);
                 let mut response = Vec::new();
                 client_peer.read_to_end(&mut response).await.unwrap();
                 assert_eq!(response, b"response");
@@ -818,7 +869,7 @@ mod relay_diagnostics {
                 let relay_error = result
                     .error
                     .expect("unrelated failure must remain an error");
-                assert_eq!(relay_error.kind(), error);
+                assert_eq!(relay_error.kind(), kind);
                 assert_eq!(relay_error.to_string(), "relay I/O failed");
             }
         }
@@ -869,8 +920,7 @@ mod relay_diagnostics {
             response: b"",
             request: Vec::new(),
             closed: false,
-            error: io::ErrorKind::ConnectionReset,
-            error_message: "Circuit closed",
+            error: Some(tor_proto::Error::CircuitClosed.into()),
             reader: None,
         };
         let exchange = async {
@@ -936,3 +986,7 @@ mod relay_diagnostics {
 #[cfg(test)]
 #[path = "upstream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "relay_tests.rs"]
+mod relay_tests;

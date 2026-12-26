@@ -37,9 +37,11 @@ persist-lock = { path = "../../../../packages/persist-lock", version = "0.2.0" }
 proxy-config = { path = "../../../../packages/proxy-config", version = "0.2.0", package = "tor-socks5-config" }
 resocks5-net.workspace = true
 route-pool = { path = "../../../../packages/proxy-config/route-pool", version = "0.2.0", package = "tor-socks5-route-pool" }
+socket2 = "=0.6.5"
 socks5-proto = { path = "../../../../packages/socks5-proto", version = "0.2.0", package = "tor-socks5-proto" }
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
+tor-proto = { version = "0.48", default-features = false }
 tor-socks5-onion = { path = "../onion", version = "0.2.0", optional = true, features = ["host"] }
 tor-socks5-runtime = { path = "../runtime", version = "0.2.0" }
 tracing.workspace = true
