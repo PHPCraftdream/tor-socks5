@@ -168,6 +168,26 @@ Soft failover is disabled because aggregate statistics do not prove route
 ownership. Alternative account owners are not maintained by the global loop;
 automatic recovery for those owners is not implemented here.
 
+## Runtime and service behavior
+
+- The console CLI and the Windows service share one Tokio runtime with **32 worker threads**.
+- Retries are keyed to the SDK failure stage, not to the cause: every plain
+  `Bind`/`Startup` failure of the SDK server is retried up to **3 more times**
+  after 5, 10 and 20 seconds (35 s total backoff plus up to 199 ms of jitter
+  per delay), even when the cause is permanent — e.g. an empty listener list
+  or missing bridges. Config load/parse and SDK `Config`/`Runtime`/`Cleanup`
+  failures are never retried. The wait is interrupted by shutdown. This is a
+  startup retry, not automatic restart after a crash — whether a stopped
+  service is relaunched depends on the OS supervisor's policy.
+- On Windows, SCM **Stop** and **Shutdown** controls report `STOP_PENDING` before
+  cleanup begins; the 180-second wait hint is a hint to the SCM, not a deadline.
+- Fatal errors and panics of the Windows service are appended, best effort, to
+  `<config-stem>.service-diagnostic.log` (e.g. `tor-socks5.service-diagnostic.log`)
+  next to the config — protect the configuration directory and this file:
+  panic messages can contain sensitive data. For config-parse
+  failures only a fixed top-level message is written; parse details are withheld
+  because they can echo secrets.
+
 ## Build
 
 Requires Rust 1.92 or newer (edition 2021 for first-party crates).
@@ -352,7 +372,29 @@ The configuration is **two files** next to each other:
 - `tor-socks5.ktav` — the main config, edited by hand; the program never rewrites it while running;
 - `tor-socks5.bridges.ktav` — the bridge pool (`lines`, `sources`, health thresholds), which the
   program rewrites as the pool changes (new bridges merged in, dead ones pruned). It is created
-  with defaults on first run; its path is always `<main config stem>.bridges.ktav`.
+  with defaults on first run; its path is always `<main config stem>.bridges.ktav`. Default
+  creation (and `service install`, which also creates a default config) never overwrite an
+  existing bridges file — the pool you already have is preserved. When a sparse existing bridges
+  file is saved, keys you omitted that match the built-in defaults are not re-added; a save
+  keeps best-effort comments on single array appends; a batch removal over an
+  uncommented part may replace that part as a whole (even the whole array), while
+  removals touching commented elements are cut one at a time; and a layout the
+  point editor cannot handle may be rewritten canonically (the saved file
+  always reads back as the saved state). The `config migrate` backup is created with exclusive
+  access and synced before the new file replaces the old one.
+
+On Unix, newly created or replaced guarded data files and lock files (the main config, the
+bridges file, the users file, the onion services file, DNS history/cache files) are written
+with mode 0600, owned by the user running the writer. Existing SQLite databases and their
+`-wal`/`-shm` sidecars and their locks are tightened to 0600 on open; other files created by
+older versions with looser modes are not changed in place — check their permissions manually.
+Protect the containing directories too (including Windows ACLs); run the CLI as the service
+user (on Unix and Windows alike) so the data is not readable by other local accounts. Lock waits: `PathLock::acquire` defaults to 15 seconds; CLI-side saves and the
+production bridge writer wait 60 seconds (`CLI_LOCK_WAIT`); the candidate pool waits
+120 seconds (`POOL_LOCK_WAIT`); the DNS statistics store uses a 2-second wait.
+First-time auth provisioning waits unbounded on the registry transaction lock
+(`PathLock::acquire_unbounded`). A reported failure to sync the parent directory after the
+rename does not mean the save failed — the data itself is in place.
 
 The block below is the **canonical complete reference of the main config**: every section and
 field, shown at its built-in default (mirroring `packages/proxy-config/src/lib.rs`); the bridges
@@ -655,7 +697,7 @@ client. See [bridge groups](docs/guide/ops/onion-service.md#bridge-groups).
 `tor-socks5.bridges.ktav` holds the bridge pool. It is the **canonical complete reference** of
 that file (every key at its built-in default); the keys are top level — there is no `bridges.`
 prefix and no wrapping section. The program edits the file whenever the pool changes, changing only the
-values that differ (your comments stay), so hand edits are best made while the service is stopped. A missing file means
+values that differ (comments are preserved where possible), so hand edits are best made while the service is stopped. A missing file means
 "built-in defaults"; it is created on the first run.
 
 ```ktav
@@ -741,6 +783,21 @@ to print them all. See [`docs/`](docs/) for the source:
 - [onion services](docs/guide/ops/onion-service.md) — publish a local site through Tor
 - [logging](docs/guide/ops/logging.md) — sinks, levels, non-blocking writer
 - [architecture](docs/architecture.md) — workspace layout and data flow
+
+## SOCKS5 and HTTP CONNECT limits
+
+All proxy listeners share **256 connection slots**. When all slots are busy,
+new connections wait. Each non-loopback source IP can have **192 connections**
+across all listeners, including those waiting for a slot. IPv4 and its IPv4-mapped
+IPv6 form count as one address. Clients behind the same NAT share the limit.
+The server closes excess connections before the handshake. Loopback is exempt
+only from the per-IP limit. Both limits share one saturation warning across
+listeners, logged at most once every 30 seconds.
+
+The server tries to enable `TCP_NODELAY` and TCP keepalive with a 60-second
+idle time. There is no general relay idle timeout. Once either side reaches EOF,
+a 5-minute half-close inactivity timeout starts. Each successful write in
+the remaining direction resets the timer.
 
 ## Authentication (optional)
 

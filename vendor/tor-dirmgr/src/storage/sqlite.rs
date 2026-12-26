@@ -1,3 +1,4 @@
+// tor-socks5 local patch: checked cache dates (TROVE-2026-073).
 //! Net document storage backed by sqlite3.
 //!
 //! We store most objects in sqlite tables, except for very large ones,
@@ -499,14 +500,12 @@ impl SqliteStore {
                 fname: ent.file_name().into(),
                 error: Arc::new(io_error),
             };
-            if ent
+            let ent_modified: SystemTime = ent
                 .metadata()
                 .map_err(md_error)?
                 .modified()
-                .map_err(md_error)?
-                + expiration.consensuses
-                >= now
-            {
+                .map_err(md_error)?;
+            if blob_retained(ent_modified, expiration.consensuses, now) {
                 // this file is sufficiently recent that we should not remove it, just to be cautious.
                 continue;
             }
@@ -568,6 +567,12 @@ impl SqliteStore {
     }
 }
 
+/// Keep recent blobs and those whose modification time is outside the calendar range.
+fn blob_retained(modified: SystemTime, retention: time::Duration, now: OffsetDateTime) -> bool {
+    crate::time_arith::checked_datetime(modified)
+        .is_none_or(|date| date.saturating_add(retention) >= now)
+}
+
 impl Store for SqliteStore {
     fn is_readonly(&self) -> bool {
         match &self.lockfile {
@@ -625,10 +630,22 @@ impl Store for SqliteStore {
         // In theory bad system clocks might generate table rows with times far in the future.
         // However, for data which is cached here which comes from the network consensus,
         // we rely on the fact that no consensus from the future exists, so this can't happen.
-        tx.execute(DROP_OLD_MICRODESCS, [now - expiration.microdescs])?;
-        tx.execute(DROP_OLD_AUTHCERTS, [now - expiration.authcerts])?;
-        tx.execute(DROP_OLD_CONSENSUSES, [now - expiration.consensuses])?;
-        tx.execute(DROP_OLD_ROUTERDESCS, [now - expiration.router_descs])?;
+        tx.execute(
+            DROP_OLD_MICRODESCS,
+            [now.saturating_sub(expiration.microdescs)],
+        )?;
+        tx.execute(
+            DROP_OLD_AUTHCERTS,
+            [now.saturating_sub(expiration.authcerts)],
+        )?;
+        tx.execute(
+            DROP_OLD_CONSENSUSES,
+            [now.saturating_sub(expiration.consensuses)],
+        )?;
+        tx.execute(
+            DROP_OLD_ROUTERDESCS,
+            [now.saturating_sub(expiration.router_descs)],
+        )?;
 
         // Bridge descriptors come from bridges and bridges might send crazy times,
         // so we need to discard any that look like they are from the future,
@@ -777,7 +794,7 @@ impl Store for SqliteStore {
 
         // After a few days have passed, a consensus is no good for
         // anything at all, not even diffs.
-        let expires = valid_until + CONSENSUS_LIFETIME;
+        let expires = valid_until.saturating_add(CONSENSUS_LIFETIME);
 
         let doctype = format!("con_{}", flavor.name());
 
@@ -1608,6 +1625,26 @@ pub(crate) mod test {
     }
 
     #[test]
+    fn consensus_at_date_limit() -> Result<()> {
+        let (_tmp_dir, mut store) = new_empty()?;
+        let end = time::Date::MAX.midnight().assume_utc();
+        let lifetime = tor_netdoc::doc::netstatus::Lifetime::new(
+            (end - 2.hours()).into(),
+            (end - 1.hours()).into(),
+            end.into(),
+        )
+        .unwrap();
+        let meta = ConsensusMeta::new(lifetime, [1; 32], [2; 32]);
+        store.store_consensus(&meta, ConsensusFlavor::Microdesc, true, "test")?;
+        assert!(
+            store
+                .latest_consensus(ConsensusFlavor::Microdesc, Some(true))?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn consensus() -> Result<()> {
         use tor_netdoc::doc::netstatus;
 
@@ -1775,6 +1812,40 @@ pub(crate) mod test {
         let mds = store.microdescs(&[d2, d3, d4])?;
         assert_eq!(mds.len(), 1);
         assert_eq!(mds.get(&d2).unwrap(), "Fake micro 2");
+
+        Ok(())
+    }
+
+    #[test]
+    fn blob_retained_extremes() {
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let max_day = time::Date::MAX.midnight().assume_utc();
+        let last = SystemTime::from(max_day);
+        let beyond = last + std::time::Duration::from_secs(86_400);
+        assert!(blob_retained(beyond, 0.days(), max_day));
+        assert!(blob_retained(last, 2.days(), max_day + 1.hours()));
+        let deadline = epoch + 2.days();
+        assert!(blob_retained(SystemTime::UNIX_EPOCH, 2.days(), deadline));
+        assert!(!blob_retained(SystemTime::UNIX_EPOCH, 2.days(), deadline + 1.seconds()));
+    }
+
+    #[test]
+    fn expire_all_max_durations() -> Result<()> {
+        let (_tmp_dir, mut store) = new_empty()?;
+
+        let d1 = [5_u8; 32];
+        store.store_microdescs(&[("Fake micro 1", &d1)], SystemTime::UNIX_EPOCH)?;
+
+        store.expire_all(&ExpirationConfig {
+            router_descs: time::Duration::MAX,
+            microdescs: time::Duration::MAX,
+            authcerts: time::Duration::MAX,
+            consensuses: time::Duration::MAX,
+        })?;
+
+        let mds = store.microdescs(&[d1])?;
+        assert_eq!(mds.len(), 1);
+        assert_eq!(mds.get(&d1).unwrap(), "Fake micro 1");
 
         Ok(())
     }

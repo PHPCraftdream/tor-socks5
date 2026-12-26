@@ -1,8 +1,8 @@
 ## tor-socks5 bridge pool template.
 ## Copy this file to tor-socks5.bridges.ktav next to your tor-socks5.ktav and
 ## edit. The program rewrites that file as the pool changes (new bridges
-## merged in, dead ones pruned), so comments are not kept after the first
-## rewrite. Keys are top level: there is no `bridges.` prefix.
+## merged in, dead ones pruned); comments are kept best effort. Keys are
+## top level: there is no `bridges.` prefix.
 ##
 ## Ktav syntax: only ## at the start of a line is a comment.
 ## A single # is content. No inline or trailing comments.

@@ -1,6 +1,19 @@
 use serde::{Deserialize, Serialize};
 
-use super::render_update;
+use super::{render_update, SYNC_CALLS, SYNC_UNCHANGED};
+
+fn reset_sync_counters() {
+    SYNC_CALLS.with(|calls| calls.set(0));
+    SYNC_UNCHANGED.with(|count| count.set(0));
+}
+
+fn sync_calls() -> usize {
+    SYNC_CALLS.with(std::cell::Cell::get)
+}
+
+fn sync_unchanged() -> usize {
+    SYNC_UNCHANGED.with(std::cell::Cell::get)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct Account {
@@ -146,6 +159,65 @@ accounts: [\n\
 }
 
 #[test]
+fn a_single_record_is_appended_around_an_outer_comment() {
+    let commented = "listen: 127.0.0.1\n\
+port: 8080\n\
+## the roster lives here\n\
+accounts: [\n\
+\t## the first account\n\
+\t{\n\
+\t\tname: alice\n\
+\t\tenabled: true\n\
+\t}\n\
+]\n";
+    let mut state = parsed(commented);
+    state.accounts.push(account("carol", true));
+    let text = render_update(Some(commented), &state, "").unwrap();
+    assert!(text.contains("## the roster lives here"), "{text}");
+    assert!(text.contains("## the first account"), "{text}");
+    assert_eq!(parsed(&text), state);
+}
+
+#[test]
+fn nonadjacent_records_are_cut_out_and_the_comments_stay() {
+    let mut state = doc();
+    state.accounts = vec![account("bob", false)];
+    let text = render_update(Some(HAND_EDITED), &state, "").unwrap();
+    assert!(text.contains("## Main listener, do not touch."), "{text}");
+    assert!(text.contains("name: bob"), "{text}");
+    assert!(!text.contains("name: alice"), "{text}");
+    assert_eq!(parsed(&text), state);
+}
+
+#[test]
+fn nonadjacent_records_are_cut_out_with_a_comment_inside() {
+    let commented = "listen: 127.0.0.1\n\
+port: 8080\n\
+accounts: [\n\
+\t## the first account\n\
+\t{\n\
+\t\tname: alice\n\
+\t\tenabled: true\n\
+\t}\n\
+\t{\n\
+\t\tname: bob\n\
+\t\t## the middle account\n\
+\t\tenabled: false\n\
+\t}\n\
+\t{\n\
+\t\tname: carol\n\
+\t\tenabled: true\n\
+\t}\n\
+]\n";
+    // Drop the first and last records: the cut indices are not adjacent.
+    let mut state = parsed(commented);
+    state.accounts = vec![account("bob", false)];
+    let text = render_update(Some(commented), &state, "").unwrap();
+    assert!(text.contains("## the middle account"), "{text}");
+    assert_eq!(parsed(&text), state);
+}
+
+#[test]
 fn a_file_that_is_not_a_document_is_replaced() {
     let text = render_update(Some("listen: [\n"), &doc(), "## header\n").unwrap();
     assert!(text.starts_with("## header\n"), "{text}");
@@ -255,6 +327,30 @@ fn crlf_line_endings_stay() {
         "a bare LF crept in: {text:?}"
     );
     assert_eq!(parsed(&text), state);
+}
+
+#[test]
+fn one_changed_leaf_among_unchanged_ones_enters_sync_only_for_the_change() {
+    // Deterministic counterfactual for skipping: the root object, the
+    // `accounts` array, the changed record and the changed leaf are the
+    // only containers visited on the way to that leaf; every unchanged
+    // key and every unchanged array element is filtered out by its
+    // parent before a call is made, so nothing is counted as unchanged
+    // inside `sync` either.
+    reset_sync_counters();
+    let mut state = doc();
+    state.accounts[0].enabled = false;
+    let text = render_update(Some(HAND_EDITED), &state, "").unwrap();
+    assert_eq!(sync_calls(), 4, "root, accounts array, record, leaf");
+    assert_eq!(sync_unchanged(), 0);
+    assert_eq!(parsed(&text), state);
+
+    // Saving the state back unchanged reaches `sync` once and stops there.
+    reset_sync_counters();
+    let again = render_update(Some(&text), &state, "").unwrap();
+    assert_eq!(sync_calls(), 1);
+    assert_eq!(sync_unchanged(), 1);
+    assert_eq!(again, text);
 }
 
 #[test]

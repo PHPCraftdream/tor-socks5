@@ -926,8 +926,7 @@ impl Config {
 
         let default_path = PathBuf::from(DEFAULT_FILE);
         if !default_path.exists() {
-            let fresh = Config::default();
-            fresh.write(&default_path).with_context(|| {
+            Config::create_default(&default_path).with_context(|| {
                 format!("creating default config at {}", default_path.display())
             })?;
         }

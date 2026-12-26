@@ -186,6 +186,52 @@ fn update_leaves_the_file_alone_when_the_result_is_invalid() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn saving_refreshes_only_the_exact_old_generated_header() {
+    let dir = tmp_dir("header");
+    let path = dir.join("tor-socks5.ktav");
+    Config::write_onion_services(&path, &[entry("web", None, None)]).unwrap();
+    let onion_path = Config::onion_path(&path);
+
+    // A file with the exact old generated header gets the current one.
+    let stale = fs::read_to_string(&onion_path)
+        .unwrap()
+        .replace(super::HEADER, super::OLD_HEADER);
+    fs::write(&onion_path, &stale).unwrap();
+    Config::update_onion_services(&path, |services| {
+        services.push(entry("api", None, None));
+        Ok(())
+    })
+    .unwrap();
+    let refreshed = fs::read_to_string(&onion_path).unwrap();
+    assert!(refreshed.starts_with(super::HEADER), "{refreshed}");
+    assert!(!refreshed.contains("comments are not kept"), "{refreshed}");
+    assert!(refreshed.contains("web"), "{refreshed}");
+    assert!(refreshed.contains("api"), "{refreshed}");
+
+    // A hand-edited header that does not match the old prefix stays alone.
+    let dir2 = tmp_dir("header-hand");
+    let hand_path = dir2.join("tor-socks5.ktav");
+    Config::write_onion_services(&hand_path, &[entry("web", None, None)]).unwrap();
+    let hand = Config::onion_path(&hand_path);
+    let edited = fs::read_to_string(&hand)
+        .unwrap()
+        .replace(super::HEADER, "## my own notes, do not touch\n");
+    fs::write(&hand, &edited).unwrap();
+    Config::update_onion_services(&hand_path, |services| {
+        services[0].enabled = false;
+        Ok(())
+    })
+    .unwrap();
+    let kept = fs::read_to_string(&hand).unwrap();
+    assert!(
+        kept.starts_with("## my own notes, do not touch\n"),
+        "{kept}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
 #[cfg(unix)]
 #[test]
 fn the_file_is_readable_by_its_owner_only() {
