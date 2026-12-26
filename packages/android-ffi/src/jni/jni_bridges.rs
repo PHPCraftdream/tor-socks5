@@ -83,18 +83,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             Loaded::Defaults(config) => config,
         };
 
-        let sources: Vec<bridge_fetcher::Source> = cfg
-            .bridges
-            .sources
-            .iter()
-            .map(|s| bridge_fetcher::Source {
-                label: s.label.clone(),
-                url: s.url.clone(),
-                headers: s.headers.clone(),
-                cookies: s.cookies.clone(),
-                allow_credentials_cross_origin: s.allow_credentials_cross_origin,
-            })
-            .collect();
+        let sources = crate::engine::filter_fetch_sources(&cfg.bridges.sources);
 
         if sources.is_empty() {
             return env.new_string("").map(|s| s.into_raw()).map_err(|e| {
@@ -153,12 +142,11 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
                 cfg.bridges.clone(),
                 unique,
             ))
-            .map_err(|error| {
+            .inspect_err(|_| {
                 let _ = env.throw_new(
                     "java/lang/RuntimeException",
                     "could not record bridge origins",
                 );
-                error
             })?;
         info!(unique = unique.len(), duplicates, "bridge refresh complete");
 
@@ -263,6 +251,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             config_path: Some(std::path::PathBuf::from(&config_path_str)),
             bridges_cfg: cfg.bridges.clone(),
             resolver_policy: cfg.dns.resolver_policy(),
+            stop: None,
         };
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -280,12 +269,11 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
                 Duration::from_secs(5),
                 &bridge_health,
             ))
-            .map_err(|error| {
+            .inspect_err(|_| {
                 let _ = env.throw_new(
                     "java/lang/RuntimeException",
                     "could not read bridge origins",
                 );
-                error
             })?;
         let alive = round.alive.len();
         let unmeasured = round.unmeasured.len();

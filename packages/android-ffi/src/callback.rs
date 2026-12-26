@@ -42,6 +42,24 @@ impl JavaCallback {
         Arc::new(self)
     }
 
+    pub(crate) fn emit_detached(self: &Arc<Self>, event: BootstrapEvent, generation: u64) {
+        let callback = Arc::clone(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("torsocks5-callback".into())
+            .spawn(move || {
+                dispatch_detached_event(
+                    crate::get_engine(),
+                    event,
+                    generation,
+                    crate::current_engine_generation,
+                    move |event| callback.emit(event),
+                );
+            })
+        {
+            warn!(error = %error, "failed to spawn callback thread");
+        }
+    }
+
     /// Emit a bootstrap event to the Java callback.
     ///
     /// This method:
@@ -139,6 +157,181 @@ impl JavaCallback {
 // already `Send + Sync` in jni 0.21.1 (the crate has audited manual impls
 // for both), so the auto-derived traits on `JavaCallback` are exactly the
 // ones the JNI contract supports: a global ref may be used from any thread.
+
+// ---------------------------------------------------------------------------
+// Delivery gate
+//
+// ENGINE is acquired before the reservation mutex; neither lock is held across Java.
+// ---------------------------------------------------------------------------
+
+/// One live detached-callback delivery on an engine generation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ActiveDelivery {
+    thread: std::thread::ThreadId,
+    generation: u64,
+    /// `true` for terminal `Failed` deliveries: these must never be dropped in
+    /// favour of a competing non-terminal event of the same generation.
+    terminal: bool,
+}
+
+/// Live deliveries, one entry per delivering thread. Held separately from
+/// ENGINE so an emit can hold its reservation with the ENGINE lock released.
+static ACTIVE_DELIVERIES: std::sync::Mutex<Vec<ActiveDelivery>> = std::sync::Mutex::new(Vec::new());
+
+thread_local! {
+    /// Generation the current thread is delivering, while it delivers. Lets
+    /// reentrant `nativeStart`/`nativeStop` calls from inside a Java callback
+    /// method be classified as "same delivery thread".
+    static DELIVERY_GENERATION: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// May the calling context run `nativeStart`? Called with the ENGINE lock
+/// held: an external thread is rejected while any callback delivery is in
+/// flight (a start racing through delivery); the delivery thread itself is
+/// allowed, so an `onFailed` handler can restart synchronously.
+pub(crate) fn start_permitted() -> bool {
+    let caller = std::thread::current().id();
+    !ACTIVE_DELIVERIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|delivery| delivery.thread != caller)
+}
+
+/// May the calling context run `nativeStop`? A delivery thread whose
+/// generation is stale must not stop the newer engine; every other thread —
+/// and a delivery thread whose generation is still current (an `onReady`
+/// stop) — may.
+pub(crate) fn stop_permitted() -> bool {
+    stop_permitted_for(crate::current_engine_generation())
+}
+
+/// [`stop_permitted`] against an explicit current generation, so tests can
+/// pin the generation instead of reading the global.
+fn stop_permitted_for(current: u64) -> bool {
+    match DELIVERY_GENERATION.get() {
+        None => true,
+        Some(delivery_generation) => delivery_generation == current,
+    }
+}
+
+/// Reserve the gate for one delivery of `generation` on the current thread.
+/// MUST be called while the ENGINE lock is held (so the generation check,
+/// slot transition and reservation are atomic with respect to restarts).
+///
+/// Returns `None` (event dropped, reservation not taken) when the generation
+/// is stale, or — for a non-terminal event — when a terminal delivery of the
+/// same or newer generation is already active: progress after a failure must
+/// not be emitted, but a terminal failure itself is always admitted so it can
+/// never be lost to a concurrent non-terminal delivery.
+fn reserve_delivery(
+    generation: u64,
+    terminal: bool,
+    current_generation: impl Fn() -> u64,
+) -> Option<DeliveryGuard> {
+    if current_generation() != generation {
+        return None;
+    }
+    let caller = std::thread::current().id();
+    let mut active = ACTIVE_DELIVERIES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !terminal
+        && active
+            .iter()
+            .any(|d| d.terminal && d.generation >= generation)
+    {
+        return None;
+    }
+    active.push(ActiveDelivery {
+        thread: caller,
+        generation,
+        terminal,
+    });
+    DELIVERY_GENERATION.set(Some(generation));
+    Some(DeliveryGuard { generation })
+}
+
+/// RAII reservation for one callback delivery. Dropping it — normally or on
+/// unwind — removes the active entry and clears the thread-local delivery
+/// generation, reopening the gate.
+struct DeliveryGuard {
+    generation: u64,
+}
+
+impl Drop for DeliveryGuard {
+    fn drop(&mut self) {
+        let caller = std::thread::current().id();
+        ACTIVE_DELIVERIES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|d| !(d.thread == caller && d.generation == self.generation));
+        DELIVERY_GENERATION.set(None);
+    }
+}
+
+/// Production dispatch wrapper for a detached callback event (used by
+/// [`JavaCallback::emit_detached`] and exercised directly by the offline
+/// tests with reentrant closures):
+///
+/// 1. under the ENGINE lock: validate the generation, prepare the slot
+///    (terminal failures park the slot as `Idle` after joining the engine
+///    thread) and take the RAII delivery reservation;
+/// 2. release the ENGINE lock — no mutex is held across Java;
+/// 3. run the emit closure with the reservation held;
+/// 4. release the reservation.
+///
+/// Returns `true` when the event was delivered.
+pub(crate) fn dispatch_detached_event(
+    slot: &std::sync::Mutex<crate::EngineSlot>,
+    event: BootstrapEvent,
+    generation: u64,
+    current_generation: impl Fn() -> u64,
+    emit: impl FnOnce(BootstrapEvent),
+) -> bool {
+    let terminal = matches!(event, BootstrapEvent::Failed(_));
+    let guard = {
+        let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = reserve_delivery(generation, terminal, current_generation);
+        if guard.is_none() {
+            return false;
+        }
+        if !prepare_detached_callback(&mut slot, terminal) {
+            drop(guard);
+            return false;
+        }
+        guard
+    };
+    emit(event);
+    drop(guard);
+    true
+}
+
+/// Under the ENGINE lock (caller holds it): validate the generation and
+/// transition the slot. For a terminal failure the slot only leaves
+/// `Running`/`Stopping` for `Idle` after the engine thread has been joined
+/// (proven dead), so a live old thread and a newer engine can never coexist.
+fn prepare_detached_callback(slot: &mut crate::EngineSlot, terminal_failure: bool) -> bool {
+    if !terminal_failure {
+        return matches!(*slot, crate::EngineSlot::Running(_));
+    }
+    let old = std::mem::replace(slot, crate::EngineSlot::Idle);
+    match old {
+        crate::EngineSlot::Running(handle) => {
+            let _ = handle.thread.join();
+            true
+        }
+        crate::EngineSlot::Stopping(Some(handle)) if handle.thread.is_finished() => {
+            let _ = handle.thread.join();
+            true
+        }
+        other => {
+            *slot = other;
+            false
+        }
+    }
+}
 
 /// A thread-safe wrapper around a Java `BridgeCheckCallback` object (see
 /// `nativeVerifyBridges` in `lib.rs`). Same attach-per-call pattern as
@@ -241,5 +434,101 @@ impl JavaBridgeCheckCallback {
             warn!("onCheckComplete threw an exception; clearing and continuing");
             let _ = env.exception_clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod detached_tests {
+    use super::*;
+    use crate::jni_engine::{acquire_engine_slot_for_start, begin_engine_stop, StopHandoff};
+    use crate::{EngineHandle, EngineSlot};
+    use std::sync::{mpsc, Mutex};
+
+    /// A local `Running` slot for detached-callback tests.
+    fn running_handle(wait_for_stop: bool) -> EngineSlot {
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            if wait_for_stop {
+                let stopped = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async { stop_rx.wait_for(|v| *v).await.is_ok() });
+                assert!(stopped);
+            }
+            let _ = done_tx.send(());
+        });
+        EngineSlot::Running(EngineHandle {
+            stop_tx,
+            done_rx,
+            thread,
+        })
+    }
+
+    fn external_start_permitted() -> bool {
+        std::thread::spawn(start_permitted).join().unwrap()
+    }
+
+    /// One deterministic scenario over a local slot: a Ready delivery keeps
+    /// the gate open for its own generation and closed to external starts,
+    /// the actual stop path (checkout + join) runs inside the delivery; the
+    /// following Failed delivery parks the slot as `Idle` and permits a
+    /// reentrant start; a stale event is suppressed.
+    #[test]
+    fn detached_delivery_gate_ready_failed_stale() {
+        let local = Mutex::new(running_handle(true));
+        let generation = 7;
+
+        assert!(dispatch_detached_event(
+            &local,
+            BootstrapEvent::Ready,
+            generation,
+            || generation,
+            |event| {
+                assert!(matches!(event, BootstrapEvent::Ready));
+                assert!(stop_permitted_for(7));
+                assert!(!stop_permitted_for(8));
+                assert!(!external_start_permitted());
+                let mut slot = local.try_lock().expect("ENGINE lock released for callback");
+                match begin_engine_stop(&mut slot) {
+                    StopHandoff::Checkout(handle) => {
+                        assert!(handle.stop_tx.send(true).is_ok());
+                        handle.thread.join().unwrap();
+                    }
+                    _ => panic!("checkout expected"),
+                }
+            }
+        ));
+        assert!(stop_permitted_for(7));
+
+        *local.lock().unwrap() = running_handle(false);
+
+        let mut stale_emit_ran = false;
+        assert!(!dispatch_detached_event(
+            &local,
+            BootstrapEvent::Ready,
+            generation + 1,
+            || generation,
+            |_| {
+                stale_emit_ran = true;
+            }
+        ));
+        assert!(!stale_emit_ran);
+
+        assert!(dispatch_detached_event(
+            &local,
+            BootstrapEvent::Failed("test".into()),
+            generation,
+            || generation,
+            |_| {
+                assert!(start_permitted());
+                assert!(!external_start_permitted());
+                assert!(matches!(*local.try_lock().unwrap(), EngineSlot::Idle));
+                let mut slot = local.try_lock().unwrap();
+                acquire_engine_slot_for_start(&mut slot)
+                    .expect("reentrant start permitted after Failed");
+            }
+        ));
+        assert!(start_permitted());
     }
 }
