@@ -23,7 +23,9 @@
 //!     if the callback is null.
 //!   - `java.lang.IllegalStateException` — if the engine is already running (call `nativeStop` first),
 //!     the engine is still shutting down after a previous `nativeStop` (call `nativeStop` again or
-//!     wait), or if bridges require a pluggable transport but `TOR_PT_BINARY` env var is not set.
+//!     wait), if another thread calls `nativeStart` during detached `onReady`/`onFailed` delivery,
+//!     or if bridges require a pluggable transport but `TOR_PT_BINARY` env var is not set. A
+//!     reentrant start from that callback's own delivery thread is allowed.
 //!   - `java.lang.RuntimeException` — if the config file is missing/malformed/unparseable, or the
 //!     engine thread could not be spawned, or a panic occurs.
 //!
@@ -37,9 +39,10 @@
 //! - **Behavior:** Stops the engine gracefully. Idempotent — safe to call when already stopped.
 //!   On the 10s timeout the engine handle stays parked in the slot: status becomes `Error:<message>`,
 //!   a repeated `nativeStop` re-waits on the same handle, and `nativeStart` is refused until the
-//!   stop resolves. As soon as the engine thread has finished, the slot returns to `Idle` and a
-//!   new `nativeStart` is accepted without restarting the process; a process restart is only
-//!   needed if the engine thread is genuinely wedged (still not finished after repeated stops).
+//!   stop resolves. After the engine thread finishes, the next `nativeStart` joins it and reclaims
+//!   the slot before accepting a new start; a process restart is only needed if the engine thread
+//!   is genuinely wedged (still not finished after repeated stops). A stale detached callback
+//!   thread's `nativeStop` is ignored; reentrant stop from the current generation is allowed.
 //! - **Error Signaling:** Throws `java.lang.RuntimeException` if the engine thread did not
 //!   exit within the 10s shutdown timeout (the engine stays wedged, holding the Tor state
 //!   directory; if the engine thread remains wedged, process recovery may be required. Never throws
@@ -59,7 +62,10 @@
 //! dedicated thread; its callback methods are `onBridgeChecked(String bridgeLine, boolean
 //! reachable, long latencyMs, String error)` with signature
 //! `(Ljava/lang/String;ZJLjava/lang/String;)V`, then `onCheckComplete()` with signature `()V`.
-//! `error` is null on success; `latencyMs` is zero on failure.
+//! `error` is null on success; `latencyMs` is zero on failure. Completion may run synchronously
+//! on the JNI caller thread before return for invalid arguments after callback capture, an
+//! overlapping batch, or worker-thread spawn failure. Admitted checks and completion run on the
+//! worker thread. Callbacks must be thread-safe.
 //!
 //! ### `nativeGetStatus`
 //!
@@ -130,7 +136,11 @@
 //!
 //! - JNI entry points are wrapped in `catch_unwind` to prevent panics from crossing the
 //!   FFI boundary (Rust 1.81+ aborts the process otherwise).
-//! - Global state is protected by `std::sync::Mutex` and is never held across `.await` points.
+//! - **Single engine slot.** One engine per process: a start while running or stopping is refused.
+//!   JNI entry points are synchronous and guarded by `std::sync::Mutex` that is never held across
+//!   `.await` points. During detached `onReady`/`onFailed` delivery, starts from other threads throw
+//!   `IllegalStateException`; same-thread reentrant start/stop is allowed, while stale callback
+//!   thread stops are ignored.
 //! - The callback runs on Tokio worker threads; `onProgress` and `onBlocked` are non-terminal
 //!   and must not block or stop the engine. `onReady` and terminal `onFailed` are dispatched on
 //!   separate detached callback threads; the failed-event callback waits for the engine thread

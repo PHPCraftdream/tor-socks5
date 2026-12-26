@@ -1,25 +1,58 @@
-use super::{global_pre_endpoint, native_start_listen_addr, reject_unserved_account_pre_routes};
+use super::diagnostics::{load_bridge_store_logged_with, native_start_listen_addr_with_throw};
+use super::{global_pre_endpoint, reject_unserved_account_pre_routes};
 use auth::{User, UsersConfig};
 use bridge_line::BridgeLine;
 use proxy_config::{BridgesConfig, Config, PoolOverride, ProxyPool, Socks5Endpoint};
 
 #[test]
-fn native_start_requires_a_listen_address() {
-    let error = native_start_listen_addr(&[]).unwrap_err().to_string();
-    assert!(error.contains("no addresses configured"), "{error}");
+fn native_start_empty_listen_throws_runtime_exception_through_production_path() {
+    let mut thrown = Vec::new();
+    let result = native_start_listen_addr_with_throw(&[], |class, message| {
+        thrown.push((class.to_owned(), message.to_owned()))
+    });
+    assert!(result.is_err());
+    assert_eq!(thrown.len(), 1);
+    assert_eq!(thrown[0].0, "java/lang/RuntimeException");
+    assert!(thrown[0].1.contains("no addresses configured"));
+}
+
+#[test]
+fn native_start_valid_listen_does_not_throw() {
+    let mut thrown = Vec::new();
+    let result =
+        native_start_listen_addr_with_throw(&["127.0.0.1:9050".to_owned()], |class, message| {
+            thrown.push((class.to_owned(), message.to_owned()))
+        });
+    assert_eq!(result.unwrap(), "127.0.0.1:9050".parse().unwrap());
+    assert!(thrown.is_empty());
+}
+
+#[test]
+fn bridge_store_load_failure_logs_without_error_details() {
+    let mut warnings = Vec::new();
+    let dir = tempfile::tempdir().unwrap();
+    let result = load_bridge_store_logged_with(dir.path().to_path_buf(), |message| {
+        warnings.push(message.to_owned())
+    });
+    assert!(result.is_err());
+    assert_eq!(warnings, ["could not load bridge store"]);
 }
 
 #[test]
 fn native_start_uses_the_first_listen_address() {
-    let address =
-        native_start_listen_addr(&["127.0.0.1:9050".to_owned(), "127.0.0.1:9051".to_owned()])
-            .unwrap();
-    assert_eq!(address, "127.0.0.1:9050".parse().unwrap());
+    assert_eq!(
+        native_start_listen_addr_with_throw(
+            &["127.0.0.1:9050".to_owned(), "127.0.0.1:9051".to_owned()],
+            |_, _| panic!("valid listener must not throw"),
+        )
+        .unwrap(),
+        "127.0.0.1:9050".parse().unwrap()
+    );
 }
 
 #[test]
 fn native_start_rejects_an_invalid_listen_address() {
-    let error = native_start_listen_addr(&["not-an-address".to_owned()])
+    let error = native_start_listen_addr_with_throw(&["not-an-address".to_owned()], |_, _| {})
         .unwrap_err()
         .to_string();
     assert!(error.contains("parsing listen address"), "{error}");

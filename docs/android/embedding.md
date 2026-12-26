@@ -31,14 +31,14 @@ public static native void nativeVerifyBridges(String configPath, String bridgeLi
 public static native void nativeCancelVerify();
 ```
 
-`nativeStart` performs synchronous config/auth file reads and setup before spawning the engine thread, so it is not purely nonblocking; call it off the main thread. Bootstrap `onReady` and terminal `onFailed` run on separate detached callback threads; delivery of `onFailed` waits for the failed engine thread to join. `onProgress` and `onBlocked` are non-terminal and must not block or stop the engine. Use the service worker for JNI calls and callback handling.
+`nativeStart` performs synchronous config/auth file reads and setup before spawning the engine thread, so it is not purely nonblocking; call it off the main thread. Bootstrap `onReady` and terminal `onFailed` run on separate detached callback threads; delivery of `onFailed` waits for the failed engine thread to join. During either detached `Ready` or `Failed` delivery, a `nativeStart` from another thread throws `IllegalStateException`; a reentrant start from the callback's own thread is allowed (notably retry from `onFailed`). A reentrant `nativeStop` is allowed on the current generation; a stale callback thread's stop is ignored so it cannot stop a newer engine. `onProgress` and `onBlocked` are non-terminal and must not block or stop the engine. Use the service worker for JNI calls and callback handling.
 
 Pruned and auto-fetched bridge queues are independently persisted per config path, deduplicated, bounded to 512 entries, and drop the oldest entry when full. Legacy no-argument drains use the last started config path; drain them after successful start. The `...ForPath(String)` methods explicitly select a config and can drain queued entries across process restarts.
 
 - `nativeStop` is idempotent. On the 10-second shutdown timeout the engine
   handle stays parked in the slot (`Stopping`) and `nativeStart` is refused
-  until the stop resolves; once the engine thread has finished the slot returns
-  to `Idle` and a new start is accepted without restarting the process. A
+  until the stop resolves; once the engine thread has finished, the next
+  `nativeStart` joins it and reclaims the slot before accepting a new start. A
   process restart is only needed if the engine thread is genuinely wedged.
 - `nativeGetStatus` returns one of `"Off"`, `"Starting:N"`, `"On:ADDR"`,
   `"Stopping"`, `"Error:MESSAGE"`; it never throws (`null` + log on error).
@@ -59,7 +59,7 @@ interface BootstrapCallback {
 
 Each bootstrap event attaches the invoking thread to the JVM and detaches after dispatch. `onReady` and terminal `onFailed` are emitted on separate detached callback threads; the failed event's callback thread waits for the engine thread to join. Non-terminal progress/blocked callbacks must remain nonblocking and must not stop the engine.
 
-`BridgeCheckCallback` is called from verification's background thread:
+`Verification callback interface:`
 
 ```java
 interface BridgeCheckCallback {
@@ -68,7 +68,7 @@ interface BridgeCheckCallback {
 }
 ```
 
-`error` is null on success and `latencyMs` is zero on failure. Only one bridge verification may be active at a time; `nativeCancelVerify()` requests cancellation. Verification callbacks must be thread-safe.
+`onCheckComplete` is the verification completion signal. It may be delivered synchronously on the JNI caller thread, before `nativeVerifyBridges` returns, when arguments are invalid after callback capture, another batch is already admitted, or worker-thread spawn fails. Once admitted and spawned, checks and completion run on the verification worker thread. Treat the callback as thread-agnostic; it may be called inline during the JNI call. Only one verification batch may run per process; cancel it with `nativeCancelVerify()`. `onBridgeChecked` receives a null `error` on success and zero `latencyMs` on failure.
 
 ## Process limitations
 
@@ -82,11 +82,17 @@ interface BridgeCheckCallback {
   getter from the wrong process reads a permanently-empty copy.
 - **Single engine slot.** One engine per process: a start while running or
   stopping is refused. JNI entry points are synchronous and guarded by a
-  `std::sync::Mutex` that is never held across `.await` points.
-- **State directory lock.** On shutdown the engine drops the Tor tunnel, waits
-  briefly for arti to release the state directory lock, then exits — a
-  too-quick stop/start cycle can otherwise fail with "state directory is in
-  use".
+  `std::sync::Mutex` that is never held across `.await` points. During detached
+  `onReady`/`onFailed` delivery, a start from another thread throws
+  `IllegalStateException`; reentrant calls on that callback thread are allowed.
+  A stale callback thread's `nativeStop` is ignored.
+- **Bridge-store reads and verification scratch.** A bridge-store read failure
+  from the UI is logged directly to logcat as a warning. Verification scratch
+  batches are removed on normal cleanup; unmarked scratch directories are
+  retained by the conservative stale-scratch sweep. Lock acquisition waits are
+  stop-aware, but disk I/O itself is not preemptible by cancellation. The Tor state
+  directory must not be shared by concurrent engine processes; its lock is held
+  for the lifetime of the engine.
 - **Pluggable transports** require `TOR_PT_BINARY` to point at the PT
   executable before `nativeStart`; the PT is re-exec'd by the library itself.
 - **Bridge sources:** a fresh config gets the updated default sources. Existing configs

@@ -1,8 +1,8 @@
 use super::*;
 
 #[path = "verify/cancel.rs"]
-mod cancel;
-use cancel::stop_wait;
+pub(crate) mod cancel;
+pub(crate) use cancel::cancellable;
 #[path = "verify/batch_slot.rs"]
 mod batch_slot;
 #[path = "verify/completion.rs"]
@@ -490,16 +490,18 @@ pub(super) fn check_one_bridge(
 ) -> std::result::Result<Duration, String> {
     let run = |check: arti_wrapper::BridgeCheckSettings| {
         drive_check_future(async {
-            tokio::select! {
-                biased;
-                _ = stop_wait(stop.clone()) => Err("bridge check cancelled".to_owned()),
-                result = arti_wrapper::TorTunnel::verify_bridge_reachable(
+            cancellable(
+                stop.clone(),
+                arti_wrapper::TorTunnel::verify_bridge_reachable(
                     check,
                     (engine::LIVE_PROBE_TARGET, engine::LIVE_PROBE_PORT),
                     bootstrap_timeout,
                     probe_timeout,
-                ) => result.map_err(|e| e.to_string()),
-            }
+                ),
+            )
+            .await
+            .map_err(|()| "bridge check cancelled".to_owned())?
+            .map_err(|e| e.to_string())
         })
     };
     let reap = |token: &[u8], name: &[u8]| pt_reap::kill_own_state_children(token, name);

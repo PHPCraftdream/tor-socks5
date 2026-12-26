@@ -22,7 +22,9 @@ impl BatchScratchGuard {
                 "not a real scratch batch directory",
             ));
         }
-        let file = open_lock(&path)?;
+        // Publish the marker before locking. A sweeper refuses recent markers,
+        // closing the interval between marker creation and lock acquisition.
+        let file = open_lock_create(&path)?;
         persist_lock::file_lock::try_lock(&file)
             .map_err(|e| io::Error::new(io::ErrorKind::WouldBlock, e.to_string()))?;
         Ok(Self { path, _file: file })
@@ -39,20 +41,29 @@ impl Drop for BatchScratchGuard {
     }
 }
 
-fn open_lock(dir: &Path) -> io::Result<File> {
+fn open_lock_create(dir: &Path) -> io::Result<File> {
     std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(false)
+        .create_new(true)
         .open(dir.join(LOCK_NAME))
+}
+
+fn open_existing_lock(dir: &Path) -> io::Result<File> {
+    let path = dir.join(LOCK_NAME);
+    let metadata = fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid scratch lock",
+        ));
+    }
+    std::fs::OpenOptions::new().write(true).open(path)
 }
 
 fn known_batch_name(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    // Original batch_scratch_dir format is `{kind}-{pid}-{sequence}`; known
-    // kinds only. Numeric suffixes prevent unrelated directories being swept.
     ["bridge-check", "circuit-verify"].iter().any(|kind| {
         name.strip_prefix(&format!("{kind}-"))
             .and_then(|s| s.split_once('-'))
@@ -65,7 +76,7 @@ fn known_batch_name(name: &std::ffi::OsStr) -> bool {
     })
 }
 
-/// Remove only stale, unlocked batch directories matching the known naming scheme.
+/// Remove only stale, marked, unlocked batch directories matching the known naming scheme.
 pub(crate) fn sweep(root: &Path, now: SystemTime) -> io::Result<()> {
     if !is_real_dir(root) {
         return Ok(());
@@ -86,7 +97,17 @@ pub(crate) fn sweep(root: &Path, now: SystemTime) -> io::Result<()> {
         if age(now, &meta) < MIN_AGE {
             continue;
         }
-        let file = match open_lock(&path) {
+        // An absent marker means this directory is not owned by this protocol.
+        let marker = path.join(LOCK_NAME);
+        let marker_meta = match fs::symlink_metadata(&marker) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+            _ => continue,
+        };
+        // Important for an adopter that has created the marker but not locked it yet.
+        if age(now, &marker_meta) < MIN_AGE {
+            continue;
+        }
+        let file = match open_existing_lock(&path) {
             Ok(f) => f,
             Err(_) => continue,
         };
@@ -97,11 +118,18 @@ pub(crate) fn sweep(root: &Path, now: SystemTime) -> io::Result<()> {
             Ok(m) => m,
             Err(_) => continue,
         };
-        if !current.is_dir() || current.file_type().is_symlink() || age(now, &current) < MIN_AGE {
+        let current_marker = match fs::symlink_metadata(&marker) {
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
+            _ => continue,
+        };
+        if !current.is_dir()
+            || current.file_type().is_symlink()
+            || age(now, &current) < MIN_AGE
+            || age(now, &current_marker) < MIN_AGE
+        {
             continue;
         }
-        // Never recurse through a child symlink: if any exists, preserve the
-        // entire directory rather than risk traversing an unsafe tree.
+        // Never recurse through a child symlink: preserve the entire directory.
         let safe = fs::read_dir(&path)?.all(|e| {
             e.ok().is_some_and(|e| {
                 fs::symlink_metadata(e.path()).is_ok_and(|m| !m.file_type().is_symlink())
@@ -128,14 +156,18 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn sweeps_stale_unlocked_known_batch_and_retains_live_and_unrelated() {
+    fn sweeps_only_stale_marked_known_batch_and_retains_live_and_unrelated() {
         let root = tempdir().unwrap();
         let stale = root.path().join("bridge-check-123-4");
         fs::create_dir(&stale).unwrap();
-        let file = stale.join("old");
-        fs::write(&file, b"x").unwrap();
+        let marker = open_lock_create(&stale).unwrap();
+        drop(marker);
         // Directory timestamps are platform-dependent; advance deterministic
         // sweep time sufficiently beyond the freshly-created entry.
+        fs::write(stale.join("old"), b"x").unwrap();
+
+        let unowned = root.path().join("bridge-check-123-6");
+        fs::create_dir(&unowned).unwrap();
         let live = root.path().join("bridge-check-123-5");
         fs::create_dir(&live).unwrap();
         let owner = BatchScratchGuard::adopt(live.clone()).unwrap();
@@ -144,6 +176,8 @@ mod tests {
         sweep(root.path(), SystemTime::now() + MIN_AGE * 2).unwrap();
         assert!(!stale.exists());
         assert!(live.exists());
+        assert!(unowned.exists());
+        assert!(!unowned.join(LOCK_NAME).exists());
         assert!(unrelated.exists());
         drop(owner);
     }

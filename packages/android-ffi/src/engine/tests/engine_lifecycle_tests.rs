@@ -61,6 +61,7 @@ fn concurrent_store_writers_do_not_lose_each_others_updates() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let store_path = BridgeStore::resolve_path(cfg_path.as_path());
 
@@ -156,6 +157,7 @@ fn concurrent_store_writers_do_not_lose_each_others_updates() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let source_bridge = source_bridge.clone();
     let b_handle = std::thread::spawn(move || {
@@ -248,6 +250,7 @@ fn failed_circuit_verify_batch_advances_the_due_queue() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let store_path = BridgeStore::resolve_path(cfg_path.as_path());
 
@@ -348,6 +351,7 @@ async fn async_bridge_store_persistence_runs_on_blocking_pool() {
         config_path: Some(cfg_path),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
     let bridge = "webtunnel 192.0.2.44:443 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA url=https://bridge.example.test/x"
         .parse::<BridgeLine>()
@@ -615,6 +619,7 @@ fn persist_and_rank_probe_ranks_alive_by_stability() {
         config_path: Some(cfg_path.clone()),
         bridges_cfg: BridgesConfig::default(),
         resolver_policy: bridge_probe::ResolverPolicy::default(),
+        stop: None,
     };
 
     let ch2 =

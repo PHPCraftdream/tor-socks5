@@ -231,6 +231,7 @@ pub(crate) struct BridgeHealthContext {
     pub bridges_cfg: BridgesConfig,
     /// Resolver policy for hostname-bearing bridge lines.
     pub resolver_policy: bridge_probe::ResolverPolicy,
+    pub(crate) stop: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 /// Connection policy shared by the accept loop and each spawned client task.
@@ -538,8 +539,14 @@ async fn engine_async(
         // further down, which is never reached if bridges never come up -- nativeStop would
         // then block for its full 10s timeout instead of returning immediately.
         let preferred = preferred_transport_bridges(&settings.bridges, &bridge_health);
-        let active_probe_bridges =
-            select_active_probe_bridges_async(&preferred, &bridge_health).await;
+        let Ok(active_probe_bridges) = crate::jni_verify::cancel::cancellable(
+            stop_rx.clone(),
+            select_active_probe_bridges_async(&preferred, &bridge_health),
+        )
+        .await
+        else {
+            return Ok(());
+        };
         let probing_all_configured = active_probe_bridges.len() == settings.bridges.len();
         info!(
             count = active_probe_bridges.len(),
@@ -555,7 +562,15 @@ async fn engine_async(
             round = bridge_probe::probe_round_with_policy(active_probe_bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
         };
 
-        persist_and_rank_probe_async(&active_probe_bridges, &mut round, &bridge_health).await;
+        if crate::jni_verify::cancel::cancellable(
+            stop_rx.clone(),
+            persist_and_rank_probe_async(&active_probe_bridges, &mut round, &bridge_health),
+        )
+        .await
+        .is_err()
+        {
+            return Ok(());
+        }
         let mut alive = std::mem::take(&mut round.alive);
 
         // A stale health store must not make a new installation unusable. If none of the
@@ -576,7 +591,15 @@ async fn engine_async(
                 }
                 round = bridge_probe::probe_round_with_policy(settings.bridges.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
             };
-            persist_and_rank_probe_async(&settings.bridges, &mut round, &bridge_health).await;
+            if crate::jni_verify::cancel::cancellable(
+                stop_rx.clone(),
+                persist_and_rank_probe_async(&settings.bridges, &mut round, &bridge_health),
+            )
+            .await
+            .is_err()
+            {
+                return Ok(());
+            }
             alive = std::mem::take(&mut round.alive);
         }
 

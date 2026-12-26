@@ -678,7 +678,15 @@ pub(super) async fn stall_watchdog(
                     _ = reprobe_stop_rx.changed() => return,
                     round = bridge_probe::probe_round_with_policy(reprobe_bridges.clone(), BRIDGE_REPROBE_TIMEOUT, reprobe_health.resolver_policy) => round,
                 };
-                persist_and_rank_probe_async(&reprobe_bridges, &mut round, &reprobe_health).await;
+                if crate::jni_verify::cancel::cancellable(
+                    reprobe_stop_rx.clone(),
+                    persist_and_rank_probe_async(&reprobe_bridges, &mut round, &reprobe_health),
+                )
+                .await
+                .is_err()
+                {
+                    return;
+                }
                 let alive = std::mem::take(&mut round.alive);
                 debug!(
                     alive = alive.len(),
@@ -720,13 +728,29 @@ pub(super) async fn stall_watchdog(
                             );
                         }
                     }
-                    persist_bridge_sources_async(outcomes, &reprobe_health).await;
+                    if crate::jni_verify::cancel::cancellable(
+                        reprobe_stop_rx.clone(),
+                        persist_bridge_sources_async(outcomes, &reprobe_health),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return;
+                    }
                     let (unique, duplicates) = bridge_fetcher::dedup_bridges(fetched);
                     info!(
                         unique = unique.len(),
                         duplicates, "watchdog: bridge auto-fetch complete"
                     );
-                    record_auto_fetched_bridges(reprobe_health.config_path.as_deref(), unique);
+                    if !record_auto_fetched_bridges(
+                        reprobe_health.config_path.as_deref(),
+                        unique,
+                        reprobe_stop_rx.clone(),
+                    )
+                    .await
+                    {
+                        return;
+                    }
                 }
             });
         }

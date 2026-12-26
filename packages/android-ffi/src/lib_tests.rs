@@ -157,6 +157,23 @@ fn test_progress_to_percent() {
     }
 }
 
+#[test]
+fn timeout_status_is_published_before_parker_drop() {
+    use std::cell::Cell;
+
+    struct DropObserver<'a>(&'a Cell<bool>);
+    impl Drop for DropObserver<'_> {
+        fn drop(&mut self) {
+            assert!(self.0.get(), "parker released before timeout publication");
+        }
+    }
+
+    let published = Cell::new(false);
+    let parker = DropObserver(&published);
+    publish_timeout(parker, |_| published.set(true));
+    assert!(published.get());
+}
+
 /// TS3-05 regression -- the core state-machine choreography: an engine that
 /// is wedged on teardown (its worker thread is still parked, `done_rx` never
 /// fires) must keep the slot in `Stopping`, so a parallel `nativeStart` is

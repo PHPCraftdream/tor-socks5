@@ -38,6 +38,14 @@
 
 use proxy_config::Config;
 
+/// Emit a warning directly to the platform logging sink.
+pub(crate) fn warn(message: &str) {
+    #[cfg(target_os = "android")]
+    android::write_warning(message);
+    #[cfg(not(target_os = "android"))]
+    tracing::warn!("{}", message);
+}
+
 /// Initialize the process-wide `tracing` subscriber for this crate.
 ///
 /// Must only be called once per process — callers are responsible for
@@ -205,6 +213,11 @@ mod android {
             // silently dropping it.
             let _ = io::Write::flush(self);
         }
+    }
+
+    pub(super) fn write_warning(message: &str) {
+        AndroidLogWriter::new(super::android_log_priority(tracing::Level::WARN))
+            .emit_line(message.as_bytes());
     }
 
     /// [`MakeWriter`] that hands `tracing_subscriber::fmt` a fresh

@@ -239,6 +239,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             config_path: Some(std::path::PathBuf::from(&config_path_str)),
             bridges_cfg: cfg.bridges.clone(),
             resolver_policy: cfg.dns.resolver_policy(),
+            stop: None,
         };
 
         let rt = tokio::runtime::Builder::new_current_thread()

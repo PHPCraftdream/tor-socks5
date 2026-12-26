@@ -6,31 +6,75 @@ pub(super) async fn stop_wait(mut stop: tokio::sync::watch::Receiver<bool>) {
     let _ = stop.wait_for(|stopped| *stopped).await;
 }
 
+/// Run a check until it completes or the stop channel requests cancellation.
+pub(crate) async fn cancellable<T>(
+    stop: tokio::sync::watch::Receiver<bool>,
+    check: impl std::future::Future<Output = T>,
+) -> Result<T, ()> {
+    tokio::select! {
+        biased;
+        _ = stop_wait(stop) => Err(()),
+        result = check => Ok(result),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::stop_wait;
+    use super::cancellable;
+    use std::{
+        cell::Cell,
+        future::{poll_fn, Future},
+        pin::{pin, Pin},
+        task::{Context, Poll, Waker},
+    };
     use tokio::sync::watch;
 
-    #[tokio::test]
-    async fn pre_cancelled_returns_immediately() {
-        let (_tx, rx) = watch::channel(true);
-        tokio::time::timeout(std::time::Duration::from_millis(50), stop_wait(rx))
-            .await
-            .expect("pre-cancelled receiver must resolve");
+    fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        let waker = Waker::noop();
+        Pin::new(future).poll(&mut Context::from_waker(waker))
     }
 
-    #[tokio::test]
-    async fn pending_check_is_cancelled() {
+    #[test]
+    fn pending_check_polled_before_cancel_then_cancelled() {
         let (tx, rx) = watch::channel(false);
-        let check = std::future::pending::<()>();
-        let task = tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = stop_wait(rx) => true,
-                _ = check => false,
-            }
+        let check = Cell::new(false);
+        let check_future = poll_fn(|_| {
+            check.set(true);
+            Poll::<()>::Pending
         });
+        let mut future = pin!(cancellable(rx, check_future));
+        assert!(poll_once(&mut future).is_pending());
+        assert!(check.get());
         tx.send(true).expect("receiver remains open");
-        assert!(task.await.expect("task must complete"));
+        assert_eq!(poll_once(&mut future), Poll::Ready(Err(())));
+    }
+
+    #[test]
+    fn pre_cancelled_returns_without_polling_check() {
+        let (_tx, rx) = watch::channel(true);
+        let check = Cell::new(false);
+        let check_future = poll_fn(|_| {
+            check.set(true);
+            Poll::<()>::Pending
+        });
+        let mut future = pin!(cancellable(rx, check_future));
+        assert_eq!(poll_once(&mut future), Poll::Ready(Err(())));
+        assert!(!check.get());
+    }
+
+    #[test]
+    fn sender_closure_cancels() {
+        let (tx, rx) = watch::channel(false);
+        let mut future = pin!(cancellable(rx, std::future::pending::<()>()));
+        assert!(poll_once(&mut future).is_pending());
+        drop(tx);
+        assert_eq!(poll_once(&mut future), Poll::Ready(Err(())));
+    }
+
+    #[test]
+    fn normal_completion_returns_value() {
+        let (_tx, rx) = watch::channel(false);
+        let mut future = pin!(cancellable(rx, std::future::ready(42)));
+        assert_eq!(poll_once(&mut future), Poll::Ready(Ok(42)));
     }
 }

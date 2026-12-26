@@ -170,7 +170,10 @@ pub(crate) fn persist_and_rank_probe(
     }
 
     let store_path = bridge_store_path(bridge_health.config_path.as_deref());
-    let (_process_lock, _path_lock) = match bridge_store_write_lock(&store_path) {
+    let (_process_lock, _path_lock) = match bridge_store_write_lock_with_stop(
+        &store_path,
+        bridge_health.stop.as_ref(),
+    ) {
         Ok(guards) => guards,
         Err(error) => {
             warn!(path = %store_path.display(), error = %error, "could not lock bridge health store");
@@ -199,7 +202,11 @@ pub(crate) fn persist_and_rank_probe(
                     count = pruned.len(),
                     "bridges crossed max_fails/max_circuit_fails, pruning"
                 );
-                record_pruned_bridges(bridge_health.config_path.as_deref(), pruned);
+                super::handoff::record_pruned(
+                    bridge_health.config_path.as_deref(),
+                    pruned,
+                    bridge_health.stop.as_ref(),
+                );
             }
             if let Err(e) = store.save() {
                 warn!(path = %store_path.display(), error = %e, "could not persist bridge health store");
@@ -351,7 +358,10 @@ pub(super) fn persist_bridge_sources(
         return;
     }
     let path = bridge_store_path(bridge_health.config_path.as_deref());
-    let (_process_lock, _path_lock) = match bridge_store_write_lock(&path) {
+    let (_process_lock, _path_lock) = match bridge_store_write_lock_with_stop(
+        &path,
+        bridge_health.stop.as_ref(),
+    ) {
         Ok(guards) => guards,
         Err(error) => {
             warn!(path = %path.display(), error = %error, "could not lock bridge health store for source attribution");
@@ -458,7 +468,15 @@ pub(super) async fn cold_start_rescue_fetch(
             );
         }
     }
-    persist_bridge_sources_async(outcomes, bridge_health).await;
+    if crate::jni_verify::cancel::cancellable(
+        stop_rx.clone(),
+        persist_bridge_sources_async(outcomes, bridge_health),
+    )
+    .await
+    .is_err()
+    {
+        return ColdStartRescue::StopRequested;
+    }
     let (unique, duplicates) = bridge_fetcher::dedup_bridges(fetched);
     info!(
         unique = unique.len(),
@@ -467,14 +485,30 @@ pub(super) async fn cold_start_rescue_fetch(
     if unique.is_empty() {
         return ColdStartRescue::Alive(Vec::new());
     }
-    record_auto_fetched_bridges(bridge_health.config_path.as_deref(), unique.clone());
+    if !record_auto_fetched_bridges(
+        bridge_health.config_path.as_deref(),
+        unique.clone(),
+        stop_rx.clone(),
+    )
+    .await
+    {
+        return ColdStartRescue::StopRequested;
+    }
 
     let mut round = tokio::select! {
         biased;
         _ = stop_rx.changed() => return ColdStartRescue::StopRequested,
         round = bridge_probe::probe_round_with_policy(unique.clone(), Duration::from_secs(5), bridge_health.resolver_policy) => round,
     };
-    persist_and_rank_probe_async(&unique, &mut round, bridge_health).await;
+    if crate::jni_verify::cancel::cancellable(
+        stop_rx.clone(),
+        persist_and_rank_probe_async(&unique, &mut round, bridge_health),
+    )
+    .await
+    .is_err()
+    {
+        return ColdStartRescue::StopRequested;
+    }
     ColdStartRescue::Alive(std::mem::take(&mut round.alive))
 }
 
@@ -483,7 +517,10 @@ pub(super) fn persist_warm_results(pool: &WarmPool, bridge_health: &BridgeHealth
         return;
     }
     let path = bridge_store_path(bridge_health.config_path.as_deref());
-    let (_process_lock, _path_lock) = match bridge_store_write_lock(&path) {
+    let (_process_lock, _path_lock) = match bridge_store_write_lock_with_stop(
+        &path,
+        bridge_health.stop.as_ref(),
+    ) {
         Ok(guards) => guards,
         Err(error) => {
             warn!(path = %path.display(), error = %error, "could not lock bridge health store for warm pool");
@@ -548,7 +585,10 @@ pub(super) fn persist_circuit_verify_results(
         return;
     }
     let path = bridge_store_path(bridge_health.config_path.as_deref());
-    let (_process_lock, _path_lock) = match bridge_store_write_lock(&path) {
+    let (_process_lock, _path_lock) = match bridge_store_write_lock_with_stop(
+        &path,
+        bridge_health.stop.as_ref(),
+    ) {
         Ok(guards) => guards,
         Err(error) => {
             warn!(path = %path.display(), error = %error, "could not lock bridge health store for circuit verification");
@@ -848,11 +888,29 @@ pub(super) static BRIDGE_STORE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new()
 pub(crate) fn bridge_store_write_lock(
     path: &std::path::Path,
 ) -> anyhow::Result<(std::sync::MutexGuard<'static, ()>, persist_lock::PathLock)> {
-    let process_guard = BRIDGE_STORE_WRITE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let path_guard = persist_lock::PathLock::acquire_bounded(path, persist_lock::CLI_LOCK_WAIT)?;
+    bridge_store_write_lock_with_stop(path, None)
+}
+
+pub(crate) fn bridge_store_write_lock_with_stop(
+    path: &std::path::Path,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> anyhow::Result<(std::sync::MutexGuard<'static, ()>, persist_lock::PathLock)> {
+    let path_guard = super::handoff::lock_for_write(path, stop)?;
+    let process_guard = loop {
+        if stop.is_some_and(|rx| *rx.borrow() || rx.has_changed().is_err()) {
+            anyhow::bail!("bridge-store lock cancelled");
+        }
+        match BRIDGE_STORE_WRITE_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .try_lock()
+        {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                std::thread::sleep(Duration::from_millis(25))
+            }
+        }
+    };
     Ok((process_guard, path_guard))
 }
 
@@ -912,23 +970,13 @@ pub(crate) fn get_current_tunnel() -> Option<TorTunnel> {
         .clone()
 }
 
-// handoff queue implementations live in `handoff.rs`; these wrappers preserve the existing
-// no-argument JNI behavior for the in-process queue. Path-aware JNI drains address durable queues.
-pub(super) fn record_pruned_bridges(path: Option<&std::path::Path>, pruned: Vec<BridgeLine>) {
-    super::handoff::record_pruned(path, pruned);
-}
 pub(crate) fn take_pruned_bridges() -> Vec<BridgeLine> {
     super::handoff::take_pruned(super::handoff::last_config_path().as_deref())
 }
 pub(crate) fn take_pruned_bridges_for_path(path: &std::path::Path) -> Vec<BridgeLine> {
     super::handoff::take_pruned(Some(path))
 }
-pub(super) fn record_auto_fetched_bridges(
-    path: Option<&std::path::Path>,
-    fetched: Vec<BridgeLine>,
-) {
-    super::handoff::record_auto_fetched(path, fetched);
-}
+pub(super) use super::handoff::record_auto_fetched_bridges;
 pub(crate) fn take_auto_fetched_bridges() -> Vec<BridgeLine> {
     super::handoff::take_auto_fetched(super::handoff::last_config_path().as_deref())
 }
