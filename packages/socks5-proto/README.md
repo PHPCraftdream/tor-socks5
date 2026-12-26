@@ -57,9 +57,10 @@ timeout, or cancellation**: partial framing cannot be resumed.
 Both current hosts have 256-connection caps. Those permits do not bound work
 surviving handshake cancellation, so the adapter also has one process-wide gate
 for **256 queued or running blocking verifications**, matching the host cap and
-shared across listeners and verifier instances. At the current host KDF's 5 MiB
-per verification this budgets 1280 MiB of KDF memory, excluding overhead; custom
-verifiers must bound their own
+shared across listeners and verifier instances. This is a protocol-side slot
+count, separate from the authenticator's own bound: the current host verifier
+runs at most four active Argon2 login jobs concurrently (~19 MiB each, ~76 MiB
+of KDF memory, excluding overhead); custom verifiers must bound their own
 memory and duration. Full admission rejects the newest attempt immediately via
 SDK authentication failure framing, with no verifier invocation or wait queue.
 The permit moves into the blocking closure and survives deadline/cancellation

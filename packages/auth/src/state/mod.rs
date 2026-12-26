@@ -37,6 +37,7 @@
 //!   connection offering a different password is then checked against
 //!   the freshly set hash and rejected.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -58,6 +59,46 @@ type HmacSha256 = Hmac<Sha256>;
 /// The first non-empty password seen at login is adopted (see the
 /// module docs).
 pub const INIT_SENTINEL: &str = "init";
+
+/// Canonical dummy PHC string burned on every `verify_proof` for an
+/// unknown or disabled account. It is structurally valid for
+/// [`crate::compute_hash::verify_hash`]: current parameters
+/// (`m=19456,t=2,p=1`), a 16-byte all-zero salt (22 base64 `A`s) and a
+/// 32-byte all-zero digest (43 base64 `A`s). No real password can ever
+/// match it, so the verify always returns `Ok(false)` — the point is
+/// that an attacker probing usernames pays one Argon2id verification
+/// either way and cannot tell an existing account from a missing or
+/// disabled one by wall-clock time — exact only for hashes stored with
+/// the current parameters (`m=19456`); the accepted legacy `m=5120`
+/// hashes verify measurably faster than the dummy. Concurrency is bounded
+/// by the same Argon2 slot gate inside `verify_hash`, so flooding
+/// probes for bogus names cannot bypass the 4-slot limit.
+const DUMMY_PHC: &str = concat!(
+    "$argon2id$v=19$m=19456,t=2,p=1$",
+    "AAAAAAAAAAAAAAAAAAAAAA$",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+);
+
+// Test-only thread-local counter of dummy PHC verifications issued for
+// unknown or disabled accounts. Lets regression tests prove, without
+// any timing assertion, that the dummy path ran (or did not run) on a
+// given thread. Never present in production builds.
+#[cfg(test)]
+thread_local! {
+    static DUMMY_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test-only: number of dummy verifications this thread has issued.
+#[cfg(test)]
+pub(crate) fn dummy_verify_calls() -> usize {
+    DUMMY_VERIFY_CALLS.with(std::cell::Cell::get)
+}
+
+/// Test-only: reset the thread-local dummy-verification counter.
+#[cfg(test)]
+pub(crate) fn reset_dummy_verify_calls() {
+    DUMMY_VERIFY_CALLS.with(|c| c.set(0));
+}
 
 /// A cached successful credential, bound to the exact PHC hash it was
 /// verified against. If the account's authoritative hash changes, old
@@ -121,6 +162,33 @@ impl AdmissionLease {
 struct Snapshot {
     config: UsersConfig,
     generation: Arc<()>,
+    /// `name -> position of the FIRST user with that name` in
+    /// `config.users`, built once per snapshot so `find` is O(1).
+    /// Duplicates index only the earliest position, matching the old
+    /// ordered scan's first-match rule.
+    index: HashMap<String, usize>,
+}
+impl Snapshot {
+    fn new(config: UsersConfig, generation: Arc<()>) -> Self {
+        let mut index = HashMap::with_capacity(config.users.len());
+        for (pos, user) in config.users.iter().enumerate() {
+            index.entry(user.name.clone()).or_insert(pos);
+        }
+        Self {
+            config,
+            generation,
+            index,
+        }
+    }
+
+    /// Locate a user by name, equivalent to the ordered
+    /// `UsersConfig::find` scan (including duplicate-name first-match)
+    /// but O(1).
+    fn find(&self, name: &str) -> Option<&crate::registry::User> {
+        self.index
+            .get(name)
+            .and_then(|&pos| self.config.users.get(pos))
+    }
 }
 impl std::ops::Deref for Snapshot {
     type Target = UsersConfig;
@@ -187,10 +255,7 @@ impl AuthState {
         getrandom::getrandom(&mut server_secret)
             .map_err(|e| anyhow::anyhow!("draw server_secret from OS RNG: {e}"))?;
         Ok(Self {
-            users: RwLock::new(Snapshot {
-                config: cfg.clone(),
-                generation: Arc::new(()),
-            }),
+            users: RwLock::new(Snapshot::new(cfg.clone(), Arc::new(()))),
             issuer: Arc::new(()),
             gate: Arc::new(AsyncRwLock::new(())),
             cache: DashMap::new(),
@@ -294,24 +359,69 @@ impl AuthState {
     }
 
     /// Проверка в блокирующем потоке с привязкой к снимку.
+    ///
+    /// Dummy verify: an unknown or disabled account still burns one full
+    /// Argon2id verification against [`DUMMY_PHC`] before the refusal,
+    /// so the response time (and Argon2 slot occupancy) of a probe does
+    /// not reveal whether the name exists or is merely disabled (exact
+    /// for current-parameter hashes; legacy `m=5120` hashes verify
+    /// faster than the dummy — see [`DUMMY_PHC`]). The
+    /// dummy verify always fails and never touches the cache; the
+    /// concurrency gate lives inside `verify_hash` and is exercised
+    /// exactly as for a real user.
     pub fn verify_proof(&self, name: &str, password: &str) -> Option<CredentialProof> {
-        let (hash, generation) = {
+        let lookup = {
             let guard = self.users.read().expect("auth users lock poisoned");
-            let user = guard.find(name).filter(|u| u.is_enabled)?;
-            (user.hash.clone(), guard.generation.clone())
+            guard
+                .find(name)
+                .filter(|u| u.is_enabled)
+                .map(|u| (u.hash.clone(), guard.generation.clone()))
         };
-        let generation = if hash == INIT_SENTINEL {
-            self.resolve_init(name, password)?
-        } else if self.verify_with_cache(name, password, &hash) {
-            generation
-        } else {
-            return None;
+        let generation = match lookup {
+            Some((hash, _)) if hash == INIT_SENTINEL => self.resolve_init(name, password)?,
+            Some((hash, generation)) => {
+                if self.verify_with_cache(name, password, &hash) {
+                    generation
+                } else {
+                    return None;
+                }
+            }
+            None => {
+                // Unknown or disabled: equalise the cost, then refuse.
+                let _ = verify_hash(DUMMY_PHC, password);
+                #[cfg(test)]
+                DUMMY_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
+                return None;
+            }
         };
         Some(CredentialProof {
             issuer: self.issuer.clone(),
             generation,
             name: name.to_owned(),
         })
+    }
+
+    /// Cache the credential only if the CURRENT snapshot still names
+    /// this account, enabled, with the exact hash verified against;
+    /// the users read guard covers the insert so a concurrent publish
+    /// cannot slip between the check and the cache write.
+    fn cache_if_current(&self, name: &str, hash: &str, hmac: [u8; 32]) {
+        let users = self.users.read().expect("auth users lock poisoned");
+        if users
+            .find(name)
+            .is_some_and(|u| u.is_enabled && u.hash == hash)
+        {
+            self.cache.insert(
+                name.to_string(),
+                CacheEntry {
+                    hash_snapshot: hash.to_string(),
+                    hmac,
+                },
+            );
+            tracing::trace!(name = %name, "auth: cache populated");
+        } else {
+            tracing::trace!(name = %name, "auth: verify ok but snapshot moved on; not cached");
+        }
     }
 
     /// Перечитывает диск только в блокирующем потоке: PathLock → gate → users.
@@ -337,10 +447,19 @@ impl AuthState {
 
     fn publish(&self, config: UsersConfig) -> Arc<()> {
         let generation = Arc::new(());
-        *self.users.write().expect("auth users lock poisoned") = Snapshot {
-            config,
-            generation: generation.clone(),
-        };
+        let snapshot = Snapshot::new(config, generation.clone());
+        {
+            let mut users = self.users.write().expect("auth users lock poisoned");
+            // Under the write guard that swaps the snapshot: drop cache
+            // entries whose account is removed, disabled, or
+            // hash-rotated; unchanged entries stay warm.
+            self.cache.retain(|name, entry| {
+                snapshot
+                    .find(name)
+                    .is_some_and(|u| u.is_enabled && u.hash == entry.hash_snapshot)
+            });
+            *users = snapshot;
+        }
         generation
     }
 
@@ -399,14 +518,7 @@ impl AuthState {
 
         match verify_hash(hash, password) {
             Ok(true) => {
-                self.cache.insert(
-                    name.to_string(),
-                    CacheEntry {
-                        hash_snapshot: hash.to_string(),
-                        hmac: candidate,
-                    },
-                );
-                tracing::trace!(name = %name, "auth: cache populated");
+                self.cache_if_current(name, hash, candidate);
                 true
             }
             Ok(false) => {
@@ -425,8 +537,13 @@ impl AuthState {
 
     /// TOFU: PathLock, gate, users; только блокирующий поток.
     fn resolve_init(&self, name: &str, password: &str) -> Option<Arc<()>> {
-        if password.is_empty() {
-            tracing::debug!(name = %name, "auth: init account rejected empty password");
+        // TOFU accepts only non-empty passwords up to 255 bytes (the
+        // same bound the rest of the credential tooling enforces);
+        // validated BEFORE hashing so an overlong probe does not win an
+        // Argon2id slot or claim the account.
+        let pw_len = password.len();
+        if !(1..=255).contains(&pw_len) {
+            tracing::debug!(name = %name, pw_len, "auth: init account rejected password of invalid length");
             return None;
         }
         // Compute the Argon2id hash before taking the write-lock. The
@@ -541,13 +658,7 @@ impl AuthState {
         let generation = self.publish(current);
         drop(gate);
         drop(file_lock);
-        self.cache.insert(
-            name.to_string(),
-            CacheEntry {
-                hash_snapshot: new_hash,
-                hmac: self.hmac(name, password),
-            },
-        );
+        self.cache_if_current(name, &new_hash, self.hmac(name, password));
         Some(generation)
     }
 

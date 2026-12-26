@@ -31,6 +31,12 @@ let state = AuthState::build(&registry)?;
 
 The registry saves atomically (temp-file guard + rename) and lives next to the main config file, sharing its stem — `UsersConfig::resolve_path` derives the path.
 
+## Validation
+
+`UsersConfig::load` validates the file and rejects it wholesale on the first problem: user names must be 1–255 UTF-8 bytes without colon or control characters, every `hash` must be a canonical Argon2id PHC string (`v=19`, `t=2,p=1`, 16-byte salt, 32-byte output) at the current memory cost `m=19456` or a legacy `m=5120` one (still verifiable, upgraded by the next `set_password`, which re-hashes with a fresh salt), `init` is accepted, and duplicate names are an error. Repair a rejected file offline by editing or regenerating the offending records.
+
+Names are indexed in the runtime snapshot, and on every publish the success cache is pruned of entries whose account was removed, disabled or re-hashed — unchanged entries stay warm. Concurrent Argon2 login work is capped at four active jobs (~19 MiB each, ~76 MiB total), separate from any protocol-level connection cap.
+
 ## Administration
 
 `Registry` edits the file the way the `users` command does: `add`, `add_init`, `remove`, `set_password`, `set_proxies`, `set_enabled`, `set_onion`. Each call is one transaction under the registry's cross-process lock (bounded wait, see `with_lock_wait`); Argon2id hashing happens before the lock is taken. It never prompts or prints: the password is an argument, and `ensure_absent` / `ensure_present` let a caller fail fast before it asks a human for one.

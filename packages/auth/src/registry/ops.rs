@@ -18,9 +18,14 @@ use client_acl::{PoolOverride, ProxyPool, Socks5Endpoint};
 use persist_lock::{PathLock, CLI_LOCK_WAIT};
 
 use super::user::User;
-use super::users_config::UsersConfig;
-use crate::compute_hash::{compute_hash, verify_hash};
+use super::users_config::{validate_name, UsersConfig};
+use crate::compute_hash::compute_hash;
 use crate::state::INIT_SENTINEL;
+
+/// Maximum accepted password length in bytes (Argon2 accepts unbounded
+/// input; the registry keeps credentials within a bounded envelope so a
+/// multi-megabyte "password" can never spend minutes inside the KDF).
+const MAX_PASSWORD_BYTES: usize = 255;
 
 /// Why a registry operation failed.
 #[derive(Debug, thiserror::Error)]
@@ -43,7 +48,14 @@ pub enum RegistryError {
     /// The endpoints do not form a valid pool.
     #[error("{0}")]
     InvalidPool(String),
+    /// The password exceeded the 255-byte limit.
+    #[error("password too long ({} bytes, max 255)", .0)]
+    PasswordTooLong(usize),
     /// The previous password still verifies after a password change.
+    /// Retained for API compatibility: the post-write verification it
+    /// reported has been removed (a re-read after publish only proves
+    /// what the just-saved file says; the same-password rotation it
+    /// false-positived on is a legitimate operation).
     #[error("internal error: old password still verifies after change")]
     StalePassword,
     /// The registry lock was busy, or reading, hashing or writing failed.
@@ -161,6 +173,7 @@ impl Registry {
 
     /// Fail with [`RegistryError::AlreadyExists`] when `name` is taken.
     pub fn ensure_absent(&self, name: &str) -> Result<(), RegistryError> {
+        validate_name(name)?;
         match self.load()?.find(name) {
             Some(_) => Err(RegistryError::AlreadyExists(name.to_string())),
             None => Ok(()),
@@ -169,6 +182,7 @@ impl Registry {
 
     /// Fail with [`RegistryError::NotFound`] when `name` is unknown.
     pub fn ensure_present(&self, name: &str) -> Result<(), RegistryError> {
+        validate_name(name)?;
         match self.load()?.find(name) {
             Some(_) => Ok(()),
             None => Err(RegistryError::NotFound(name.to_string())),
@@ -219,12 +233,21 @@ impl Registry {
         })
     }
 
-    /// Create an account with the given password. The password is hashed
-    /// (Argon2id) before the lock is taken.
-    pub fn add(&self, new: NewUser, password: &str) -> Result<(), RegistryError> {
+    fn password(password: &str) -> Result<(), RegistryError> {
         if password.is_empty() {
             return Err(RegistryError::EmptyPassword);
         }
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(RegistryError::PasswordTooLong(password.len()));
+        }
+        Ok(())
+    }
+
+    /// Create an account with the given password. The password is hashed
+    /// (Argon2id) before the lock is taken.
+    pub fn add(&self, new: NewUser, password: &str) -> Result<(), RegistryError> {
+        validate_name(&new.name)?;
+        Self::password(password)?;
         let hash = compute_hash(password)?;
         self.insert(new.into_user(hash))
     }
@@ -233,6 +256,7 @@ impl Registry {
     /// the first non-empty one presented at login is adopted and persisted
     /// as the real hash.
     pub fn add_init(&self, new: NewUser) -> Result<(), RegistryError> {
+        validate_name(&new.name)?;
         self.insert(new.into_user(INIT_SENTINEL.to_string()))
     }
 
@@ -248,20 +272,17 @@ impl Registry {
         })
     }
 
-    /// Change an account's password. Hashing happens before the lock; the
-    /// sanity check that the old password no longer verifies runs after
-    /// the publish and outside the lock, and is skipped when the previous
-    /// hash was the trust-on-first-use sentinel.
+    /// Change an account's password. The name and the new password are
+    /// validated and hashed (Argon2id) before the lock is taken, and the
+    /// new hash is published inside the transaction. No post-write
+    /// verification runs: it would only re-read the file this
+    /// transaction just published, and would wrongly reject the
+    /// legitimate case of rotating a password to the same value.
     pub fn set_password(&self, name: &str, password: &str) -> Result<(), RegistryError> {
-        if password.is_empty() {
-            return Err(RegistryError::EmptyPassword);
-        }
+        validate_name(name)?;
+        Self::password(password)?;
         let new_hash = compute_hash(password)?;
-        let old_hash = self.with_user(name, |user| std::mem::replace(&mut user.hash, new_hash))?;
-        if old_hash != INIT_SENTINEL && verify_hash(&old_hash, password)? {
-            return Err(RegistryError::StalePassword);
-        }
-        Ok(())
+        self.with_user(name, |user| user.hash = new_hash)
     }
 
     /// Set the pool of one hop; `None` inherits the global pool.

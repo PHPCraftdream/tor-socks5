@@ -12,11 +12,20 @@
 //!
 //! ```ktav
 //! users: [
-//!     { name: alice, hash: $argon2id$..., is_enabled: true }
-//!     { name: bob,   hash: $argon2id$..., is_enabled: false }
+//!     {
+//!         name: alice
+//!         hash: $argon2id$...
+//!         is_enabled: true
+//!     }
+//!     {
+//!         name: bob
+//!         hash: $argon2id$...
+//!         is_enabled: false
+//!     }
 //! ]
 //! ```
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +34,31 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use super::user::User;
+use crate::compute_hash::validate_hash;
+use crate::state::INIT_SENTINEL;
+
+/// Maximum user-name length in bytes: the SOCKS5 USER field carries at
+/// most 255 bytes, so a longer name could never be presented at login.
+const MAX_NAME_BYTES: usize = 255;
+
+/// Validate a username at load time: 1–255 UTF-8 bytes with no colon
+/// and no control characters (docs/guide/auth.md; a name must survive
+/// the SOCKS5 USER field and the Ktav file without ambiguity).
+pub(crate) fn validate_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        anyhow::bail!("user name must not be empty");
+    }
+    if name.len() > MAX_NAME_BYTES {
+        anyhow::bail!(
+            "user name too long ({} bytes, max {MAX_NAME_BYTES})",
+            name.len()
+        );
+    }
+    if name.chars().any(|c| c == ':' || c.is_control()) {
+        anyhow::bail!("user name {name:?} must not contain a colon or control characters");
+    }
+    Ok(())
+}
 
 /// Monotonic counter giving every save() call a unique temp-file name, even
 /// when saves run concurrently within one process.
@@ -71,6 +105,8 @@ impl UsersConfig {
             Ok(src) => {
                 let cfg: UsersConfig = ktav::from_str(&src)
                     .with_context(|| format!("parsing Ktav users file {}", path.display()))?;
+                cfg.validate()
+                    .with_context(|| format!("validating users file {}", path.display()))?;
                 Ok(cfg)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(UsersConfig::default()),
@@ -84,7 +120,7 @@ impl UsersConfig {
     /// `parse_temp_name`), owned for the whole create→rename span by an
     /// advisory exclusive lock on a companion `<temp>.lock` file, so a
     /// concurrent reader's stale-temp cleanup only deletes a temp whose
-    /// owner provably died (TS17-01/04 class). The final rename is
+    /// owner provably died. The final rename is
     /// atomic: readers see the old or the new full file, never a torn
     /// one. Creates the parent directory if missing. An existing file is
     /// edited in place (only the changed values), so its comments stay.
@@ -100,6 +136,28 @@ impl UsersConfig {
         guard
             .finish()
             .with_context(|| format!("publish {}", path.display()))?;
+        Ok(())
+    }
+
+    /// Validate the whole registry: each name is well-formed, each hash
+    /// is a canonical Argon2id PHC string (legacy m=5120 or new m=19456,
+    /// both t=2,p=1) or the literal `init` TOFU sentinel, and no two
+    /// accounts share a name (a duplicate would make `find` silently
+    /// resolve to the first record only).
+    pub fn validate(&self) -> Result<()> {
+        for (i, user) in self.users.iter().enumerate() {
+            validate_name(&user.name).with_context(|| format!("users[{}]: invalid name", i))?;
+            if user.hash != INIT_SENTINEL {
+                validate_hash(&user.hash)
+                    .with_context(|| format!("users[{}] ({}): invalid hash", i, user.name))?;
+            }
+        }
+        let mut seen = HashSet::with_capacity(self.users.len());
+        for user in &self.users {
+            if !seen.insert(user.name.as_str()) {
+                anyhow::bail!("duplicate user name {:?}", user.name);
+            }
+        }
         Ok(())
     }
 
@@ -119,6 +177,12 @@ impl UsersConfig {
 mod tests {
     use super::*;
 
+    /// Canonical-length dummy PHC parts (salt = 16-byte b64 = 22 chars,
+    /// hash = 32-byte b64 = 43 chars) so fixtures pass `validate_hash`.
+    const SALT22: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+    const HASH43: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const LEGACY_HASH: &str = "$argon2id$v=19$m=5120,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
     fn tmp_dir() -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -136,7 +200,7 @@ mod tests {
     fn user(name: &str, enabled: bool) -> User {
         User {
             name: name.into(),
-            hash: "$argon2id$v=19$m=5120,t=2,p=1$AAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            hash: LEGACY_HASH.into(),
             is_enabled: enabled,
             allowed_onion: false,
             allowed_clients: None,
@@ -249,7 +313,13 @@ allowed_clients: 192.168.1*
 
         let dir = tmp_dir();
         let path = dir.join("users-socks5.ktav");
-        fs::write(&path, "users: [{ name: legacy, hash: old-hash }]\n").unwrap();
+        fs::write(
+            &path,
+            format!(
+                "users: [\n    {{\n        name: legacy\n        hash: {LEGACY_HASH}\n    }}\n]\n"
+            ),
+        )
+        .unwrap();
         let legacy = UsersConfig::load(&path).unwrap();
         assert!(legacy.find("legacy").unwrap().pre_proxies.is_none());
         assert!(legacy.find("legacy").unwrap().post_proxies.is_none());
@@ -317,7 +387,7 @@ allowed_clients: 192.168.1*
         cfg.find_mut("alice").unwrap().allowed_onion = true;
         cfg.find_mut("alice").unwrap().is_enabled = false;
         cfg.find_mut("alice").unwrap().hash =
-            "$argon2id$v=19$m=5120,t=2,p=1$BBBBBBBBBBBBBBBBBBBB$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+            format!("$argon2id$v=19$m=5120,t=2,p=1$BBBBBBBBBBBBBBBBBBBBBA${HASH43}");
         cfg.save(&path).unwrap();
 
         let reloaded = UsersConfig::load(&path).unwrap();
@@ -334,7 +404,7 @@ allowed_clients: 192.168.1*
         assert!(!alice.is_enabled);
         assert_eq!(
             alice.hash,
-            "$argon2id$v=19$m=5120,t=2,p=1$BBBBBBBBBBBBBBBBBBBB$BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+            format!("$argon2id$v=19$m=5120,t=2,p=1$BBBBBBBBBBBBBBBBBBBBBA${HASH43}")
         );
         let bob = reloaded.find("bob").unwrap();
         assert!(bob.is_enabled);
@@ -409,11 +479,22 @@ allowed_clients: 192.168.1*
     }
 
     /// A registry as a person keeps it: comments on top and between records.
+    /// Hashes are canonical dummy PHC strings so `load` validation passes.
     const HAND_EDITED: &str = "## Accounts of the proxy.
 users: [
-    { name: alice, hash: h1, is_enabled: true, allowed_onion: false }
+    {
+        name: alice
+        hash: $argon2id$v=19$m=5120,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        is_enabled: true
+        allowed_onion: false
+    }
     ## bob is the test account
-    { name: bob, hash: h2, is_enabled: true, allowed_onion: false }
+    {
+        name: bob
+        hash: $argon2id$v=19$m=5120,t=2,p=1$CCCCCCCCCCCCCCCCCCCCCA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+        is_enabled: true
+        allowed_onion: false
+    }
 ]
 ";
 
@@ -455,16 +536,24 @@ users: [
         let path = hand_edited(&dir);
         let mut cfg = UsersConfig::load(&path).unwrap();
         let bob = cfg.find_mut("bob").unwrap();
-        bob.hash = "h3".into();
+        bob.hash = format!("$argon2id$v=19$m=5120,t=2,p=1$DDDDDDDDDDDDDDDDDDDDDA${HASH43}");
         bob.allowed_onion = true;
         cfg.save(&path).unwrap();
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("## bob is the test account"), "{text}");
         let reloaded = UsersConfig::load(&path).unwrap();
-        assert_eq!(reloaded.find("bob").unwrap().hash, "h3");
+        assert!(reloaded
+            .find("bob")
+            .unwrap()
+            .hash
+            .starts_with("$argon2id$v=19$m=5120,t=2,p=1$DDDDD"));
         assert!(reloaded.find("bob").unwrap().allowed_onion);
-        assert_eq!(reloaded.find("alice").unwrap().hash, "h1");
+        assert!(reloaded
+            .find("alice")
+            .unwrap()
+            .hash
+            .starts_with("$argon2id$v=19$m=5120,t=2,p=1$AAAAA"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -576,6 +665,134 @@ users: [
         .save(&path)
         .unwrap();
         assert_eq!(UsersConfig::load(&path).unwrap().users.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_name_accepts_normal_names_and_rejects_bad_ones() {
+        assert!(validate_name("alice").is_ok());
+        assert!(validate_name("user-1_2").is_ok());
+        // Whitespace is not in the documented ban list (docs/guide/auth.md:
+        // "1–255 UTF-8 bytes with no colon and no control characters").
+        assert!(validate_name("a b").is_ok(), "space is allowed");
+        assert!(validate_name("").is_err(), "empty name");
+        assert!(validate_name("a\tb").is_err(), "control char");
+        assert!(validate_name("a:b").is_err(), "colon");
+        assert!(validate_name(&"x".repeat(255)).is_ok(), "255 bytes is fine");
+        assert!(validate_name(&"x".repeat(256)).is_err(), "too long");
+    }
+
+    #[test]
+    fn validate_accepts_legacy_and_new_hashes_and_rejects_malformed() {
+        // Legacy m=5120 and new m=19456, both canonical t=2,p=1.
+        let legacy = User {
+            hash: LEGACY_HASH.into(),
+            ..user("alice", true)
+        };
+        let new = User {
+            hash: format!("$argon2id$v=19$m=19456,t=2,p=1${SALT22}${HASH43}"),
+            ..user("alice", true)
+        };
+        UsersConfig {
+            users: vec![legacy],
+        }
+        .validate()
+        .unwrap();
+        UsersConfig { users: vec![new] }.validate().unwrap();
+
+        let bad_hash = User {
+            hash: "not-a-phc".into(),
+            ..user("alice", true)
+        };
+        let err = UsersConfig {
+            users: vec![bad_hash],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid hash"));
+
+        let bad_name = User {
+            name: "bad:name".into(),
+            ..user("bad:name", true)
+        };
+        let err = UsersConfig {
+            users: vec![bad_name],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid name"));
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_names() {
+        let err = UsersConfig {
+            users: vec![user("alice", true), user("alice", false)],
+        }
+        .validate()
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate user name"));
+    }
+
+    #[test]
+    fn load_rejects_a_file_with_a_malformed_hash() {
+        let dir = tmp_dir();
+        let path = dir.join("users-bad-hash.ktav");
+        // Built via `save` so the fixture carries every required field.
+        UsersConfig {
+            users: vec![User {
+                hash: "garbage".into(),
+                ..user("alice", true)
+            }],
+        }
+        .save(&path)
+        .unwrap();
+        let err = UsersConfig::load(&path).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("validating users file") && rendered.contains("invalid hash"),
+            "{rendered}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_and_load_accept_the_init_sentinel() {
+        // A TOFU account stores the literal `init` sentinel, not
+        // a PHC string; validation and a full load must accept it as-is.
+        let tofu = User {
+            hash: crate::state::INIT_SENTINEL.into(),
+            ..user("alice", true)
+        };
+        UsersConfig { users: vec![tofu] }.validate().unwrap();
+
+        let dir = tmp_dir();
+        let path = dir.join("users-init.ktav");
+        UsersConfig {
+            users: vec![User {
+                hash: crate::state::INIT_SENTINEL.into(),
+                ..user("alice", true)
+            }],
+        }
+        .save(&path)
+        .unwrap();
+        let cfg = UsersConfig::load(&path).unwrap();
+        assert_eq!(cfg.find("alice").unwrap().hash, "init");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_accepts_canonical_legacy_and_new_param_hashes() {
+        let dir = tmp_dir();
+        let path = dir.join("users-params.ktav");
+        fs::write(
+            &path,
+            format!(
+                "users: [\n    {{\n        name: legacy\n        hash: {LEGACY_HASH}\n    }}\n    {{\n        name: modern\n        hash: $argon2id$v=19$m=19456,t=2,p=1${SALT22}${HASH43}\n    }}\n]\n"
+            ),
+        )
+        .unwrap();
+        let cfg = UsersConfig::load(&path).unwrap();
+        assert_eq!(cfg.users.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
