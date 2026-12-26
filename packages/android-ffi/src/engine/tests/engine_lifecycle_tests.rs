@@ -585,6 +585,15 @@ fn current_generation_teardown_still_clears_shared_state() {
         "current-generation teardown must remove the active-bridges file"
     );
 
+    // A late warm-up of the closed generation must not bring the file back.
+    let late: bridge_line::BridgeLine = before.parse().expect("published line parses");
+    crate::set_active_bridges(Some(cfg_path.as_path()), std::slice::from_ref(&late));
+    assert!(!bridges_file.exists(), "late write after teardown");
+    // The next engine generation publishes normally.
+    crate::next_engine_generation();
+    crate::set_active_bridges(Some(cfg_path.as_path()), &[late]);
+    assert!(bridges_file.exists(), "new generation must publish");
+
     super::publish_final_status(gen, EngineStatus::Off);
     let observed = crate::get_status()
         .lock()
