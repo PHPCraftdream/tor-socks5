@@ -60,6 +60,15 @@ type HmacSha256 = Hmac<Sha256>;
 /// module docs).
 pub const INIT_SENTINEL: &str = "init";
 
+/// Shared publication validator installed on a managed [`AuthState`]. Every
+/// candidate registry that is about to become the live snapshot — the
+/// initial startup publication, the periodic poll/reload, and the TOFU
+/// write-back — passes through this single gate before it is published
+/// (and, for TOFU, before anything is written to disk). Callers that never
+/// install a validator (unmanaged `AuthState::build` users, Android) keep
+/// today's unvalidated behaviour.
+pub type PublicationValidator = Arc<dyn Fn(&UsersConfig) -> anyhow::Result<()> + Send + Sync>;
+
 /// Canonical dummy PHC string burned on every `verify_proof` for an
 /// unknown or disabled account. It is structurally valid for
 /// [`crate::compute_hash::verify_hash`]: current parameters
@@ -220,6 +229,10 @@ pub struct AuthState {
     /// Where to persist the registry when an `init` account is
     /// resolved. `None` disables write-back (used in tests).
     users_path: Option<PathBuf>,
+    /// Publication gate shared by every publication site (initial,
+    /// poll/reload, TOFU). `None` for unmanaged states; the server sets
+    /// it once at startup, after the effective egress is known.
+    publication_validator: Option<PublicationValidator>,
     /// Test-only hook invoked just before the registry save inside
     /// `resolve_init`, letting tests block a save or inject a save
     /// failure to force deterministic interleavings and error paths.
@@ -265,6 +278,7 @@ impl AuthState {
             cache: DashMap::new(),
             server_secret,
             users_path,
+            publication_validator: None,
             #[cfg(test)]
             save_hook: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -295,6 +309,34 @@ impl AuthState {
     #[cfg(test)]
     pub(crate) fn set_lock_hook(&self, f: Box<dyn Fn() + Send + Sync>) {
         let _ = self.lock_hook.set(f);
+    }
+
+    /// Install the shared publication validator on this authenticator.
+    /// The CURRENT snapshot is validated through the same path used by
+    /// poll/reload and TOFU (the initial publication check). Call this
+    /// once at startup, after the effective egress has been determined;
+    /// on validation failure the error is returned and the validator is
+    /// NOT installed.
+    pub fn with_publication_validator(mut self, validator: PublicationValidator) -> Result<Self> {
+        validator(
+            &self
+                .users
+                .get_mut()
+                .expect("auth users lock poisoned")
+                .config,
+        )?;
+        self.publication_validator = Some(validator);
+        Ok(self)
+    }
+
+    /// The single validation path: run the installed validator (if any)
+    /// against a candidate registry before it may be published — or, for
+    /// TOFU, persisted to disk.
+    fn validate_candidate(&self, config: &UsersConfig) -> Result<()> {
+        match self.publication_validator.as_ref() {
+            Some(validator) => validator(config),
+            None => Ok(()),
+        }
     }
 
     /// Number of users known to this authenticator.
@@ -459,22 +501,21 @@ impl AuthState {
         let _file_lock = PathLock::acquire(path)?;
         let _gate = self.gate.blocking_write();
         let config = UsersConfig::load(path)?;
-        self.publish(config);
+        self.publish_validated(config)?;
         Ok(())
     }
 
-    /// Reload with caller validation before publication, without re-reading
-    /// the disk beyond the single candidate load. Validation runs while the
+    /// Reload with the stored publication validator applied to the loaded
+    /// candidate before publication, without re-reading the disk beyond
+    /// the single candidate load. Validation runs while the
     /// cross-process transaction lock and the in-process write gate are
     /// held, so a rejected candidate never becomes visible; a failed
     /// validation preserves the current snapshot and its cache. A candidate
-    /// equal to the live snapshot is not re-published, so in-flight proofs
-    /// issued against that snapshot stay admitted.
+    /// equal to the live snapshot is not re-published (and not
+    /// re-validated), so in-flight proofs issued against that snapshot
+    /// stay admitted.
     /// Only for blocking threads, like [`reload`](Self::reload).
-    pub fn reload_with_validation(
-        &self,
-        validate: impl FnOnce(&UsersConfig) -> Result<()>,
-    ) -> Result<()> {
+    pub fn reload_with_validation(&self) -> Result<()> {
         let path = self
             .users_path
             .as_ref()
@@ -486,9 +527,16 @@ impl AuthState {
         if unchanged {
             return Ok(());
         }
-        validate(&config)?;
+        self.validate_candidate(&config)?;
         self.publish(config);
         Ok(())
+    }
+
+    /// Publish a candidate through the single validation path. A rejected
+    /// candidate is never made visible; the live snapshot is preserved.
+    fn publish_validated(&self, config: UsersConfig) -> Result<Arc<()>> {
+        self.validate_candidate(&config)?;
+        Ok(self.publish(config))
     }
 
     #[cfg(test)]
@@ -660,7 +708,9 @@ impl AuthState {
             }
             Some(user) if user.hash != INIT_SENTINEL => {
                 let hash = user.hash.clone();
-                let generation = self.publish(current);
+                let Ok(generation) = self.publish_validated(current) else {
+                    return Ok(None);
+                };
                 drop(gate);
                 drop(file_lock);
                 return Ok(self
@@ -671,6 +721,10 @@ impl AuthState {
         }
         if let Some(user) = current.find_mut(name) {
             user.hash = new_hash.clone();
+        }
+        if self.validate_candidate(&current).is_err() {
+            tracing::warn!(name = %name, "auth: init candidate rejected by publication validator; refusing login so the account stays claimable");
+            return Ok(None);
         }
         if let Some(path) = &self.users_path {
             #[cfg(test)]

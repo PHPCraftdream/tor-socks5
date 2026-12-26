@@ -463,6 +463,74 @@ fn init_transition_incorporates_cli_edits() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+#[test]
+fn failed_reload_validation_keeps_live_state_and_disk_untouched() {
+    let path = tmp_path("reloadval");
+    UsersConfig {
+        users: vec![init_user("alice"), init_user("bob")],
+    }
+    .save(&path)
+    .unwrap();
+
+    let auth = AuthState::build_persistent(&UsersConfig::load(&path).unwrap(), path.clone())
+        .unwrap()
+        .with_publication_validator(std::sync::Arc::new(|cfg| {
+            anyhow::ensure!(
+                !cfg.find("bob").unwrap().allowed_onion,
+                "bob must not be granted onion"
+            );
+            Ok(())
+        }))
+        .unwrap();
+
+    // Simulate an out-of-band CLI edit granting bob the onion flag.
+    let mut on_disk = UsersConfig::load(&path).unwrap();
+    on_disk.find_mut("bob").unwrap().allowed_onion = true;
+    on_disk.save(&path).unwrap();
+
+    // The policy violation must reject the publication...
+    assert!(
+        auth.reload_with_validation().is_err(),
+        "reload must fail the validator"
+    );
+    // ...leave the live snapshot untouched...
+    assert!(
+        !auth
+            .users
+            .read()
+            .unwrap()
+            .find("bob")
+            .unwrap()
+            .allowed_onion,
+        "live bob must keep onion denied"
+    );
+    // ...and the failed reload must not itself write to disk.
+    assert!(
+        UsersConfig::load(&path)
+            .unwrap()
+            .find("bob")
+            .unwrap()
+            .allowed_onion,
+        "disk bob keeps the (invalid) CLI edit for the operator to fix"
+    );
+
+    // Alice is still an unclaimed init account: a proof login is not
+    // possible, and the failed reload must not have resolved her.
+    assert!(
+        auth.verify_proof("alice", "pw").is_none(),
+        "init account must not yield a proof"
+    );
+    let disk = UsersConfig::load(&path).unwrap();
+    let disk_alice = disk.find("alice").unwrap();
+    assert_eq!(
+        disk_alice.hash, INIT_SENTINEL,
+        "alice stays in init on disk"
+    );
+    assert!(!auth.allowed_onion("bob"));
+
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 // ------------------------------ allowed_onion ------------------------------
 
 fn onion_user(name: &str, enabled: bool, allowed_onion: bool) -> User {

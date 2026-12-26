@@ -344,6 +344,121 @@ mod tests {
             .is_some());
     }
 
+    /// Regression: every production denial path emits a rate-limited security
+    /// warning carrying only the exact peer IP and a fixed reason, and the
+    /// shared gate suppresses repeats of the same reason within its window.
+    #[test]
+    fn denied_verification_warns_fixed_reason_and_peer_ip_and_suppresses_repeats() {
+        use std::io::Write;
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::{Arc, Mutex};
+
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.ktav");
+        auth::UsersConfig {
+            users: vec![
+                // ACL allow-list never matches the test peer: correct
+                // credentials still fail at the account client ACL check.
+                auth::User {
+                    name: "acl-test".into(),
+                    hash: auth::compute_hash("good-password").unwrap(),
+                    is_enabled: true,
+                    allowed_onion: false,
+                    allowed_clients: Some("198.51.100.*".parse().unwrap()),
+                    pre_proxies: None,
+                    post_proxies: None,
+                },
+                auth::User {
+                    name: "cred-test".into(),
+                    hash: auth::compute_hash("good-password").unwrap(),
+                    is_enabled: true,
+                    allowed_onion: false,
+                    allowed_clients: None,
+                    pre_proxies: None,
+                    post_proxies: None,
+                },
+            ],
+        }
+        .save(&path)
+        .unwrap();
+        let state = Arc::new(
+            auth::AuthState::build_persistent(
+                &auth::UsersConfig::load(&path).unwrap(),
+                path.clone(),
+            )
+            .unwrap(),
+        );
+        let security = Arc::new(crate::server::auth_controls::LoginSecurity::default());
+        let peer_acl = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9));
+        let peer_cred_one = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+        let peer_cred_two = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11));
+        let make_verifier = |peer| AuthStateVerifier {
+            state: state.clone(),
+            peer,
+            security: security.clone(),
+        };
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&output);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || LogBuffer(Arc::clone(&writer)))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            let verify = |verifier: &AuthStateVerifier, username: &str, password: &str| {
+                socks5_proto::ProofVerifier::verify_proof(verifier, username, password)
+            };
+
+            // Account client ACL denial for the right password.
+            assert!(verify(&make_verifier(peer_acl), "acl-test", "good-password").is_none());
+
+            // Credential failure, then the same reason from a distinct source:
+            // the per-reason gate must suppress the second warning.
+            assert!(verify(&make_verifier(peer_cred_one), "cred-test", "bad-password").is_none());
+            assert!(verify(&make_verifier(peer_cred_two), "cred-test", "bad-password").is_none());
+        });
+
+        let text = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("reason=\"account_client_acl\"") && text.contains("peer_ip=192.0.2.9"),
+            "missing ACL denial warning: {text}"
+        );
+        let credential_lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("reason=\"invalid_credentials\""))
+            .collect();
+        assert_eq!(
+            credential_lines.len(),
+            1,
+            "expected exactly one unsuppressed invalid_credentials warning: {text}"
+        );
+        assert!(
+            credential_lines[0].contains("peer_ip=192.0.2.10"),
+            "warning must carry the exact first denied peer IP: {text}"
+        );
+        assert!(
+            !text.contains("peer_ip=192.0.2.11"),
+            "second distinct source with the same reason must be suppressed: {text}"
+        );
+    }
+
     #[test]
     fn bridges_file_is_created_once_and_never_overwritten() {
         let dir = tempfile::tempdir().unwrap();

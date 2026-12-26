@@ -165,10 +165,11 @@ arguments or shell history.
 The CLI also accepts `users set-proxies <name> <pre|post> <inherit|none|endpoint...>`.
 `inherit` removes the account override; `none` disables just the selected hop;
 one or more endpoints replace the pool. The endpoint format above also applies to
-`users add --pre-proxies` / `--post-proxies`. Authentication policy is loaded at startup. An
-anonymous CLI listener does not begin requiring authentication until the server is restarted
-after provisioning. Existing authenticated tunnels are not revoked. There is no automatic
-users-file watcher.
+`users add --pre-proxies` / `--post-proxies`. The CLI chooses whether to
+require authentication at startup. When authentication is active, the server
+polls the users file for changes; see the reload policy below. An anonymous
+listener still needs a restart after provisioning. Established tunnels are
+not revoked.
 
 The pre proxy supplies the carrier before the existing bundled WebTunnel TLS/PT
 handshake; it does not replace that transport. Post negotiation runs inside a

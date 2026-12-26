@@ -23,7 +23,7 @@ use crate::startup::{
     ensure_bridges_file, validate_pre_compatibility, warn_enabled_onion_services_with_upstream,
 };
 use tor_socks5_runtime::arti_observability::ObservationSink;
-use tor_socks5_runtime::conn_health::ConnHealthCounters;
+
 use tor_socks5_runtime::pt::PtBinary;
 use tor_socks5_runtime::tor_watchdog::TorHandle;
 
@@ -37,6 +37,9 @@ pub(super) struct RunContext<'a> {
     pub(super) producer_guard: Option<super::producers::RunGuard>,
     pub(super) egress: Option<super::Egress>,
     pub(super) binding: Option<super::binding::BoundListeners>,
+    pub(super) metrics: Option<crate::ServerMetrics>,
+    pub(super) dns_tx: Option<tokio::sync::watch::Sender<Vec<std::net::SocketAddr>>>,
+    pub(super) dns_rx: tokio::sync::watch::Receiver<Vec<std::net::SocketAddr>>,
     pub(super) actual_addresses: Vec<std::net::SocketAddr>,
     pub(super) auth_state: Option<Arc<AuthState>>,
     pub(super) owner_template: Option<anyhow::Result<arti_wrapper::Settings>>,
@@ -56,7 +59,7 @@ pub(super) struct RunContext<'a> {
     pub(super) cfg: Config,
     pub(super) config_path: PathBuf,
     pub(super) set_stage: &'a mut (dyn FnMut(crate::api::ServerStage) + Send),
-    pub(super) on_ready: &'a mut (dyn FnMut(Vec<std::net::SocketAddr>) + Send),
+    pub(super) on_ready: &'a mut (dyn FnMut(crate::api::Ready) + Send),
     pub(super) writer_started: &'a std::sync::atomic::AtomicBool,
     pub(super) startup_cancellation: CancellationToken,
     /// Set when a phase observed the shutdown signal during startup and the
@@ -153,6 +156,9 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
         }
     }
     let config_ref = &ctx.config_path;
+    // Route validation runs for every configuration — including the
+    // anonymous (empty registry) path — so the owner template and global
+    // route settings are checked before anything is bound.
     tor_socks5_runtime::tor_setup::validate_owner_routes(&cfg, &users, config_ref, &ctx.pt_binary)?;
     let owner_template =
         tor_socks5_runtime::tor_setup::restricted_owner_settings(&cfg, config_ref, &ctx.pt_binary);
@@ -163,22 +169,10 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
         cfg.dns_server.enabled,
         false,
     )?;
-    let auth_state = if users.users.is_empty() {
-        None
-    } else {
-        let state = AuthState::build_persistent(&users, users_path.clone())
-            .context("building auth state")?;
-        info!(
-            path = %users_path.display(),
-            users = state.len(),
-            "SOCKS5 will require USER/PASS authentication"
-        );
-        Some(Arc::new(state))
-    };
 
-    // Resolve the egress. An enabled upstream SOCKS5 proxy (config or
-    // CLI) takes over entirely and the Tor bootstrap is skipped;
-    // otherwise we bootstrap Tor with the configured bridges as before.
+    // Resolve the egress BEFORE building the auth state: the effective
+    // egress decides the route-compatibility mode the publication validator
+    // must enforce for every later registry candidate.
     let upstream = crate::upstream::pick_upstream(
         &cfg.upstream,
         ctx.upstream_addr.as_deref(),
@@ -219,6 +213,48 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
             Some(super::Egress::Upstream(Arc::new(up)))
         }
         None => None,
+    };
+    let upstream_egress = egress.is_some();
+
+    let auth_state = if users.users.is_empty() {
+        None
+    } else {
+        // The publication validator re-checks route compatibility for every
+        // candidate registry before it becomes the live snapshot (initial
+        // publication, periodic reload, TOFU write-back). It is configured
+        // once, immutably, on the persistent state before that state is
+        // published to the runtime; the worker performs no validation of its
+        // own. No candidate content is ever logged.
+        let dns_enabled = cfg.dns_server.enabled && !upstream_egress;
+        let validator_cfg = cfg.clone();
+        let validator_path = ctx.config_path.clone();
+        let validator_pt = ctx.pt_binary.clone();
+        let validator: auth::PublicationValidator = Arc::new(move |users| {
+            tor_socks5_runtime::tor_setup::validate_owner_routes(
+                &validator_cfg,
+                users,
+                &validator_path,
+                &validator_pt,
+            )?;
+            validate_account_routes(
+                users,
+                validator_cfg.pre_proxies.as_ref(),
+                validator_cfg.post_proxies.as_ref(),
+                dns_enabled,
+                upstream_egress,
+            )
+        });
+        let state = AuthState::build_persistent(&users, users_path.clone())
+            .context("building auth state")?;
+        let state = state
+            .with_publication_validator(validator)
+            .context("installing publication validator")?;
+        info!(
+            path = %users_path.display(),
+            users = state.len(),
+            "SOCKS5 will require USER/PASS authentication"
+        );
+        Some(Arc::new(state))
     };
 
     ctx.egress = egress;
@@ -270,8 +306,10 @@ mod auth_exposure_tests {
         assert!(validate_auth_exposure(&cfg, true, true).is_ok());
         cfg.auth.users_file.clear();
         cfg.auth.enabled = true;
+        cfg.listen = vec!["0.0.0.0:1080".into()];
         cfg.auth.allow_anonymous_non_loopback = true;
         assert!(validate_auth_exposure(&cfg, true, true).is_ok());
+        cfg.auth.allow_anonymous_non_loopback = false;
         assert!(validate_auth_exposure(&cfg, false, true).is_ok());
     }
 
@@ -284,6 +322,49 @@ mod auth_exposure_tests {
         assert!(!is_loopback_listener("[::]:1080"));
         assert!(!is_loopback_listener("localhost:1080"));
         assert!(!is_loopback_listener("example.invalid:1080"));
+    }
+
+    /// Regression: the users-registry refresh worker is registered whenever
+    /// a persistent auth state exists, and not without one. Timer behavior
+    /// lives in `auth_controls::registry_refresh`.
+    #[tokio::test]
+    async fn registry_refresh_task_follows_auth_state_presence() {
+        use crate::server::producers::ProducerTasks;
+
+        let owner = ProducerTasks::for_test(tokio_util::sync::CancellationToken::new());
+
+        // Without a persistent auth state nothing is registered.
+        super::launch_registry_refresh(None, &owner, &owner.token());
+        assert!(!owner.has_retained_handle().await);
+
+        // With one, the refresh worker is registered under the owner and
+        // stops through the shared token.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("users.ktav");
+        auth::UsersConfig {
+            users: vec![auth::User {
+                name: "startup-refresh".into(),
+                hash: auth::compute_hash("password").unwrap(),
+                is_enabled: true,
+                allowed_onion: false,
+                allowed_clients: None,
+                pre_proxies: None,
+                post_proxies: None,
+            }],
+        }
+        .save(&path)
+        .unwrap();
+        let state = std::sync::Arc::new(
+            auth::AuthState::build_persistent(
+                &auth::UsersConfig::load(&path).unwrap(),
+                path.clone(),
+            )
+            .unwrap(),
+        );
+        super::launch_registry_refresh(Some(&state), &owner, &owner.token());
+        assert!(owner.has_retained_handle().await);
+        owner.cancel();
+        owner.join(std::time::Duration::from_secs(5)).await.unwrap();
     }
 }
 
@@ -346,7 +427,11 @@ pub(super) async fn phase_bootstrap(
         .store(true, std::sync::atomic::Ordering::Release);
     super::global_init::init_store_writer(&ctx.config_path, ctx.hooks.as_deref());
 
-    let init = super::global_init::GlobalInit::start(settings.clone(), ctx.hooks.as_deref())?;
+    let init = super::global_init::GlobalInit::start(
+        settings.clone(),
+        ctx.hooks.as_deref(),
+        ctx.metrics.clone().expect("metrics initialized"),
+    )?;
     let _init_guard = super::global_init::InitGuard(init.clone());
     let Some(tor) = super::global_init::wait_startup(
         &mut ctx.shutdown,
@@ -378,6 +463,10 @@ pub(super) async fn phase_bootstrap(
     // both without re-distribution. Cheap to clone (one
     // `Arc<RwLock<_>>` + two atomics).
     let handle = TorHandle::new_with_settings(tor, &settings);
+    ctx.metrics
+        .as_ref()
+        .expect("metrics initialized")
+        .observe(&handle);
 
     let template = if settings.pre_endpoint.is_some() {
         Ok(settings.clone())
@@ -458,33 +547,7 @@ pub(super) async fn phase_launch_producers(
     producer_owner: &Arc<super::producers::ProducerTasks>,
     producer_token: &CancellationToken,
 ) {
-    if let Some(auth) = ctx.auth_state.clone() {
-        let cfg = ctx.cfg.clone();
-        let config_path = ctx.config_path.clone();
-        let pt_binary = ctx.pt_binary.clone();
-        let upstream = matches!(ctx.egress.as_ref(), Some(super::Egress::Upstream(_)));
-        let validator: crate::user_registry_refresh::Validator = Arc::new(move |users| {
-            tor_socks5_runtime::tor_setup::validate_owner_routes(
-                &cfg,
-                users,
-                &config_path,
-                &pt_binary,
-            )?;
-            validate_account_routes(
-                users,
-                cfg.pre_proxies.as_ref(),
-                cfg.post_proxies.as_ref(),
-                cfg.dns_server.enabled && !upstream,
-                upstream,
-            )
-        });
-        producer_owner.add(crate::user_registry_refresh::spawn(
-            auth,
-            Duration::from_secs(3),
-            validator,
-            producer_token.clone(),
-        ));
-    }
+    launch_registry_refresh(ctx.auth_state.as_ref(), producer_owner, producer_token);
 
     let Some(super::Egress::Tor(tor)) = &ctx.egress else {
         return;
@@ -518,9 +581,28 @@ pub(super) async fn phase_launch_producers(
     }
 }
 
+/// Register the users-registry refresh worker whenever a persistent auth
+/// state exists — even on paths that return early (e.g. upstream egress) —
+/// so credential edits are republished regardless of egress mode.
+fn launch_registry_refresh(
+    auth: Option<&Arc<AuthState>>,
+    producer_owner: &super::producers::ProducerTasks,
+    producer_token: &CancellationToken,
+) {
+    if let Some(auth) = auth {
+        // The publication validator is installed immutably on the persistent
+        // `AuthState` in `phase_validate`; the refresh worker only triggers
+        // `reload_with_validation`, which runs the stored validator.
+        producer_owner.add(crate::user_registry_refresh::spawn(
+            auth.clone(),
+            Duration::from_secs(3),
+            producer_token.clone(),
+        ));
+    }
+}
+
 /// Phase 5: start the optional DNS-over-Tor listener and wait for its startup
-/// readiness when the policy demands it. Extends `actual_addresses` with the
-/// DNS listener addresses.
+/// readiness when the policy demands it. DNS snapshots stay separate from SOCKS addresses.
 pub(super) async fn phase_dns(
     ctx: &mut RunContext<'_>,
     producer_owner: &Arc<super::producers::ProducerTasks>,
@@ -561,6 +643,7 @@ pub(super) async fn phase_dns(
         }
         crate::api::DnsStartupPolicy::Background => (None, None),
     };
+    let dns_tx = ctx.dns_tx.take().expect("one DNS producer");
     producer_owner.add(tokio::spawn(async move {
         // The inner per-call clone makes the future 'static: the closure
         // owns its handle, and `tunnel()` snapshots the current slot so a
@@ -569,35 +652,19 @@ pub(super) async fn phase_dns(
             let handle = producer_handle.clone();
             async move { handle.tunnel().await }
         };
-        let result = match dns_ready_tx {
-            Some(ready) => {
-                dns_server::server::run_with_client_access_and_ready(
-                    &dns_listen,
-                    tunnel,
-                    cache,
-                    pool,
-                    overrides,
-                    cache_path,
-                    dns_token,
-                    dns_client_access,
-                    ready,
-                )
-                .await
-            }
-            None => {
-                dns_server::server::run_with_client_access(
-                    &dns_listen,
-                    tunnel,
-                    cache,
-                    pool,
-                    overrides,
-                    cache_path,
-                    dns_token,
-                    dns_client_access,
-                )
-                .await
-            }
-        };
+        let result = dns_server::server::run_with_listener_updates(
+            &dns_listen,
+            tunnel,
+            cache,
+            pool,
+            overrides,
+            cache_path,
+            dns_token,
+            dns_client_access,
+            dns_ready_tx,
+            Some(dns_tx),
+        )
+        .await;
         if let Err(error) = result {
             error!(%error, "dns server exited");
         }
@@ -613,9 +680,8 @@ pub(super) async fn phase_dns(
                 bail!("server startup cancelled");
             }
         };
-        let dns_addresses = result
+        let _addresses = result
             .map_err(|_| anyhow!("DNS listener exited before reporting startup readiness"))??;
-        ctx.actual_addresses.extend(dns_addresses);
     }
     Ok(())
 }
@@ -635,7 +701,11 @@ pub(super) async fn phase_serve(
     // structured log line per interval. Pure observation — wired for both
     // the Tor and upstream egress paths alike. Enabled by default (unlike
     // `warm_pool`), since it changes nothing about live traffic.
-    let conn_health = ConnHealthCounters::default();
+    let conn_health = ctx
+        .metrics
+        .as_ref()
+        .expect("metrics initialized")
+        .counters();
     producer_owner.add(tokio::spawn(
         tor_socks5_runtime::conn_health::run_conn_health_logger(
             conn_health.clone(),
@@ -696,12 +766,29 @@ pub(super) async fn phase_serve(
 
     (ctx.set_stage)(crate::api::ServerStage::Runtime);
     super::global_init::server_ready(ctx.hooks.as_deref());
-    (ctx.on_ready)(ctx.actual_addresses.clone());
+    let mut watch_dns = ctx.cfg.dns_server.enabled;
+    let mut dns = ctx.dns_rx.borrow_and_update().clone();
+    if ctx.dns_rx.has_changed().is_err() {
+        watch_dns = false;
+        dns.clear();
+    }
+    let listeners = |socks: &[std::net::SocketAddr], dns: &[std::net::SocketAddr]| {
+        crate::api::Ready::Listening([socks, dns].concat())
+    };
+    (ctx.on_ready)(listeners(&ctx.actual_addresses, &dns));
     loop {
         let mut shutdown = ctx.shutdown.as_mut();
         tokio::select! {
             biased;
             () = &mut shutdown => break,
+            changed = ctx.dns_rx.changed(), if watch_dns => {
+                watch_dns = changed.is_ok();
+                let latest = if watch_dns { ctx.dns_rx.borrow_and_update().clone() } else { Vec::new() };
+                if latest != dns {
+                    dns = latest;
+                    (ctx.on_ready)(listeners(&ctx.actual_addresses, &dns));
+                }
+            }
             _ = handler_reap.tick() => handlers.reap().await,
             _ = accept_loops.next(), if !accept_loops.is_empty() => {
                 ctx.accept_loop_exited = true;
@@ -714,7 +801,7 @@ pub(super) async fn phase_serve(
                     if let Ok(local_addr) = listener.local_addr() {
                         if !ctx.actual_addresses.contains(&local_addr) {
                             ctx.actual_addresses.push(local_addr);
-                            (ctx.on_ready)(ctx.actual_addresses.clone());
+                            (ctx.on_ready)(listeners(&ctx.actual_addresses, &dns));
                         }
                     }
                     accept_loops.push(super::accept_loop_future(
@@ -817,4 +904,97 @@ pub(super) async fn phase_shutdown(
     shutdown_result?;
     info!("bye");
     Ok(())
+}
+
+#[cfg(test)]
+mod producer_registration_tests {
+    use super::*;
+
+    /// Regression: `phase_launch_producers` must register the users-registry
+    /// refresh poll on the retained owner when auth is active, even before
+    /// Tor egress exists (the phase returns early after the auth poll; the
+    /// poll must already be tracked so shutdown can cancel and join it).
+    #[tokio::test]
+    async fn phase_launch_producers_registers_auth_refresh_poll() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let users_path = dir.path().join("users.ktav");
+        UsersConfig {
+            users: vec![auth::User {
+                name: "alice".into(),
+                hash: auth::INIT_SENTINEL.into(),
+                is_enabled: true,
+                allowed_onion: false,
+                allowed_clients: None,
+                pre_proxies: None,
+                post_proxies: None,
+            }],
+        }
+        .save(&users_path)
+        .expect("seed users registry");
+        let auth_state = Arc::new(
+            AuthState::build_persistent(&UsersConfig::load(&users_path).unwrap(), users_path)
+                .unwrap(),
+        );
+
+        let mut set_stage = |_stage: crate::api::ServerStage| {};
+        let mut on_ready = |_: crate::api::Ready| {};
+        let writer_started = std::sync::atomic::AtomicBool::new(false);
+        let mut shutdown = std::pin::pin!(std::future::pending::<()>());
+        let (dns_tx, dns_rx) = tokio::sync::watch::channel(Vec::new());
+        let mut ctx = RunContext {
+            dns_tx: Some(dns_tx),
+            dns_rx,
+            metrics: None,
+            handler_guard: None,
+            registry_guard: None,
+            producer_guard: None,
+            egress: None,
+            binding: None,
+            actual_addresses: Vec::new(),
+            auth_state: Some(auth_state),
+            owner_template: None,
+            pre_socks: None,
+            post_socks: None,
+            obs_sink: tor_socks5_runtime::arti_observability::ObservationSink::new(),
+            upstream_addr: None,
+            upstream_user: None,
+            upstream_pass: None,
+            no_upstream: false,
+            pt_binary: tor_socks5_runtime::pt::PtBinary::Environment,
+            dns_startup_policy: crate::api::DnsStartupPolicy::Background,
+            require_auth_for_non_loopback: false,
+            hooks: None,
+            cfg: Config::default(),
+            config_path: dir.path().join("tor-socks5.ktav"),
+            set_stage: &mut set_stage,
+            on_ready: &mut on_ready,
+            writer_started: &writer_started,
+            startup_cancellation: CancellationToken::new(),
+            cancelled: false,
+            accept_loop_exited: false,
+            shutdown: shutdown.as_mut(),
+        };
+
+        let producer_owner =
+            super::super::producers::ProducerTasks::for_test(CancellationToken::new());
+        let producer_token = producer_owner.token();
+        phase_launch_producers(&mut ctx, &producer_owner, &producer_token).await;
+
+        // The auth refresh poll was registered and joined-tracked.
+        assert!(
+            producer_owner.has_retained_handle().await,
+            "phase must register the users-file poll on the owner"
+        );
+
+        // Standard producer shutdown choreography: cancel, then join.
+        producer_owner.cancel();
+        producer_owner
+            .join(Duration::from_secs(5))
+            .await
+            .expect("join");
+        assert!(
+            !producer_owner.has_retained_handle().await,
+            "cancel/join must release every tracked producer handle"
+        );
+    }
 }
