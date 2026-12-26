@@ -1,34 +1,14 @@
 use super::*;
 
-/// JNI entry point:
-/// `nativeVerifyBridges(String configPath, String bridgeLines, String ptBinaryPath, BridgeCheckCallback callback)`
-///
-/// Asynchronous, like `nativeStart`: spawns a dedicated thread and returns immediately.
-/// For each of `bridgeLines` (newline-joined), checks whether it can carry real Tor traffic
-/// to the open internet -- a live end-to-end probe to `check.torproject.org`
-/// (see [`arti_wrapper::TorTunnel::verify_bridge_reachable`]), not merely a TCP handshake or
-/// an open channel -- and calls back `onBridgeChecked` as each result comes in, then
-/// `onCheckComplete` once the whole batch is done.
-///
-/// Checks run **sequentially** (deliberately -- each one is a throwaway Tor client; running
-/// several at once would multiply memory/CPU/network load on what may be a phone with a
-/// live connection already running), each against its own fresh scratch state directory
-/// (removed immediately after), but all sharing `configPath`'s own already-populated
-/// consensus/microdescriptor cache when the engine has ever bootstrapped from it -- see
-/// [`arti_wrapper::Settings::cache_dir`]'s doc for why sharing it is safe and turns a
-/// from-scratch multi-minute directory fetch into a near-instant hit for the common case
-/// where the user already has a live connection while scanning a QR code.
-///
-/// A bridge requiring a pluggable transport is reported unreachable immediately (no bootstrap
-/// attempt) when `ptBinaryPath` is empty/null, mirroring `nativeStart`'s own
-/// `TOR_PT_BINARY`-required contract.
-///
-/// - **Threading:** Returns immediately; all work happens on a dedicated background thread.
-///   `onBridgeChecked`/`onCheckComplete` are invoked from that thread -- callback
-///   implementations must be thread-safe the same way `BootstrapCallback`'s already are.
-/// - **Error Signaling:** Does not throw. An unparseable bridge line is silently skipped (not
-///   reported via callback at all -- there is nothing to check). A malformed
-///   `configPath`/`callback` yields zero callback invocations and returns without error.
+#[path = "verify/cancel.rs"]
+mod cancel;
+use cancel::stop_wait;
+#[path = "verify/batch_slot.rs"]
+mod batch_slot;
+#[path = "verify/completion.rs"]
+mod completion;
+
+/// JNI entry point for asynchronous bridge verification.
 #[no_mangle]
 pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativeVerifyBridges(
     mut env: JNIEnv,
@@ -38,50 +18,83 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
     pt_binary_path: JString,
     callback: JObject,
 ) {
-    let config_path_str: String = match env.get_string(&config_path) {
-        Ok(s) => s.into(),
-        Err(_) => return,
-    };
-    let lines_str: String = match env.get_string(&bridge_lines) {
-        Ok(s) => s.into(),
-        Err(_) => return,
-    };
-    let pt_binary: Option<std::path::PathBuf> = env
-        .get_string(&pt_binary_path)
-        .ok()
-        .map(String::from)
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from);
-
-    let vm = match env.get_java_vm() {
-        Ok(vm) => vm,
-        Err(e) => {
-            error!("nativeVerifyBridges: failed to get Java VM: {e}");
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if callback.is_null() {
+            let _ = env.throw_new(
+                "java/lang/IllegalArgumentException",
+                "callback must not be null",
+            );
             return;
         }
-    };
-    let global = match env.new_global_ref(callback) {
-        Ok(g) => g,
-        Err(e) => {
-            error!("nativeVerifyBridges: failed to create global ref to callback: {e}");
+        let vm = match env.get_java_vm() {
+            Ok(vm) => vm,
+            Err(e) => {
+                error!("nativeVerifyBridges: failed to get Java VM: {e}");
+                return;
+            }
+        };
+        let global = match env.new_global_ref(&callback) {
+            Ok(g) => g,
+            Err(e) => {
+                error!("nativeVerifyBridges: failed to create callback global ref: {e}");
+                return;
+            }
+        };
+        let completion =
+            completion::Completion(Arc::new(callback::JavaBridgeCheckCallback::new(vm, global)));
+        let Some(batch) = batch_slot::Batch::begin() else {
             return;
+        };
+        let config_path_str: String = match env.get_string(&config_path) {
+            Ok(s) => s.into(),
+            Err(_) => return,
+        };
+        let lines_str: String = match env.get_string(&bridge_lines) {
+            Ok(s) => s.into(),
+            Err(_) => return,
+        };
+        let pt_binary: Option<std::path::PathBuf> = env
+            .get_string(&pt_binary_path)
+            .ok()
+            .map(String::from)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let bridges: Vec<bridge_line::BridgeLine> = lines_str
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+        if std::thread::Builder::new()
+            .name("torsocks5-bridge-verify".into())
+            .spawn(move || {
+                verify_bridges_blocking(
+                    &config_path_str,
+                    bridges,
+                    pt_binary,
+                    &completion.0,
+                    &batch.stop,
+                );
+                drop(batch);
+                drop(completion);
+            })
+            .is_err()
+        {
+            error!("nativeVerifyBridges: failed to spawn verification thread");
         }
-    };
-    let java_callback = Arc::new(callback::JavaBridgeCheckCallback::new(vm, global));
+    }));
+    if let Err(payload) = outcome {
+        error!(panic = ?payload, "nativeVerifyBridges panicked");
+    }
+}
 
-    let bridges: Vec<bridge_line::BridgeLine> = lines_str
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .collect();
-
-    if std::thread::Builder::new()
-        .name("torsocks5-bridge-verify".into())
-        .spawn(move || {
-            verify_bridges_blocking(&config_path_str, bridges, pt_binary, &java_callback)
-        })
-        .is_err()
-    {
-        error!("nativeVerifyBridges: failed to spawn verification thread");
+/// Cancels the currently admitted verification batch, if any.
+#[no_mangle]
+pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativeCancelVerify(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(batch_slot::cancel));
+    if let Err(payload) = outcome {
+        error!(panic = ?payload, "nativeCancelVerify panicked");
     }
 }
 
@@ -102,6 +115,8 @@ pub(crate) fn arti_cache_dir(config_path: &std::path::Path) -> std::path::PathBu
         .join("cache")
 }
 
+#[path = "verify/scratch.rs"]
+pub(crate) mod scratch;
 /// A scratch directory for [`verify_bridges_sequential`]'s per-bridge check state and cache-dir
 /// snapshot, named `<config file's directory>/verify-scratch/<name>`. Deliberately *not*
 /// `std::env::temp_dir()`: that resolves to `/tmp` on Android (via `TMPDIR`'s absence), a path
@@ -128,15 +143,29 @@ static SCRATCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub(crate) fn batch_scratch_dir(
     config_path: Option<&std::path::Path>,
     kind: &str,
-) -> std::io::Result<std::path::PathBuf> {
+) -> std::io::Result<scratch::BatchScratchGuard> {
     let base = match config_path {
         Some(config_path) => scratch_dir(config_path, kind),
         None => std::path::Path::new("verify-scratch").join(kind),
     };
-    create_exclusive_scratch(&base, kind, &SCRATCH_SEQ)
+    if config_path.is_some() {
+        scratch::sweep(&base, std::time::SystemTime::now())?;
+    }
+    create_exclusive_scratch(&base, kind, &SCRATCH_SEQ).and_then(scratch::BatchScratchGuard::adopt)
 }
 
-/// Core allocator with an injectable counter for deterministic tests.
+/// Sweep stale verification scratch batches for both verification kinds.
+pub(crate) fn sweep_verification(config: &std::path::Path) -> std::io::Result<()> {
+    scratch::sweep(
+        &scratch_dir(config, "bridge-check"),
+        std::time::SystemTime::now(),
+    )?;
+    scratch::sweep(
+        &scratch_dir(config, "circuit-verify"),
+        std::time::SystemTime::now(),
+    )
+}
+
 pub(crate) fn create_exclusive_scratch(
     base: &std::path::Path,
     kind: &str,
@@ -183,30 +212,25 @@ pub(super) fn snapshot_cache_dir(src: &std::path::Path, dest: &std::path::Path) 
 /// [`verify_bridges_parallel`] just below -- same per-bridge check, same hard-won fixes (both
 /// share [`check_one_bridge`] and `pt_reap`), different batching:
 ///
-/// - **One throwaway tokio runtime *per bridge*, explicitly shut down right after, plus an
-///   explicit kill of the PT process it managed.** `arti_client::TorClient::bootstrap` spawns
-///   long-lived background tasks onto whatever runtime it is given, holding their own clones of
-///   the client's internal managers (including `tor_ptmgr`'s pluggable-transport child process
-///   handle) that only stop when that runtime is torn down -- with one shared runtime for the
-///   whole batch, every checked bridge's `libtorpthelper` child leaked until the *entire batch*
-///   finished. `Runtime::shutdown_timeout` per bridge fixes that half. It does not, on its own,
-///   fix the other half: `tor_ptmgr`'s own graceful-shutdown thread (`tor-ptmgr::ipc`'s
-///   `AsyncPtChild::new`) is a plain OS thread blocked in a *synchronous* read of the child's
-///   stdout, and only checks whether its side of the channel has been dropped when the child
-///   itself writes a new line -- which an already-initialized, otherwise-idle obfs4 proxy has no
-///   reason to do. Dropping every Arc that points at it, or shutting the whole runtime down,
-///   does nothing to wake that thread up; confirmed on device, the child stayed alive minutes
-///   after the runtime it belonged to was gone. So this also reaps its own PT children
-///   explicitly, by *ownership* rather than time of appearance: each check launches the
-///   ORIGINAL PT binary path (never a copy: Android W^X forbids executing a scratch copy --
-///   observed `PermissionDenied` os error 13 on MIUI), and tor-ptmgr passes that check a
-///   `TOR_PT_STATE_LOCATION` derived from the check's own state dir, so each check's PT child
-///   carries a *unique* exact byte token in `/proc/<pid>/environ` (see
-///   [`pt_kill_token`]). After a check's runtime is shut down,
-///   [`pt_reap::kill_own_state_children`] `SIGKILL`s the children whose environ carries that
-///   exact token. Fail closed: unprovable ownership is never killed (and warned about); there
-///   is no global registry, so overlapping batches, sibling parallel checks, and the main
-///   engine's PT can never match -- their state locations differ by construction.
+/// - **One throwaway tokio runtime *per bridge*, explicitly shut down right after.**
+///   `arti_client::TorClient::bootstrap` spawns long-lived background tasks onto
+///   the supplied runtime, including managers holding the PT child handle.
+///   `Runtime::shutdown_timeout` ends those tasks after each check. In vendored
+///   tor-ptmgr 0.48, the supervisor spawns the PT process before sending the
+///   synchronous launch acknowledgement; dropping `AsyncPtChild` requests
+///   supervisor shutdown. The per-check token sweep after runtime shutdown is
+///   extra best-effort cleanup, not the spawn barrier. Each check launches the
+///   ORIGINAL PT binary path (never a copy: Android W^X forbids executing a
+///   scratch copy -- observed `PermissionDenied` os error 13 on MIUI), and
+///   tor-ptmgr passes that check a `TOR_PT_STATE_LOCATION` derived from the
+///   check's own state dir, so each check's PT child carries a *unique* exact
+///   byte token in `/proc/<pid>/environ` (see [`pt_kill_token`]). After a
+///   check's runtime is shut down, [`pt_reap::kill_own_state_children`]
+///   `SIGKILL`s children whose environ carries that exact token. Fail closed:
+///   unprovable ownership is never killed (and warned about); there is no
+///   global registry, so overlapping batches, sibling parallel checks, and the
+///   main engine's PT can never match -- their state locations differ by
+///   construction.
 ///   See `docs/reviews/2026-09-07-08/stability-review-2026-09-08.md` section 2 for the ownership analysis.
 /// - **A cache *snapshot*, not the live directory.** `tor_dirmgr`'s storage is a single sqlite
 ///   file, opened with its own fresh `rusqlite::Connection` here, completely independent of the
@@ -221,6 +245,7 @@ pub(super) fn snapshot_cache_dir(src: &std::path::Path, dest: &std::path::Path) 
 ///   contending with the live writer; if no consistent snapshot can be produced (missing or
 ///   unreadable source database, backup timeout/error), the batch falls back to an explicitly
 ///   clean empty cache dir the check client cold-starts in.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_bridges_sequential(
     live_cache_dir: &std::path::Path,
     scratch_base: &std::path::Path,
@@ -228,11 +253,15 @@ pub(crate) fn verify_bridges_sequential(
     pt_binary: Option<std::path::PathBuf>,
     bootstrap_timeout: Duration,
     probe_timeout: Duration,
+    stop: &tokio::sync::watch::Receiver<bool>,
     mut on_result: impl FnMut(&bridge_line::BridgeLine, std::result::Result<Duration, String>),
 ) {
     let cache_dir = shared_cache_snapshot(live_cache_dir, scratch_base);
 
     for (idx, bridge) in bridges.into_iter().enumerate() {
+        if *stop.borrow() {
+            break;
+        }
         let check_dir = scratch_base.join(idx.to_string());
         // The ORIGINAL PT executable path, never a copy: Android W^X makes a
         // scratch copy unexecutable (PermissionDenied os error 13 on MIUI).
@@ -245,7 +274,11 @@ pub(crate) fn verify_bridges_sequential(
             pt_binary.clone(),
             bootstrap_timeout,
             probe_timeout,
+            stop,
         );
+        if *stop.borrow() {
+            break;
+        }
         on_result(&bridge, result);
     }
 }
@@ -269,6 +302,7 @@ pub(crate) fn verify_bridges_parallel(
     bootstrap_timeout: Duration,
     probe_timeout: Duration,
     concurrency: usize,
+    stop: &tokio::sync::watch::Receiver<bool>,
     on_result: impl Fn(&bridge_line::BridgeLine, std::result::Result<Duration, String>) + Sync,
 ) {
     let cache_dir = shared_cache_snapshot(live_cache_dir, scratch_base);
@@ -281,7 +315,11 @@ pub(crate) fn verify_bridges_parallel(
             let cache_dir = cache_dir.clone();
             let pt_binary = pt_binary.clone();
             let on_result = &on_result;
+            let stop = stop.clone();
             scope.spawn(move || loop {
+                if *stop.borrow() {
+                    break;
+                }
                 let Some((idx, bridge)) = queue.lock().unwrap().next() else {
                     break;
                 };
@@ -295,7 +333,11 @@ pub(crate) fn verify_bridges_parallel(
                     pt_binary.clone(),
                     bootstrap_timeout,
                     probe_timeout,
+                    &stop,
                 );
+                if *stop.borrow() {
+                    break;
+                }
                 on_result(&bridge, result);
             });
         }
@@ -444,14 +486,21 @@ pub(super) fn check_one_bridge(
     pt_binary: Option<std::path::PathBuf>,
     bootstrap_timeout: Duration,
     probe_timeout: Duration,
+    stop: &tokio::sync::watch::Receiver<bool>,
 ) -> std::result::Result<Duration, String> {
     let run = |check: arti_wrapper::BridgeCheckSettings| {
-        drive_check_future(arti_wrapper::TorTunnel::verify_bridge_reachable(
-            check,
-            (engine::LIVE_PROBE_TARGET, engine::LIVE_PROBE_PORT),
-            bootstrap_timeout,
-            probe_timeout,
-        ))
+        drive_check_future(async {
+            tokio::select! {
+                biased;
+                _ = stop_wait(stop.clone()) => Err("bridge check cancelled".to_owned()),
+                result = arti_wrapper::TorTunnel::verify_bridge_reachable(
+                    check,
+                    (engine::LIVE_PROBE_TARGET, engine::LIVE_PROBE_PORT),
+                    bootstrap_timeout,
+                    probe_timeout,
+                ) => result.map_err(|e| e.to_string()),
+            }
+        })
     };
     let reap = |token: &[u8], name: &[u8]| pt_reap::kill_own_state_children(token, name);
     execute_bridge_check(
@@ -492,6 +541,7 @@ pub(super) fn verify_bridges_blocking(
     bridges: Vec<bridge_line::BridgeLine>,
     pt_binary: Option<std::path::PathBuf>,
     callback: &callback::JavaBridgeCheckCallback,
+    stop: &tokio::sync::watch::Receiver<bool>,
 ) {
     let config_path = std::path::Path::new(config_path);
     let live_cache_dir = arti_cache_dir(config_path);
@@ -510,9 +560,11 @@ pub(super) fn verify_bridges_blocking(
     // pre proxy. Unreadable config is treated like a pre proxy: the check cannot tell.
     if direct_checks_refused(config_path) {
         for bridge in &bridges {
+            if *stop.borrow() {
+                break;
+            }
             emit(bridge, Err(DIRECT_CHECKS_REFUSED.to_owned()));
         }
-        callback.emit_done();
         return;
     }
 
@@ -522,12 +574,16 @@ pub(super) fn verify_bridges_blocking(
     // bridge that has not had a chance to change. Reported through the same callback as a real
     // check would be, so the QR bottom sheet's row still updates (and the bridge stays out of
     // the set that gets added), just without a fresh network attempt.
-    let store = BridgeStore::load(BridgeStore::resolve_path(config_path)).ok();
+    let store =
+        crate::jni_engine::load_bridge_store_logged(BridgeStore::resolve_path(config_path)).ok();
     let today = time::OffsetDateTime::now_utc();
     let (dead_today, to_check): (Vec<_>, Vec<_>) = bridges
         .into_iter()
         .partition(|b| store.as_ref().is_some_and(|s| s.failed_today(b, today)));
     for bridge in &dead_today {
+        if *stop.borrow() {
+            return;
+        }
         emit(
             bridge,
             Err("this bridge already failed a check earlier today".to_owned()),
@@ -535,10 +591,13 @@ pub(super) fn verify_bridges_blocking(
     }
 
     let scratch_base = match batch_scratch_dir(Some(config_path), "bridge-check") {
-        Ok(dir) => dir,
+        Ok(scratch_guard) => scratch_guard,
         Err(e) => {
             tracing::error!(error = %e, "bridge-verify: could not create scratch directory");
             for bridge in &to_check {
+                if *stop.borrow() {
+                    return;
+                }
                 emit(
                     bridge,
                     Err(format!(
@@ -546,34 +605,22 @@ pub(super) fn verify_bridges_blocking(
                     )),
                 );
             }
-            callback.emit_done();
             return;
         }
     };
-    // Batch scratch cleanup on every path: success, error, or unwind.
-    let _scratch_guard = BatchScratchGuard(&scratch_base);
-
     verify_bridges_parallel(
         &live_cache_dir,
-        &scratch_base,
+        scratch_base.path(),
         to_check,
         pt_binary,
         VERIFY_BRIDGE_BOOTSTRAP_TIMEOUT,
         VERIFY_BRIDGE_PROBE_TIMEOUT,
         QR_VERIFY_CONCURRENCY,
+        stop,
         emit,
     );
-
-    callback.emit_done();
 }
 
-/// Removes the batch scratch dir when dropped — success, error, or unwind.
-struct BatchScratchGuard<'a>(&'a std::path::Path);
-impl Drop for BatchScratchGuard<'_> {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(self.0);
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;

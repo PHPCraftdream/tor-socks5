@@ -45,6 +45,9 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   refresh uses existing routes with foreground headroom and never counts itself.
   Statistics are sensitive local browsing metadata; protect the cache directory.
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
+- **Android embedding** — a JNI FFI crate (`packages/android-ffi`) exposes
+  `nativeStart` / `nativeStop` / `nativeGetStatus` for Java/Kotlin apps; see
+  [`docs/android/embedding.md`](docs/android/embedding.md).
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.
 - **Non-blocking logging** to stderr / stdout / file, configurable level and per-target filters.
 

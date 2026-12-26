@@ -1,5 +1,55 @@
 use super::*;
 
+/// Regression: republishing the active-bridges file must replace it atomically
+/// via persist-lock (temp + rename), not `std::fs::write` (truncate-in-place).
+/// An already-open reader keeps its original snapshot after replacement.
+#[test]
+fn set_active_bridges_replaces_existing_file_with_old_read_handle_open() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg = dir.path().join("config.ktav");
+    let target = dir.path().join("config.active-bridges");
+
+    // First publish creates the file; then hold a read handle open on it.
+    let old: Vec<bridge_line::BridgeLine> = vec!["192.0.2.1:9001".parse().expect("bridge")];
+    set_active_bridges(Some(&cfg), &old);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read"),
+        "192.0.2.1:9001"
+    );
+    let old_handle = std::fs::File::open(&target).expect("open old handle");
+
+    // Second publish with a longer payload must succeed despite the open reader.
+    let new: Vec<bridge_line::BridgeLine> = vec![
+        "192.0.2.1:9001".parse().expect("bridge"),
+        "192.0.2.2:9002".parse().expect("bridge"),
+    ];
+    set_active_bridges(Some(&cfg), &new);
+
+    // The target carries exactly the new content; no temp or lock leftovers.
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read"),
+        "192.0.2.1:9001\n192.0.2.2:9002"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("readdir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.ends_with(".tmp") || n.ends_with(".tmplock") || n.ends_with(".lock")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "stale temp/lock files: {leftovers:?}");
+
+    // The pre-rename handle still reads the old (unmodified) snapshot.
+    use std::io::Read;
+    let mut old_content = String::new();
+    let mut old_handle = old_handle;
+    old_handle
+        .read_to_string(&mut old_content)
+        .expect("read old handle");
+    assert_eq!(old_content, "192.0.2.1:9001");
+}
+
 fn outcome(label: &str, error: Option<&str>) -> bridge_fetcher::FetchOutcome {
     bridge_fetcher::FetchOutcome {
         label: label.to_owned(),
@@ -232,6 +282,31 @@ fn start_is_refused_until_a_parked_stop_resolves() {
     // 10. Complete the stop as production does; now start succeeds.
     slot = EngineSlot::Idle;
     acquire_engine_slot_for_start(&mut slot).expect("start must succeed once the slot is Idle");
+}
+
+#[test]
+fn start_reaps_finished_parked_handle() {
+    let (stop_tx, _stop_rx) = tokio::sync::watch::channel(false);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new()
+        .name("finished-parked-engine-test".into())
+        .spawn(move || {
+            done_tx.send(()).expect("send done");
+        })
+        .expect("spawn test engine thread");
+    let handle = EngineHandle {
+        stop_tx,
+        done_rx,
+        thread,
+    };
+    assert_eq!(handle.done_rx.recv(), Ok(()), "engine finished");
+    while !handle.thread.is_finished() {
+        std::thread::yield_now();
+    }
+
+    let mut slot = EngineSlot::Stopping(Some(handle));
+    acquire_engine_slot_for_start(&mut slot).expect("finished parked handle is reaped");
+    assert!(matches!(slot, EngineSlot::Idle));
 }
 
 /// `begin_engine_stop` on an `EngineSlot::Idle` slot must be a no-op: it

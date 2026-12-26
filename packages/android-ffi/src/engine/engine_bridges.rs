@@ -1,3 +1,4 @@
+use super::source_filter::filter_fetch_sources;
 use super::*;
 
 /// Absolute deadline for SOCKS5 or HTTP CONNECT detection, framing and auth,
@@ -168,9 +169,14 @@ pub(crate) fn persist_and_rank_probe(
         );
     }
 
-    let _store_write = bridge_store_write_lock();
-
     let store_path = bridge_store_path(bridge_health.config_path.as_deref());
+    let (_process_lock, _path_lock) = match bridge_store_write_lock(&store_path) {
+        Ok(guards) => guards,
+        Err(error) => {
+            warn!(path = %store_path.display(), error = %error, "could not lock bridge health store");
+            return;
+        }
+    };
     match BridgeStore::load(store_path.clone()) {
         Ok(mut store) => {
             let now = OffsetDateTime::now_utc();
@@ -193,7 +199,7 @@ pub(crate) fn persist_and_rank_probe(
                     count = pruned.len(),
                     "bridges crossed max_fails/max_circuit_fails, pruning"
                 );
-                record_pruned_bridges(pruned);
+                record_pruned_bridges(bridge_health.config_path.as_deref(), pruned);
             }
             if let Err(e) = store.save() {
                 warn!(path = %store_path.display(), error = %e, "could not persist bridge health store");
@@ -344,8 +350,14 @@ pub(super) fn persist_bridge_sources(
     if outcomes.iter().all(|o| o.bridges.is_empty()) {
         return;
     }
-    let _store_write = bridge_store_write_lock();
     let path = bridge_store_path(bridge_health.config_path.as_deref());
+    let (_process_lock, _path_lock) = match bridge_store_write_lock(&path) {
+        Ok(guards) => guards,
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "could not lock bridge health store for source attribution");
+            return;
+        }
+    };
     let mut store = match BridgeStore::load(path) {
         Ok(store) => store,
         Err(error) => {
@@ -421,18 +433,10 @@ pub(super) async fn cold_start_rescue_fetch(
          bridges before giving up"
     );
 
-    let sources: Vec<bridge_fetcher::Source> = bridge_health
-        .bridges_cfg
-        .sources
-        .iter()
-        .map(|s| bridge_fetcher::Source {
-            label: s.label.clone(),
-            url: s.url.clone(),
-            headers: s.headers.clone(),
-            cookies: s.cookies.clone(),
-            allow_credentials_cross_origin: s.allow_credentials_cross_origin,
-        })
-        .collect();
+    let sources = filter_fetch_sources(&bridge_health.bridges_cfg.sources);
+    if sources.is_empty() {
+        return ColdStartRescue::Alive(Vec::new());
+    }
     let max_body_bytes = bridge_health
         .bridges_cfg
         .max_body_mib
@@ -463,7 +467,7 @@ pub(super) async fn cold_start_rescue_fetch(
     if unique.is_empty() {
         return ColdStartRescue::Alive(Vec::new());
     }
-    record_auto_fetched_bridges(unique.clone());
+    record_auto_fetched_bridges(bridge_health.config_path.as_deref(), unique.clone());
 
     let mut round = tokio::select! {
         biased;
@@ -478,8 +482,14 @@ pub(super) fn persist_warm_results(pool: &WarmPool, bridge_health: &BridgeHealth
     if pool.warmed.is_empty() && pool.retired.is_empty() {
         return;
     }
-    let _store_write = bridge_store_write_lock();
     let path = bridge_store_path(bridge_health.config_path.as_deref());
+    let (_process_lock, _path_lock) = match bridge_store_write_lock(&path) {
+        Ok(guards) => guards,
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "could not lock bridge health store for warm pool");
+            return;
+        }
+    };
     let mut store = match BridgeStore::load(path) {
         Ok(store) => store,
         Err(error) => {
@@ -537,8 +547,14 @@ pub(super) fn persist_circuit_verify_results(
     if results.is_empty() {
         return;
     }
-    let _store_write = bridge_store_write_lock();
     let path = bridge_store_path(bridge_health.config_path.as_deref());
+    let (_process_lock, _path_lock) = match bridge_store_write_lock(&path) {
+        Ok(guards) => guards,
+        Err(error) => {
+            warn!(path = %path.display(), error = %error, "could not lock bridge health store for circuit verification");
+            return;
+        }
+    };
     let mut store = match BridgeStore::load(path) {
         Ok(store) => store,
         Err(error) => {
@@ -823,26 +839,21 @@ pub(super) fn set_final_status(status: EngineStatus) {
 /// isn't in that state (not started yet, still bootstrapping, or tearing
 /// down -- see the `set_current_tunnel(None)` call just before teardown in
 /// `engine_async`).
-/// Serializes the whole load→mutate→save cycle on the shared bridge-health
-/// store across every writer. Each writer used to work on its own
-/// `BridgeStore::load` snapshot, so the last `save()` silently dropped every
-/// observation the other writers had made in the meantime — probe rounds,
-/// source attribution, warm-pool results, circuit verifications, and JNI
-/// `nativeNoteBridgeSource` attributions can all overlap: the watchdog's
-/// circuit-verify tick persists from a separate spawned task, and
-/// `nativeNoteBridgeSource` is called on arbitrary Kotlin threads. One
-/// process = one Android engine = one store path, so a single process-wide
-/// critical section is deliberate, not laziness. The guard must not be held
-/// across an `.await` — every current writer is a plain sync fn.
+/// Serializes each load→mutate→save cycle with a process mutex and a cross-process
+/// `PathLock`, preventing concurrent writers from overwriting each other's observations.
 pub(super) static BRIDGE_STORE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 /// Acquire the store's critical section: hold from before `BridgeStore::load`
 /// until after `save()` returns.
-pub(crate) fn bridge_store_write_lock() -> std::sync::MutexGuard<'static, ()> {
-    BRIDGE_STORE_WRITE_LOCK
+pub(crate) fn bridge_store_write_lock(
+    path: &std::path::Path,
+) -> anyhow::Result<(std::sync::MutexGuard<'static, ()>, persist_lock::PathLock)> {
+    let process_guard = BRIDGE_STORE_WRITE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(|p| p.into_inner());
+    let path_guard = persist_lock::PathLock::acquire_bounded(path, persist_lock::CLI_LOCK_WAIT)?;
+    Ok((process_guard, path_guard))
 }
 
 /// Test-only hook letting a test freeze a writer mid-critical-section
@@ -901,57 +912,28 @@ pub(crate) fn get_current_tunnel() -> Option<TorTunnel> {
         .clone()
 }
 
-/// Bridges `persist_and_rank_probe` has pruned (crossed `max_fails`/`max_circuit_fails`)
-/// since the last time Kotlin drained them via `nativeTakePrunedBridges`
-/// (docs/plans/android-bridge-freshness-plan.md's Phase 1). `Prefs.bridgesList` on the Kotlin side
-/// is the actual source of truth for what gets probed/bootstrapped next -- this is just the
-/// handoff channel, mirroring `CURRENT_TUNNEL`'s pattern.
-pub(super) static PRUNED_BRIDGES: OnceLock<Mutex<Vec<BridgeLine>>> = OnceLock::new();
-
-pub(super) fn record_pruned_bridges(mut pruned: Vec<BridgeLine>) {
-    if pruned.is_empty() {
-        return;
-    }
-    PRUNED_BRIDGES
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .append(&mut pruned);
+// handoff queue implementations live in `handoff.rs`; these wrappers preserve the existing
+// no-argument JNI behavior for the in-process queue. Path-aware JNI drains address durable queues.
+pub(super) fn record_pruned_bridges(path: Option<&std::path::Path>, pruned: Vec<BridgeLine>) {
+    super::handoff::record_pruned(path, pruned);
 }
-
-/// Drain and return every bridge pruned since the last call. Called from the
-/// `nativeTakePrunedBridges` JNI entry point (`lib.rs`).
 pub(crate) fn take_pruned_bridges() -> Vec<BridgeLine> {
-    let Some(lock) = PRUNED_BRIDGES.get() else {
-        return Vec::new();
-    };
-    std::mem::take(&mut *lock.lock().unwrap_or_else(|p| p.into_inner()))
+    super::handoff::take_pruned(super::handoff::last_config_path().as_deref())
 }
-
-/// Bridges `stall_watchdog`'s auto-fetch has found (docs/plans/android-bridge-freshness-plan.md's
-/// Phase 2) since the last time Kotlin drained them via `nativeTakeAutoFetchedBridges`. Same
-/// handoff pattern as [`PRUNED_BRIDGES`] -- `stall_watchdog` has no access to
-/// `Prefs.bridgesList`, only Kotlin does.
-pub(super) static AUTO_FETCHED_BRIDGES: OnceLock<Mutex<Vec<BridgeLine>>> = OnceLock::new();
-
-pub(super) fn record_auto_fetched_bridges(mut fetched: Vec<BridgeLine>) {
-    if fetched.is_empty() {
-        return;
-    }
-    AUTO_FETCHED_BRIDGES
-        .get_or_init(|| Mutex::new(Vec::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .append(&mut fetched);
+pub(crate) fn take_pruned_bridges_for_path(path: &std::path::Path) -> Vec<BridgeLine> {
+    super::handoff::take_pruned(Some(path))
 }
-
-/// Drain and return every bridge auto-fetched since the last call. Called from the
-/// `nativeTakeAutoFetchedBridges` JNI entry point (`lib.rs`).
+pub(super) fn record_auto_fetched_bridges(
+    path: Option<&std::path::Path>,
+    fetched: Vec<BridgeLine>,
+) {
+    super::handoff::record_auto_fetched(path, fetched);
+}
 pub(crate) fn take_auto_fetched_bridges() -> Vec<BridgeLine> {
-    let Some(lock) = AUTO_FETCHED_BRIDGES.get() else {
-        return Vec::new();
-    };
-    std::mem::take(&mut *lock.lock().unwrap_or_else(|p| p.into_inner()))
+    super::handoff::take_auto_fetched(super::handoff::last_config_path().as_deref())
+}
+pub(crate) fn take_auto_fetched_bridges_for_path(path: &std::path::Path) -> Vec<BridgeLine> {
+    super::handoff::take_auto_fetched(Some(path))
 }
 
 #[cfg(test)]

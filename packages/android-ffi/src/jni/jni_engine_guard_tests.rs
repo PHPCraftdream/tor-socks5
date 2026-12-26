@@ -1,7 +1,29 @@
-use super::{global_pre_endpoint, reject_unserved_account_pre_routes};
+use super::{global_pre_endpoint, native_start_listen_addr, reject_unserved_account_pre_routes};
 use auth::{User, UsersConfig};
 use bridge_line::BridgeLine;
 use proxy_config::{BridgesConfig, Config, PoolOverride, ProxyPool, Socks5Endpoint};
+
+#[test]
+fn native_start_requires_a_listen_address() {
+    let error = native_start_listen_addr(&[]).unwrap_err().to_string();
+    assert!(error.contains("no addresses configured"), "{error}");
+}
+
+#[test]
+fn native_start_uses_the_first_listen_address() {
+    let address =
+        native_start_listen_addr(&["127.0.0.1:9050".to_owned(), "127.0.0.1:9051".to_owned()])
+            .unwrap();
+    assert_eq!(address, "127.0.0.1:9050".parse().unwrap());
+}
+
+#[test]
+fn native_start_rejects_an_invalid_listen_address() {
+    let error = native_start_listen_addr(&["not-an-address".to_owned()])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("parsing listen address"), "{error}");
+}
 
 fn endpoint(address: &str) -> Socks5Endpoint {
     address.parse().unwrap()

@@ -42,6 +42,26 @@ impl JavaCallback {
         Arc::new(self)
     }
 
+    pub(crate) fn emit_detached(self: &Arc<Self>, event: BootstrapEvent, generation: u64) {
+        let callback = Arc::clone(self);
+        if let Err(error) = std::thread::Builder::new()
+            .name("torsocks5-callback".into())
+            .spawn(move || {
+                if !prepare_detached_callback(
+                    crate::get_engine(),
+                    generation,
+                    matches!(event, BootstrapEvent::Failed(_)),
+                    crate::current_engine_generation,
+                ) {
+                    return;
+                }
+                callback.emit(event);
+            })
+        {
+            warn!(error = %error, "failed to spawn callback thread");
+        }
+    }
+
     /// Emit a bootstrap event to the Java callback.
     ///
     /// This method:
@@ -139,6 +159,81 @@ impl JavaCallback {
 // already `Send + Sync` in jni 0.21.1 (the crate has audited manual impls
 // for both), so the auto-derived traits on `JavaCallback` are exactly the
 // ones the JNI contract supports: a global ref may be used from any thread.
+
+fn prepare_detached_callback(
+    slot: &std::sync::Mutex<crate::EngineSlot>,
+    generation: u64,
+    terminal_failure: bool,
+    current_generation: impl Fn() -> u64,
+) -> bool {
+    let mut slot = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if current_generation() != generation {
+        return false;
+    }
+    if !terminal_failure {
+        return matches!(*slot, crate::EngineSlot::Running(_));
+    }
+    let old = std::mem::replace(&mut *slot, crate::EngineSlot::Idle);
+    match old {
+        crate::EngineSlot::Running(handle) => {
+            let _ = handle.thread.join();
+            true
+        }
+        crate::EngineSlot::Stopping(Some(handle)) if handle.thread.is_finished() => {
+            let _ = handle.thread.join();
+            true
+        }
+        other => {
+            *slot = other;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod detached_tests {
+    use super::*;
+    use crate::{EngineHandle, EngineSlot};
+    use std::sync::{mpsc, Mutex};
+
+    fn slot() -> Mutex<EngineSlot> {
+        Mutex::new(EngineSlot::Idle)
+    }
+
+    #[test]
+    fn stale_generation_does_not_touch_local_slot() {
+        let local = slot();
+        let current = crate::current_engine_generation();
+        assert!(!prepare_detached_callback(
+            &local,
+            current.wrapping_add(1),
+            true,
+            || current
+        ));
+        assert!(matches!(*local.lock().unwrap(), EngineSlot::Idle));
+    }
+
+    #[test]
+    fn callback_can_reenter_slot_after_release() {
+        let local = slot();
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _ = done_tx.send(());
+        });
+        *local.lock().unwrap() = EngineSlot::Running(EngineHandle {
+            stop_tx: tokio::sync::watch::channel(false).0,
+            done_rx: mpsc::channel().1,
+            thread,
+        });
+        let generation = crate::current_engine_generation();
+        assert!(prepare_detached_callback(&local, generation, true, || {
+            generation
+        }));
+        done_rx.recv().unwrap();
+        assert!(matches!(*local.lock().unwrap(), EngineSlot::Idle));
+        let _guard = local.lock().unwrap();
+    }
+}
 
 /// A thread-safe wrapper around a Java `BridgeCheckCallback` object (see
 /// `nativeVerifyBridges` in `lib.rs`). Same attach-per-call pattern as

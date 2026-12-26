@@ -15,13 +15,10 @@
 //! the sweep reports `SweepFailure::PidfdUnsupported` (a leak is possible but
 //! visible). Kernel-ENOSYS and EPERM also fail closed; no numeric-kill fallback.
 //!
-//! Why the late-child window is closed without a global registry: the only
-//! code that can exec a check's PT binary is a task polled on that check's
-//! own current-thread tokio runtime (tor-ptmgr's reactor drives
-//! `spawn_from_config`); the stdout reader (tor-ptmgr-0.43.0/src/ipc.rs
-//! `AsyncPtChild::new`) is a detached plain OS thread that never spawns
-//! processes. Once the check's runtime is shut down or dropped, nothing can
-//! spawn another child under this token.
+//! Vendored tor-ptmgr 0.48 spawns the child on a supervisor thread before
+//! acknowledging launch synchronously to the caller. Dropping the manager
+//! requests shutdown, but that request does not guarantee the child has exited;
+//! the token sweep is therefore best effort and may still need to reap it.
 
 /// Result of one sweep: only successful signal deliveries count as killed.
 /// ESRCH is reported separately (target already gone); every other failure is
