@@ -11,6 +11,13 @@
 //! the override (packaging layouts that rename/split the binary, embedding
 //! hosts that control the process environment).
 //!
+//! Remaining first-launch behavior: on the Environment fallback a
+//! non-empty `TOR_PT_BINARY` override wins first; without it, the
+//! `TOR_PT_MANAGED_TRANSPORT_VER` marker (even empty) is rejected before
+//! `current_exe()` is consulted — a managed PT child must never look itself
+//! up and risk arti re-spawning itself in a loop. With no override and no
+//! marker, an actual `current_exe()` lookup happens.
+//!
 //! An embedding host that has no such dispatch (e.g. a cdylib on Android,
 //! see `packages/android-ffi`) must NOT let arti spawn itself back. Pass
 //! [`PtBinary::Explicit`] through `tor_setup::build_tor_settings_with_pt`,
@@ -125,35 +132,59 @@ pub(crate) fn pt_binary_override_from(
     }
 }
 
+/// Environment-branch resolution, factored for network-free testing: given
+/// the `TOR_PT_BINARY` override value, the `TOR_PT_MANAGED_TRANSPORT_VER`
+/// marker value and a lazy `current_exe()`-style lookup, returns the
+/// resolved path. A non-empty override wins first; a present marker
+/// (including empty) is rejected — before the lookup is ever invoked — only
+/// when no override applies (a non-empty override still wins even with a
+/// marker set).
+fn resolve_environment_pt(
+    override_value: Option<&std::ffi::OsStr>,
+    managed_ver: Option<&std::ffi::OsStr>,
+    current_exe: impl FnOnce() -> std::io::Result<std::path::PathBuf>,
+) -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    if let Some(path) = pt_binary_override_from(override_value) {
+        tracing::info!(path = %path.display(), "using TOR_PT_BINARY override as PT binary");
+        #[cfg(any(test, feature = "test-seams"))]
+        sdk14_report_resolution(&path);
+        return Ok(path);
+    }
+    if managed_ver.is_some() {
+        anyhow::bail!(
+            "TOR_PT_MANAGED_TRANSPORT_VER is set: refusing current_exe PT lookup in managed \
+             transport mode (use TOR_PT_BINARY or PtBinary::Explicit)"
+        );
+    }
+    let exe = current_exe().context("resolving current_exe for PT")?;
+    tracing::info!(path = %exe.display(), "using own binary as PT (busybox dispatch)");
+    #[cfg(any(test, feature = "test-seams"))]
+    sdk14_report_resolution(&exe);
+    Ok(exe)
+}
+
 /// Resolve the PT binary per the policy. Logging matches the old
 /// `tor_setup::resolve_pt_binary` exactly (same two info! lines for the
 /// Environment branch). Returns an error only for a failing
-/// `current_exe()` on the Environment branch; existence is validated later
+/// `current_exe()` on the Environment branch, or when that branch sees
+/// `TOR_PT_MANAGED_TRANSPORT_VER` set (including empty) when no non-empty
+/// `TOR_PT_BINARY` override applies — a non-empty override still wins —
+/// and that marker is rejected before `current_exe()` is consulted;
+/// existence is validated later
 /// by `arti_wrapper::build_config` (`TorError::InvalidPt`).
 pub(crate) fn resolve_pt_binary(pt: &PtBinary) -> anyhow::Result<std::path::PathBuf> {
-    use anyhow::Context;
     match pt {
         PtBinary::Explicit(path) => {
             #[cfg(any(test, feature = "test-seams"))]
             sdk14_report_resolution(path);
             Ok(path.clone())
         }
-        PtBinary::Environment => {
-            if let Some(path) =
-                pt_binary_override_from(std::env::var_os("TOR_PT_BINARY").as_deref())
-            {
-                tracing::info!(path = %path.display(), "using TOR_PT_BINARY override as PT binary");
-                #[cfg(any(test, feature = "test-seams"))]
-                sdk14_report_resolution(&path);
-                return Ok(path);
-            }
-
-            let exe = std::env::current_exe().context("resolving current_exe for PT")?;
-            tracing::info!(path = %exe.display(), "using own binary as PT (busybox dispatch)");
-            #[cfg(any(test, feature = "test-seams"))]
-            sdk14_report_resolution(&exe);
-            Ok(exe)
-        }
+        PtBinary::Environment => resolve_environment_pt(
+            std::env::var_os("TOR_PT_BINARY").as_deref(),
+            std::env::var_os("TOR_PT_MANAGED_TRANSPORT_VER").as_deref(),
+            std::env::current_exe,
+        ),
     }
 }
 
@@ -220,6 +251,55 @@ mod tests {
         assert_eq!(
             resolve_pt_binary(&PtBinary::Explicit(path.clone())).unwrap(),
             path
+        );
+    }
+
+    fn env_pt(
+        override_value: Option<&std::ffi::OsStr>,
+        managed_ver: Option<&std::ffi::OsStr>,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        resolve_environment_pt(override_value, managed_ver, || {
+            panic!("current_exe must not be reached in this test")
+        })
+    }
+
+    #[test]
+    fn env_pt_marker_without_override_fails_before_lookup() {
+        let err = env_pt(None, Some(std::ffi::OsStr::new("1"))).unwrap_err();
+        assert!(err.to_string().contains("TOR_PT_MANAGED_TRANSPORT_VER"));
+    }
+
+    #[test]
+    fn env_pt_empty_marker_without_override_fails_before_lookup() {
+        assert!(env_pt(None, Some(std::ffi::OsStr::new(""))).is_err());
+    }
+
+    #[test]
+    fn env_pt_marker_with_nonempty_override_override_still_wins() {
+        assert_eq!(
+            env_pt(
+                Some(std::ffi::OsStr::new("/usr/bin/obfs4proxy")),
+                Some(std::ffi::OsStr::new("1")),
+            )
+            .unwrap(),
+            std::path::PathBuf::from("/usr/bin/obfs4proxy")
+        );
+    }
+
+    #[test]
+    fn env_pt_unmarked_override_still_wins_without_lookup() {
+        assert_eq!(
+            env_pt(Some(std::ffi::OsStr::new("/usr/bin/obfs4proxy")), None).unwrap(),
+            std::path::PathBuf::from("/usr/bin/obfs4proxy")
+        );
+    }
+
+    #[test]
+    fn env_pt_unmarked_without_override_falls_back_to_lookup() {
+        let exe = std::path::PathBuf::from("/proc/self/exe");
+        assert_eq!(
+            resolve_environment_pt(None, None, || Ok(exe.clone())).unwrap(),
+            exe
         );
     }
 

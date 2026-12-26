@@ -20,9 +20,10 @@ is public now:
   `restricted_owner_settings`/`validate_owner_routes` cover the state dir
   and the owner-routing relatives.
 - `pt` — the pluggable-transport entry point, `PtBinary`. `Environment` (the
-  default) resolves `TOR_PT_BINARY` or else spawns the process's own
-  executable, which busybox-dispatches on `TOR_PT_MANAGED_TRANSPORT_VER`;
-  `Explicit(path)` is the dispatcher of the embedding host, such as this
+  default) resolves a non-empty `TOR_PT_BINARY` env override first, and only
+  then falls back to spawning the process's own executable, which
+  busybox-dispatches on `TOR_PT_MANAGED_TRANSPORT_VER`. That executable
+  fallback is rejected in the managed PT mode; `Explicit(path)` is the dispatcher of the embedding host, such as this
   repository's `apps/pt-helper` build. The path's existence is not checked
   here — arti validates it later and reports `TorError::InvalidPt`. Producers
   started by the bridge manager retain the chosen policy for that manager's
@@ -35,8 +36,8 @@ is public now:
   main path built settings with the default `Environment` policy and separately
   resolved PT for verifier work; SDK-14 carries that policy into maintenance,
   verifier and webtunnel-admission producers consistently. Standalone
-  `fetch_bridges` remains outside the manager and uses `build_tor_settings`
-  with `Environment`, preserving the CLI default resolver and its log order.
+  `fetch_bridges` remains outside the manager and uses
+  `FetchBridgesParams.pt_binary` for its PT policy.
 - `tor_watchdog` — the live-client handle (`TorHandle`), the health reading
   (`TorHealth`, including `last_success_secs` and `attempt_count`), the
   bridge-refresh signal (`BridgeRefresh`) and the watchdog spawns:
