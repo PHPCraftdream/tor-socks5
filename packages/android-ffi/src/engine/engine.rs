@@ -283,7 +283,12 @@ fn clear_shared_state(generation: u64, config_path: Option<&std::path::Path>) {
         return;
     }
     set_current_tunnel(None);
-    crate::set_active_bridges(config_path, &[]);
+    let path = crate::active_bridges_path(config_path);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!(path = %path.display(), error = %e, "could not remove active bridges file"),
+    }
 }
 
 /// Entry point for the dedicated engine thread.

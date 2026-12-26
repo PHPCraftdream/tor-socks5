@@ -65,7 +65,9 @@ egress through an upstream SOCKS5 proxy instead of Tor, and install itself as an
   See [`docs/guide/dns-server.md`](docs/guide/dns-server.md).
 - **Android embedding** — a JNI FFI crate (`packages/android-ffi`) exposes
   `nativeStart` / `nativeStop` / `nativeGetStatus` for Java/Kotlin apps; see
-  [`docs/android/embedding.md`](docs/android/embedding.md).
+  [`docs/android/embedding.md`](docs/android/embedding.md). Note that some
+  callbacks (bootstrap Ready/Failed, bridge-verification results) arrive on
+  parallel native threads rather than the caller's thread.
 - **Install as a service** — systemd, OpenRC, launchd, Windows SCM, BSD `rc.d`.
 - **Non-blocking logging** to stderr / stdout / file, configurable level and per-target filters.
 
