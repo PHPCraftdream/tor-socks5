@@ -156,8 +156,12 @@ class CommitFooter(unittest.TestCase):
 
 
 class PullRequestSource(unittest.TestCase):
-    def git_merge(self, parents_line):
+    def git_merge(self, parents_line, ancestors=()):
         def git(*args):
+            if args[0] == "merge-base" and "--is-ancestor" in args:
+                if args[-2:] not in ancestors:
+                    raise p.MappingError("not an ancestor")
+                return b""
             if args[0] == "rev-list":
                 return parents_line
             if args[0] == "merge-base":
@@ -174,6 +178,13 @@ class PullRequestSource(unittest.TestCase):
             with self.subTest(parents=line):
                 with self.assertRaises(p.MappingError):
                     p.comparison("pull_request", "affected", "base", "source", "", self.git_merge(line))
+    def test_advanced_base_branch_is_accepted(self):
+        git = self.git_merge(b"merge newer source\n", ancestors=(("base", "newer"),))
+        self.assertEqual(p.comparison("pull_request", "affected", "base", "source", "", git), "mb")
+    def test_older_base_branch_is_rejected(self):
+        git = self.git_merge(b"merge older source\n", ancestors=(("older", "base"),))
+        with self.assertRaises(p.MappingError):
+            p.comparison("pull_request", "affected", "base", "source", "", git)
     def test_non_pr_still_requires_exact_checkout(self):
         def git(*args):
             if args[0] == "rev-list":
