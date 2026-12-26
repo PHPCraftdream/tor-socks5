@@ -222,7 +222,7 @@ impl ProducerTasks {
                 Ok(()) => {
                     tracing::error!(
                         producer = task.name,
-                        ?task_id = task.task_id,
+                        task_id = ?task.task_id,
                         "producer task exited unexpectedly while serving; continuing without restart or stop"
                     );
                 }
@@ -236,7 +236,7 @@ impl ProducerTasks {
                     };
                     tracing::error!(
                         producer = task.name,
-                        ?task_id = task.task_id,
+                        task_id = ?task.task_id,
                         "{kind}; continuing without restart or stop"
                     );
                     // Retain the error for the terminal shutdown result —

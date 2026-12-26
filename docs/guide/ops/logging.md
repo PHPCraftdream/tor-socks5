@@ -87,3 +87,40 @@ Limitations to be aware of:
   where it stopped instead of re-shifting already-moved archives.
 - Only paths of the exact form `<log.file>.1` … `<log.file>.6` are ever renamed or overwritten;
   nothing is deleted and nothing outside that reserved namespace is touched.
+
+## Security of the log directory
+
+The log path and its archive namespace are defended on a best-effort basis, under the assumption
+that the **log directory itself is trusted** (e.g. `/var/log` managed by root, or a dedicated
+application directory — not a world-writable location):
+
+- Before the active path is opened, it is checked via `symlink_metadata`: a symlink, FIFO, socket
+  or directory already sitting at `log.file` is refused, and the file sink falls back to stderr.
+- Every replacement active file is created with `create_new` (which never follows an existing
+  name), so a symlink injected into the gap between closing the old handle and reopening is never
+  followed; any file that reappears at the active path while the handle is closed (symlink, special
+  file or an unknown regular file) is likewise refused — reopen is `create_new`-only, never an
+  append-open of an unverified existing name.
+- Before the archive window is shifted and again just before the active file is renamed into it,
+  the active path is re-checked: a symlink or special file planted there is refused instead of
+  being moved into the archive namespace.
+- On Unix, the permission bits are sampled from the **actually opened** file at open time (and
+  re-sampled from the open handle just before each rotation's close, so a chmod tightened since
+  startup carries forward) and applied at creation of each replacement (via `OpenOptionsExt::mode`).
+  Replacement files therefore never get *broader* permissions than the active file had; the umask
+  can still restrict a freshly created file further.
+
+Failures of these checks (and of rotation in general) **fail closed**: during a run there is no
+automatic re-targeting — records are dropped and a one-time-per-failure-streak message goes to
+stderr, so log bytes never stream into a path an attacker chose. The stderr fallback described
+above applies only at **startup** (empty path, or a path that cannot be opened/validated in the
+first place).
+
+## `bridges fetch` logging
+
+The `bridges fetch` command initializes the **same** file logger from the same `log.*` config keys
+(`log.output: file` + `log.file`), and its output is applied by the same single-writer rotation
+writer — the single-writer rule therefore applies to it too: point `bridges fetch` at the proxy's
+`log.file` only when the proxy is not also writing that file, or give the command its own path.
+If the file sink cannot be opened there either, it falls back to stderr exactly as the proxy does
+(with a message on the original stderr).

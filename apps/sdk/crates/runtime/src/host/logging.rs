@@ -169,36 +169,75 @@ struct RotatingLogFile {
     /// per write (saturating); avoids a `stat` per record.
     written: u64,
     /// Rotation progress: the destination slot of the *next* shift step.
-    /// `None` = idle (no rotation pending); `Some(max_archives)` = a fresh
-    /// shift starting (`.{N-1}` → `.{N}` next, N = 6); `Some(1)` = shift done,
-    /// active → `.1` pending; `Some(0)` = renames done, only the fresh active
-    /// reopen remains. Set when a rotation starts, advanced past each
-    /// finished step, and cleared **only** after a successful reopen — so a
-    /// retry never skips or redoes completed work, and a completed rotation
-    /// never leaves a stale pending state (which would make later rotations
-    /// no-op and silently reset the size counter).
+    /// `None` = idle; `Some(max_archives)` = fresh shift starting; `Some(1)`
+    /// = shift done, active → `.1` pending; `Some(0)` = renames done, only
+    /// the fresh active reopen remains. Advanced past each finished step and
+    /// cleared **only** after a successful reopen, so a retry never skips or
+    /// redoes completed work and a completed rotation never leaves a stale
+    /// pending state (which would make later rotations no-op).
     next_archive: Option<u32>,
+    /// Unix permission bits sampled from the actually opened file (re-sampled
+    /// before each rotation close) and applied at creation of each replacement
+    /// via `OpenOptionsExt::mode` — no chmod-after window. `None` on non-Unix.
+    active_mode: Option<u32>,
     streak_reported: bool,
 }
 
 impl RotatingLogFile {
+    /// Open (creating if absent) the active log file; a pre-existing path is
+    /// validated via `symlink_metadata` first: a symlink, FIFO, socket or
+    /// directory is refused up front (never opened, never followed).
     fn open(path: PathBuf, threshold: u64, max_archives: u32) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
-        // Seed from the real size: an already-huge legacy log rotates on the
-        // next write instead of growing unbounded.
-        let written = file.metadata()?.len();
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => {
+                return Err(std::io::Error::other(format!(
+                    "log path {path:?} is not a regular file; refusing to open"
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let file = Self::open_active(path.as_path())?;
+        // Verify the *actually opened* file (post-open metadata): it must be
+        // a regular file, and its mode is sampled for rotation replacements.
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other(format!(
+                "opened log path {path:?} is not a regular file; refusing"
+            )));
+        }
+        let active_mode = mode_of(&meta);
         Ok(Self {
             path,
             max_archives,
             threshold,
             file: Some(file),
-            written,
+            written: meta.len(),
             next_archive: None,
+            active_mode,
             streak_reported: false,
         })
+    }
+
+    /// Append-open the active path (validated absent-or-regular by the
+    /// caller); performed only inside the documented trusted log directory.
+    fn open_active(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    }
+
+    /// Re-create the fresh active file at the end of a rotation: `create_new`
+    /// only (never follows an existing name), with the previously sampled
+    /// permission bits applied at creation. Any file that reappeared at the
+    /// path while the handle was closed fails the rotation (fail closed).
+    fn reopen_active(&self) -> std::io::Result<std::fs::File> {
+        let mut fresh = std::fs::OpenOptions::new();
+        fresh.append(true).create_new(true);
+        apply_mode(&mut fresh, self.active_mode);
+        fresh.open(&self.path)
     }
 
     fn archive_path(&self, n: u32) -> PathBuf {
@@ -251,6 +290,19 @@ impl RotatingLogFile {
         }
     }
 
+    /// Fail the rotation unless the active path is a regular file (checked
+    /// via `symlink_metadata`, so symlinks and special files are refused).
+    fn active_regular(&self) -> std::io::Result<std::fs::Metadata> {
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(m) if m.is_file() => Ok(m),
+            Ok(_) => Err(std::io::Error::other(format!(
+                "log path {:?} is not a regular file; refusing to rotate",
+                self.path
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Resume (and finish) the pending rotation, starting at `next_archive`.
     /// Missing slots are skipped (a young log has no `.6` yet); each step
     /// advances `next_archive` as soon as it succeeds, so a failure never
@@ -263,6 +315,11 @@ impl RotatingLogFile {
         };
         // The owned handle must be closed before any rename (Windows).
         drop(self.file.take());
+        // While the active rename is pending (slot > 0), the active path must
+        // still be a regular file; refuse a planted symlink/special file.
+        if slot > 0 {
+            self.active_regular()?;
+        }
         while slot > 1 {
             let n = slot - 1;
             if self.regular_or_absent(n)? {
@@ -274,18 +331,18 @@ impl RotatingLogFile {
         }
         if slot == 1 {
             self.destination_replacable(1)?;
+            // Re-check the active path just before the rename and sample its
+            // mode there: a retried rotation has no open handle, and a chmod
+            // tightened meanwhile must carry forward.
+            let meta = self.active_regular()?;
+            self.active_mode = mode_of(&meta).or(self.active_mode);
             std::fs::rename(&self.path, self.archive_path(1))?;
             self.next_archive = Some(0);
         }
         // Fresh active file: the normal end of a rotation, and the recovery
         // path when a previous run renamed the active file but failed to
-        // reopen (create re-materialises the stable active path).
-        self.file = Some(
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.path)?,
-        );
+        // reopen (create_new re-materialises it with the sampled mode).
+        self.file = Some(self.reopen_active()?);
         self.written = 0;
         self.next_archive = None;
         self.streak_reported = false;
@@ -360,6 +417,30 @@ impl Write for RotatingLogFile {
     }
 }
 
+/// Read the permission bits off required metadata (Unix only).
+#[cfg(unix)]
+fn mode_of(meta: &std::fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(meta.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn mode_of(_meta: &std::fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// Apply the sampled permission bits at *creation* time (Unix only).
+#[cfg(unix)]
+fn apply_mode(opts: &mut std::fs::OpenOptions, mode: Option<u32>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(m) = mode {
+        opts.mode(m);
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_mode(_opts: &mut std::fs::OpenOptions, _mode: Option<u32>) {}
+
 /// Decide whether ANSI colour escapes should be emitted, given the user's
 /// configured `ansi` flag, the *actual* destination of the log bytes, and
 /// the TTY status of stdout/stderr.
@@ -426,359 +507,5 @@ fn propagate_color_preference_to_pt_child(log: &LogConfig) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Mutex;
-
-    use tracing::Level;
-    use tracing_subscriber::layer::{Context, SubscriberExt};
-    use tracing_subscriber::Layer;
-
-    use super::*;
-
-    // (а) configured on + real terminal → colours on.
-    #[test]
-    fn ansi_on_when_configured_and_stdout_is_terminal() {
-        assert!(resolve_ansi(true, LogOutput::Stdout, true, false));
-    }
-
-    #[test]
-    fn ansi_on_when_configured_and_stderr_is_terminal() {
-        assert!(resolve_ansi(true, LogOutput::Stderr, false, true));
-    }
-
-    // (б) configured on but redirected (not a terminal) → colours off, so
-    // raw escape bytes never land in a redirected file/pipe.
-    #[test]
-    fn ansi_off_when_stdout_redirected() {
-        assert!(!resolve_ansi(true, LogOutput::Stdout, false, true));
-    }
-
-    #[test]
-    fn ansi_off_when_stderr_redirected() {
-        assert!(!resolve_ansi(true, LogOutput::Stderr, true, false));
-    }
-
-    // (в) explicitly disabled by the user → off even on a real terminal.
-    #[test]
-    fn ansi_off_when_configured_off_even_on_terminal() {
-        assert!(!resolve_ansi(false, LogOutput::Stdout, true, true));
-        assert!(!resolve_ansi(false, LogOutput::Stderr, true, true));
-    }
-
-    // (г) file destination → always off, regardless of flag or TTY status.
-    #[test]
-    fn ansi_always_off_for_file_output() {
-        assert!(!resolve_ansi(true, LogOutput::File, true, true));
-        assert!(!resolve_ansi(false, LogOutput::File, false, false));
-    }
-
-    // A stream's decision depends only on its own TTY status: the stdout
-    // rule never consults stderr's TTY bit, and vice versa.
-    #[test]
-    fn each_stream_uses_only_own_tty_status() {
-        assert!(resolve_ansi(true, LogOutput::Stdout, true, false));
-        assert!(!resolve_ansi(true, LogOutput::Stdout, false, true));
-        assert!(resolve_ansi(true, LogOutput::Stderr, false, true));
-        assert!(!resolve_ansi(true, LogOutput::Stderr, true, false));
-    }
-
-    // --- should_set_no_color (the PT-child colour-propagation decision) ---
-    //
-    // The PT child always writes to its inherited stderr, so NO_COLOR is
-    // set iff ANSI would be off for a stderr destination — i.e. the exact
-    // negation of `resolve_ansi(..., LogOutput::Stderr, t, t)`.
-
-    // configured on + stderr is a real terminal → colour on → NO_COLOR NOT
-    // set, so a terminal PT child still gets colours.
-    #[test]
-    fn no_color_not_set_when_configured_and_stderr_is_terminal() {
-        assert!(!should_set_no_color(true, true));
-    }
-
-    // configured on but stderr redirected (not a terminal) → colour off →
-    // NO_COLOR set, so the PT child's inherited-stderr bytes stay plain.
-    #[test]
-    fn no_color_set_when_stderr_redirected_even_if_configured() {
-        assert!(should_set_no_color(true, false));
-    }
-
-    // explicitly disabled by the user → colour off even on a terminal →
-    // NO_COLOR set, propagating the user's opt-out to the PT child too.
-    #[test]
-    fn no_color_set_when_configured_off_even_on_terminal() {
-        assert!(should_set_no_color(false, true));
-    }
-
-    // both off: configured off and no terminal → NO_COLOR set.
-    #[test]
-    fn no_color_set_when_configured_off_and_redirected() {
-        assert!(should_set_no_color(false, false));
-    }
-
-    // --- log_layer acceptance (H12): a layer built from a `LogConfig` at
-    // INFO passes INFO/WARN events from production targets and filters out
-    // DEBUG ones. A `Filtered` layer (via `with_filter`) short-circuits
-    // disabled events, so a recorder placed after the fmt layer sees only
-    // enabled events. Deterministic in CI (no `RUST_LOG` set): the
-    // `try_from_default_env` fallback is the config's own filter.
-    #[derive(Clone, Default)]
-    struct RecordingLayer {
-        seen: std::sync::Arc<Mutex<Vec<(Level, String)>>>,
-    }
-
-    impl<S: tracing::Subscriber> Layer<S> for RecordingLayer {
-        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
-            self.seen.lock().unwrap().push((
-                *event.metadata().level(),
-                event.metadata().target().to_owned(),
-            ));
-        }
-    }
-
-    fn log_cfg() -> LogConfig {
-        LogConfig {
-            default: "info".to_owned(),
-            targets: Default::default(),
-            output: LogOutput::Stderr,
-            file: String::new(),
-            ansi: false,
-        }
-    }
-
-    #[test]
-    fn log_layer_passes_info_from_production_targets_and_filters_debug() {
-        // Note on observability: in `tracing-subscriber` 0.3, a per-layer
-        // filter (`with_filter`) intentionally never disables a callsite or
-        // event globally, so a recorder layer placed *after* the filtered
-        // fmt layer still receives every dispatched event. The DEBUG
-        // assertion is therefore made on the fmt layer's own writer output
-        // (a temp file) — the observable a real host sees.
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("probe.log");
-        let cfg = LogConfig {
-            output: LogOutput::File,
-            file: file.to_string_lossy().into_owned(),
-            ..log_cfg()
-        };
-        let (layer, guard) =
-            log_layer_with_filter(&cfg, tracing_subscriber::filter::EnvFilter::new("info"));
-        let recorder = RecordingLayer::default();
-        let subscriber = tracing_subscriber::registry()
-            .with(layer)
-            .with(recorder.clone());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(target: "tor_socks5_runtime::bridge_manager", "probe info");
-            tracing::warn!(target: "tor_socks5_runtime::bridge_manager", "probe warn");
-            tracing::debug!(target: "tor_socks5_runtime::bridge_manager", "probe debug");
-        });
-
-        // The recorder saw the INFO and WARN events from a production target.
-        let seen = recorder.seen.lock().unwrap();
-        assert!(seen.contains(&(Level::INFO, "tor_socks5_runtime::bridge_manager".to_owned())));
-        assert!(seen.contains(&(Level::WARN, "tor_socks5_runtime::bridge_manager".to_owned())));
-        drop(seen);
-
-        // The fmt layer itself wrote the INFO record but not the DEBUG one.
-        drop(guard); // flush + stop the non-blocking writer thread
-        let written = std::fs::read_to_string(&file).unwrap();
-        assert!(written.contains("probe info"));
-        assert!(!written.contains("probe debug"));
-    }
-
-    // --- RotatingLogFile (SRV-N6) -----------------------------------------
-    //
-    // Deterministic, wall-clock-free tests of the *production* writer at a
-    // tiny injected threshold: real bytes, real renames, real deletion.
-
-    /// A record large enough to cross the threshold on its own after the
-    /// first write (`written > 0` guard).
-    fn record(tag: char, len: usize) -> Vec<u8> {
-        let mut v = vec![b'x'; len.saturating_sub(2)];
-        v.insert(0, b'<');
-        v.insert(1, tag as u8);
-        v.push(b'>');
-        v
-    }
-
-    #[test]
-    fn rotates_shifts_window_and_keeps_active_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("tor-socks5.log");
-        let threshold = 100u64;
-        let mut w = RotatingLogFile::open(log.clone(), threshold, 6).unwrap();
-
-        // 11 records × ~100 B: ten rotations, so the oldest archives are
-        // evicted and only .1..=.6 survive.
-        for i in 0..11u8 {
-            let r = record((b'A' + i) as char, 100);
-            w.write_all(&r).unwrap();
-            w.flush().unwrap();
-        }
-        drop(w);
-
-        // Active name is stable and holds the *newest* record.
-        let active = std::fs::read(&log).unwrap();
-        assert_eq!(active, record('K', 100));
-
-        // Most-recent-first window: .N-1 one record older than .N.
-        let tags = [b'J', b'I', b'H', b'G', b'F', b'E']; // .1 .. .6
-        for (idx, &expected_tag) in tags.iter().enumerate() {
-            let n = (idx + 1) as u32;
-            let p = dir.path().join(format!("tor-socks5.log.{n}"));
-            let bytes = std::fs::read(&p).unwrap();
-            assert_eq!(bytes, record(expected_tag as char, 100), "slot {n}");
-        }
-
-        // Evicted: everything older than slot 6 must be gone.
-        for tag in b'A'..b'E' {
-            let p = dir
-                .path()
-                .join(format!("tor-socks5.log.{}", 6 + (tag - b'A') + 1));
-            assert!(!p.exists(), "evicted archive {p:?} must not exist");
-        }
-    }
-
-    #[test]
-    fn appends_to_existing_log_and_format_survives_rotation() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("tor-socks5.log");
-
-        // Simulate a pre-existing log written by an older build (plain
-        // append, no rotation): it must stay readable and be carried
-        // verbatim into the first archive.
-        let existing = b"2026-12-25T00:00:00Z INFO existing line one\n\
-                         2026-12-25T00:00:01Z WARN existing line two\n";
-        std::fs::write(&log, existing).unwrap();
-
-        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
-        w.write_all(&record('A', 100)).unwrap();
-        w.flush().unwrap();
-        w.write_all(&record('B', 100)).unwrap();
-        w.flush().unwrap();
-        drop(w);
-
-        // The original bytes moved intact (and alone) into slot 2 — the
-        // active file was renamed before the first new record was written,
-        // so the archive holds exactly the legacy content, no duplicates.
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.2")).unwrap(),
-            existing
-        );
-
-        // Active and slot 1 hold only the newest records, byte-exact.
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.1")).unwrap(),
-            record('A', 100)
-        );
-        assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
-    }
-
-    #[test]
-    fn active_rename_failure_reports_no_reaging_and_recovers() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("tor-socks5.log");
-        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
-        w.write_all(&record('A', 100)).unwrap();
-        w.flush().unwrap();
-
-        // Preseed a regular archive and stage the writer at the progress
-        // point where the window shift is done and only the active -> .1
-        // rename remains (white-box: `next_archive == Some(1)`).
-        std::fs::write(dir.path().join("tor-socks5.log.2"), b"marker-2").unwrap();
-        std::fs::write(dir.path().join("tor-socks5.log.3"), b"marker-3").unwrap();
-        w.next_archive = Some(1);
-
-        // A directory occupying slot .1 makes that rename fail on every
-        // platform.
-        std::fs::create_dir(dir.path().join("tor-socks5.log.1")).unwrap();
-
-        // The write fails → the non-blocking worker drops the record; the
-        // writer never silently appends without bound.
-        assert!(w.write_all(&record('B', 100)).is_err());
-
-        // Nothing moved on failure: the active file is untouched and the
-        // preseeded archives were not re-aged (no .4 appeared, markers stay
-        // at their slots).
-        assert_eq!(std::fs::read(&log).unwrap(), record('A', 100));
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.2")).unwrap(),
-            b"marker-2"
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.3")).unwrap(),
-            b"marker-3"
-        );
-        assert!(!dir.path().join("tor-socks5.log.4").exists());
-
-        // Remove the obstacle: the retry finishes the *pending* rename only
-        // — no shift re-run, markers stay put — and recovers.
-        std::fs::remove_dir(dir.path().join("tor-socks5.log.1")).unwrap();
-        w.write_all(&record('B', 100)).unwrap();
-        w.flush().unwrap();
-        drop(w);
-
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.1")).unwrap(),
-            record('A', 100)
-        );
-        assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.2")).unwrap(),
-            b"marker-2"
-        );
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.3")).unwrap(),
-            b"marker-3"
-        );
-        assert!(!dir.path().join("tor-socks5.log.4").exists());
-    }
-
-    #[test]
-    fn nonregular_archive_slot_stops_shift_with_progress_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("tor-socks5.log");
-        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
-        w.write_all(&record('A', 100)).unwrap();
-        w.flush().unwrap();
-
-        // A directory at a *source* slot stops the shift there — earlier
-        // steps keep their progress, later ones never run.
-        std::fs::create_dir(dir.path().join("tor-socks5.log.2")).unwrap();
-        std::fs::write(dir.path().join("tor-socks5.log.3"), b"marker-3").unwrap();
-        assert!(w.write_all(&record('B', 100)).is_err());
-        // The active file was not touched, the marker was shifted exactly
-        // one step (.3 -> .4) and everything else is unchanged.
-        assert_eq!(std::fs::read(&log).unwrap(), record('A', 100));
-        assert!(dir.path().join("tor-socks5.log.2").is_dir());
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.4")).unwrap(),
-            b"marker-3"
-        );
-        assert!(!dir.path().join("tor-socks5.log.1").exists());
-        assert!(!dir.path().join("tor-socks5.log.5").exists());
-    }
-
-    #[test]
-    fn young_log_rotates_without_missing_archive_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let log = dir.path().join("tor-socks5.log");
-        let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
-
-        // A single rotation on a log with no archives yet exercises the
-        // expected-NotFound path for every missing slot.
-        w.write_all(&record('A', 100)).unwrap();
-        w.flush().unwrap();
-        w.write_all(&record('B', 100)).unwrap();
-        w.flush().unwrap();
-        drop(w);
-
-        assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
-        assert_eq!(
-            std::fs::read(dir.path().join("tor-socks5.log.1")).unwrap(),
-            record('A', 100)
-        );
-        for n in 2..=6u32 {
-            assert!(!dir.path().join(format!("tor-socks5.log.{n}")).exists());
-        }
-    }
-}
+#[path = "logging_tests.rs"]
+mod tests;

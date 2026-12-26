@@ -113,6 +113,11 @@ pub(super) struct OwnerRegistry {
     bootstrap_hook: Option<BootstrapHook>,
     #[cfg(test)]
     revive_hook: Option<ReviveHook>,
+    /// Test seam: when set, the background batch task itself panics after
+    /// its constructors complete, to exercise the abnormal-completion
+    /// wiring deterministically (no network, no timing).
+    #[cfg(test)]
+    test_panic_in_batch: std::sync::atomic::AtomicBool,
 }
 
 pub(super) struct Owner {
@@ -155,6 +160,8 @@ impl OwnerRegistry {
             bootstrap_hook: None,
             #[cfg(test)]
             revive_hook: None,
+            #[cfg(test)]
+            test_panic_in_batch: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -239,21 +246,45 @@ impl OwnerRegistry {
         // The registry keeps the real task handle so close() can join it; the
         // returned handle is a completion monitor (a JoinHandle cannot be
         // stored and handed out at once). Callers only track completion.
+        // On a panic through the batch future: the original panic is resumed
+        // (kept on the stored handle for the shutdown join) and `done_tx` is
+        // dropped, so the monitor panics payload-free and the abnormal
+        // completion stays visible to `ProducerTasks` supervision
+        // (`pre-pool-start`) while serving; two distinct tasks, no duplicate
+        // failure record.
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
-            use futures::StreamExt;
-            futures::stream::iter(fresh)
-                .for_each_concurrent(START_CONCURRENCY, |pre| {
-                    let registry = &registry;
-                    async move {
-                        let _ = registry.select_endpoint(Some(pre)).await;
-                    }
-                })
-                .await;
+            use futures::{FutureExt, StreamExt};
+            use std::panic::AssertUnwindSafe;
+            let batch = AssertUnwindSafe(async move {
+                futures::stream::iter(fresh)
+                    .for_each_concurrent(START_CONCURRENCY, |pre| {
+                        let registry = &registry;
+                        async move {
+                            let _ = registry.select_endpoint(Some(pre)).await;
+                        }
+                    })
+                    .await;
+                #[cfg(test)] // test seam: real unwind through the completed batch
+                if registry
+                    .test_panic_in_batch
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    panic!("injected background batch panic");
+                }
+            });
+            if let Err(payload) = batch.catch_unwind().await {
+                tracing::error!("background owner start batch aborted abnormally");
+                drop(done_tx); // abnormal indication: closed channel to the monitor
+                std::panic::resume_unwind(payload);
+            }
             let _ = done_tx.send(());
         });
         let handle = tokio::spawn(async move {
-            let _ = done_rx.await;
+            if done_rx.await.is_err() {
+                // Payload-free abnormal completion, surfaced by supervision.
+                panic!("background owner start batch completed abnormally");
+            }
         });
         let slot = Arc::new(tokio::sync::Mutex::new(Some(task)));
         state.backgrounds.push(slot);
