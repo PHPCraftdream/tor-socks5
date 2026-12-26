@@ -134,10 +134,12 @@ tor-socks5 onion remove <NICK> --yes           # delete the service and its key
   obsolete in the standard layout. An entry without a key yet uses the
   process keystore at startup; when an identity is settled for it, its copies
   are written into its group store.
-- **Cleanup errors require manual retry.** Fix the filesystem error, then
-  repeat the CLI operation (`remove`, `--force`, or `import` as applicable).
-  Group keystore cleanup happens before the config commit, so a cleanup failure
-  leaves the config uncommitted.
+- **Cleanup errors need different recovery.** If group cleanup fails, the
+  config change has not been committed; fix the filesystem error before
+  retrying that operation. Process-copy cleanup can fail after commit: inspect
+  `onion list`/`onion show`, stop the server, and check the stale copy under
+  `arti-data/state/keystore/hss/<nickname>`. Protect backups; don't blindly
+  repeat `--force` or `import`. A repeated `remove` may report `NotFound`.
 
 ## Vanity addresses
 

@@ -22,7 +22,7 @@ use futures::{Stream, StreamExt};
 use proxy_config::OnionServiceEntry;
 use safelog::DisplayRedacted as _;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
 use tor_cell::relaycell::msg::{Connected, End, EndReason};
@@ -314,6 +314,46 @@ async fn acquire_stream_permits(
     .ok()?
 }
 
+struct CircuitActivityGuard(watch::Sender<(usize, tokio::time::Instant)>);
+
+impl CircuitActivityGuard {
+    fn new(sender: watch::Sender<(usize, tokio::time::Instant)>) -> Self {
+        sender.send_modify(|(active, _)| *active += 1);
+        Self(sender)
+    }
+}
+
+impl Drop for CircuitActivityGuard {
+    fn drop(&mut self) {
+        self.0.send_modify(|(active, last_idle)| {
+            *active -= 1;
+            if *active == 0 {
+                *last_idle = tokio::time::Instant::now();
+            }
+        });
+    }
+}
+
+async fn wait_for_idle(mut state: watch::Receiver<(usize, tokio::time::Instant)>) {
+    loop {
+        let (active, last_idle) = *state.borrow_and_update();
+        if active == 0 {
+            let deadline = last_idle + CIRCUIT_IDLE_TIMEOUT;
+            tokio::select! {
+                biased;
+                changed = state.changed() => if changed.is_err() { return },
+                () = tokio::time::sleep_until(deadline) => {
+                    if *state.borrow_and_update() == (0, last_idle) {
+                        return;
+                    }
+                }
+            }
+        } else if state.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Consume the `StreamRequest`s of one accepted rendezvous (one client
 /// circuit): per request, resolve the virtual port against the pre-resolved
 /// targets, take the per-service and process-wide permits, and forward.
@@ -327,12 +367,14 @@ async fn serve_stream_requests(
     activity: Option<super::GroupActivity>,
 ) {
     let mut forwarding_tasks = tokio::task::JoinSet::new();
+    let (activity_tx, activity_rx) = watch::channel((0, tokio::time::Instant::now()));
+    let mut idle = std::pin::pin!(wait_for_idle(activity_rx));
     let cancelled = loop {
         let request = tokio::select! {
             biased;
             () = token.cancelled() => break true,
+            () = &mut idle => break true,
             Some(_) = forwarding_tasks.join_next(), if !forwarding_tasks.is_empty() => continue,
-            () = tokio::time::sleep(CIRCUIT_IDLE_TIMEOUT), if forwarding_tasks.is_empty() => break false,
             request = stream_requests.next() => match request {
                 Some(request) => request,
                 None => break false, // client circuit closed
@@ -348,6 +390,7 @@ async fn serve_stream_requests(
             let _ = tokio::select! {
                 biased;
                 () = token.cancelled() => break true,
+                () = &mut idle => break true,
                 result = request.reject(end_done()) => result,
             };
             continue;
@@ -356,6 +399,7 @@ async fn serve_stream_requests(
         let permits = tokio::select! {
             biased;
             () = token.cancelled() => break true,
+            () = &mut idle => break true,
             permits = acquire_stream_permits(&semaphore, &global) => permits,
         };
         let Some((permit, global_permit)) = permits else {
@@ -364,6 +408,7 @@ async fn serve_stream_requests(
             let _ = tokio::select! {
                 biased;
                 () = token.cancelled() => break true,
+                () = &mut idle => break true,
                 result = request.reject(end_done()) => result,
             };
             continue;
@@ -375,6 +420,7 @@ async fn serve_stream_requests(
             global_permit,
             warning.clone(),
             activity.clone(),
+            activity_tx.clone(),
         ));
     };
 
@@ -390,6 +436,10 @@ async fn serve_stream_requests(
                 () = token.cancelled() => {
                     forwarding_tasks.shutdown().await;
                     return;
+                }
+                () = &mut idle => {
+                    forwarding_tasks.shutdown().await;
+                    break;
                 }
                 _ = forwarding_tasks.join_next() => {}
             }
@@ -422,6 +472,7 @@ async fn handle_stream_request(
     _global_permit: OwnedSemaphorePermit,
     warning: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
     activity: Option<super::GroupActivity>,
+    circuit_activity: watch::Sender<(usize, tokio::time::Instant)>,
 ) {
     let tcp = match connect_to_target(target.as_str(), TARGET_CONNECT_TIMEOUT).await {
         Ok(tcp) => tcp,
@@ -459,6 +510,7 @@ async fn handle_stream_request(
     // DataStream speaks the futures traits; wrap it for tokio's forwarding
     // (which handles half-close and the idle timeout). The RAII forwarding
     // lease is held for the whole copy in both directions.
+    let _circuit_activity = CircuitActivityGuard::new(circuit_activity);
     let _forwarding = activity.as_ref().map(|activity| activity.forwarding());
     if let Err(error) = super::forward::forward(data_stream.compat(), tcp).await {
         trace!(target = %target, %error, "onion service: forwarding ended with an I/O error");

@@ -88,7 +88,7 @@ pub(crate) fn spawn_services(
             Ok(Ok(prepared)) => prepared,
             Ok(Err(error)) | Err(error) => {
                 tracing::error!(%error, "onion services not started: identity preparation worker failed");
-                return;
+                failed_preparations(&entries)
             }
         };
         let prepared_count = prepared.len();
@@ -156,6 +156,21 @@ pub(crate) fn spawn_services(
                 "onion service failures remain; retry or repair the listed services");
         }).await;
     }));
+}
+
+fn failed_preparations(
+    entries: &[OnionServiceEntry],
+) -> Vec<tor_socks5_onion::keys::PreparedService> {
+    entries
+        .iter()
+        .filter(|entry| entry.enabled)
+        .cloned()
+        .map(|entry| tor_socks5_onion::keys::PreparedService {
+            entry,
+            address: None,
+            failure: Some(tor_socks5_onion::keys::PreparationFailure::Internal),
+        })
+        .collect()
 }
 
 async fn supervise_hosts(
@@ -283,6 +298,65 @@ mod tests {
 
     fn stored(config: &Path) -> Vec<OnionServiceEntry> {
         Config::read_onion_services(config).expect("read services file")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_error_conversion_keeps_names_reminding_and_releases_lock() {
+        use tor_socks5_onion::keys::PreparationFailure;
+
+        let entries = vec!["failed-a", "failed-b"]
+            .into_iter()
+            .map(|nickname| OnionServiceEntry {
+                nickname: nickname.to_owned(),
+                enabled: true,
+                address: None,
+                key: None,
+                circuit_hops: 4,
+                bridge_group: None,
+                bridges: None,
+                ports: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let prepared = super::failed_preparations(&entries);
+        assert_eq!(prepared.len(), 2);
+        assert!(prepared.iter().all(|service| service.address.is_none()
+            && matches!(service.failure, Some(PreparationFailure::Internal))));
+        let failed_names = prepared
+            .into_iter()
+            .map(|service| service.entry.nickname)
+            .collect();
+
+        let (_dir, _config, keystore) = paths();
+        std::fs::create_dir_all(&keystore).expect("keystore directory");
+        let process_lock = Arc::new(
+            tor_socks5_onion::host::ProcessKeystoreLock::acquire(&keystore)
+                .expect("acquire process lock"),
+        );
+        let (reminder_tx, mut reminder_rx) = tokio::sync::mpsc::channel(2);
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut supervisor = std::pin::pin!(super::supervise_hosts(
+            Vec::new(),
+            process_lock,
+            token.clone(),
+            failed_names,
+            move |names| {
+                reminder_tx
+                    .try_send(names.to_vec())
+                    .expect("reminder receiver");
+            },
+        ));
+        assert!(futures::poll!(&mut supervisor).is_pending());
+        assert!(
+            persist_lock::PathLock::acquire_bounded(&keystore, std::time::Duration::ZERO).is_ok()
+        );
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        assert!(futures::poll!(&mut supervisor).is_pending());
+        assert_eq!(
+            reminder_rx.try_recv().expect("reminder"),
+            ["failed-a", "failed-b"]
+        );
+        token.cancel();
+        assert!(futures::poll!(&mut supervisor).is_ready());
     }
 
     #[tokio::test(start_paused = true)]

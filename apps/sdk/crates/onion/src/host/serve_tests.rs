@@ -1,3 +1,51 @@
+#[tokio::test(start_paused = true)]
+async fn circuit_idle_deadline_is_not_reset_by_repeated_request_waits() {
+    let (_sender, receiver) = watch::channel((0, tokio::time::Instant::now()));
+    let mut idle = std::pin::pin!(wait_for_idle(receiver));
+    let started = tokio::time::Instant::now();
+
+    tokio::time::timeout(CIRCUIT_IDLE_TIMEOUT + Duration::from_secs(1), async {
+        for _ in 0..4 {
+            tokio::select! {
+                biased;
+                () = &mut idle => return,
+                () = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+        }
+        (&mut idle).await;
+    })
+    .await
+    .expect("idle deadline should complete at the original 300-second deadline");
+
+    assert_eq!(tokio::time::Instant::now() - started, CIRCUIT_IDLE_TIMEOUT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn circuit_idle_deadline_is_persistent_and_active_forwarding_restarts_it() {
+    let (sender, receiver) = watch::channel((0, tokio::time::Instant::now()));
+    let mut idle = std::pin::pin!(wait_for_idle(receiver));
+    assert!(futures::poll!(&mut idle).is_pending());
+
+    // Request-loop churn does not create a new timer or move the deadline.
+    tokio::time::advance(CIRCUIT_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    assert!(futures::poll!(&mut idle).is_pending());
+
+    // Starting a forward holds the circuit active past its idle deadline.
+    let forwarding = CircuitActivityGuard::new(sender.clone());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures::poll!(&mut idle).is_pending());
+
+    // The last forward's release starts a fresh idle interval.
+    drop(forwarding);
+    assert!(futures::poll!(&mut idle).is_pending());
+    tokio::time::advance(CIRCUIT_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+    assert!(futures::poll!(&mut idle).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::timeout(Duration::from_secs(1), &mut idle)
+        .await
+        .expect("idle should complete at the restarted deadline");
+}
+
 use super::*;
 use crate::host::status;
 
