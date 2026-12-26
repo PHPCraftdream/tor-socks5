@@ -64,7 +64,7 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
             // appended dotted line is equivalent and is verified below.
             match insert_value_segments(&old, &segments, &replacement) {
                 Ok(body) => body,
-                Err(_) => append_dotted(&old, section, leaf, &replacement)?,
+                Err(_) => append_dotted(&old, section, leaf, value)?,
             }
         }
     } else {
@@ -83,10 +83,9 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
     write_atomic(path, &body)
 }
 
-fn append_dotted(old: &str, section: &str, leaf: &str, value: &ktav::Value) -> Result<String> {
-    let mut one = ktav::ObjectMap::default();
-    one.insert(leaf.into(), value.clone());
-    let line = ktav::to_string(&ktav::Value::Object(one)).context("render Ktav leaf")?;
+fn append_dotted<T: Serialize>(old: &str, section: &str, leaf: &str, value: &T) -> Result<String> {
+    let one = std::collections::BTreeMap::from([(leaf, value)]);
+    let line = ktav::to_string(&one).context("render Ktav leaf")?;
     let newline = if old.contains("\r\n") { "\r\n" } else { "\n" };
     let mut body = old.to_owned();
     if !body.is_empty() && !body.ends_with('\n') {
