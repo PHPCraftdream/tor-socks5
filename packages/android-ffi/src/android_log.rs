@@ -38,7 +38,42 @@
 
 use proxy_config::Config;
 
+/// Metadata-only event formatter for `logcat`.
+///
+/// Emits just level, module path and line number — never the event
+/// message, fields or spans — so destinations and credentials cannot
+/// reach logcat at any level, including debug/trace.
+#[cfg(any(test, target_os = "android"))]
+struct MetadataOnlyFormat;
+
+#[cfg(any(test, target_os = "android"))]
+impl<S, N> tracing_subscriber::fmt::FormatEvent<S, N> for MetadataOnlyFormat
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    N: for<'a> tracing_subscriber::fmt::FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &tracing_subscriber::fmt::FmtContext<'_, S, N>,
+        writer: tracing_subscriber::fmt::format::Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        let meta = event.metadata();
+        let mut writer = writer;
+        writeln!(
+            writer,
+            "{} {}:{}",
+            meta.level(),
+            meta.module_path().unwrap_or("<unknown>"),
+            meta.line().map_or("-".to_string(), |l| l.to_string())
+        )
+    }
+}
+
 /// Emit a warning directly to the platform logging sink.
+///
+/// Callers pass static, app-authored literals only — no destinations,
+/// credentials or dynamic config values are forwarded to logcat.
 pub(crate) fn warn(message: &str) {
     #[cfg(target_os = "android")]
     android::write_warning(message);
@@ -67,6 +102,7 @@ pub(crate) fn init(cfg: &Config) {
             .with_env_filter(filter)
             .with_ansi(false)
             .without_time() // logcat already timestamps every line
+            .event_format(MetadataOnlyFormat) // never emit messages/fields
             .with_writer(android::AndroidLogMakeWriter)
             .try_init()
             .ok(); // "already registered" on a hypothetical second call — ignore
@@ -104,6 +140,66 @@ mod tests {
         assert_eq!(android_log_priority(tracing::Level::INFO), 4);
         assert_eq!(android_log_priority(tracing::Level::WARN), 5);
         assert_eq!(android_log_priority(tracing::Level::ERROR), 6);
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    mod formatter {
+        use super::super::MetadataOnlyFormat;
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+        use tracing_subscriber::prelude::*;
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl<'a> MakeWriter<'a> for SharedBuf {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(self.0.clone())
+            }
+        }
+
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn debug_event_drops_message_fields_and_spans() {
+            let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::Layer::new()
+                    .event_format(MetadataOnlyFormat)
+                    .with_writer(buf.clone())
+                    .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+            );
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let span = tracing::info_span!("conn", peer = "203.0.113.7:9001");
+            let _entered = span.enter();
+            tracing::debug!(
+                secret = "hunter2-password",
+                target_addr = "bridge.example.org:443",
+                "connecting to secret destination"
+            );
+            drop(_entered);
+
+            let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+            assert!(out.contains("DEBUG"));
+            assert!(!out.contains("hunter2-password"));
+            assert!(!out.contains("bridge.example.org"));
+            assert!(!out.contains("203.0.113.7"));
+            assert!(!out.contains("connecting to secret destination"));
+            assert!(!out.contains("conn"), "span name leaked");
+        }
     }
 }
 
@@ -162,11 +258,9 @@ mod android {
 
         /// Send one already-newline-stripped line to `logcat`.
         ///
-        /// A NUL byte in `line` would truncate the C string early; this
-        /// is tracing-formatted text (source code identifiers, config
-        /// values, error messages), not attacker-controlled binary data,
-        /// so a lossy strip is an acceptable degradation rather than a
-        /// correctness bug worth failing the whole log call over.
+        /// Content safety is enforced upstream by [`MetadataOnlyFormat`],
+        /// which drops messages/fields; lines arriving here are level,
+        /// module and line number (or static warning literals).
         fn emit_line(&self, line: &[u8]) {
             if line.is_empty() {
                 return;

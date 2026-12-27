@@ -914,3 +914,7 @@ mod pre_tests;
 #[cfg(test)]
 #[path = "tests/engine_source_filter_tests.rs"]
 mod source_filter_tests;
+
+#[cfg(test)]
+#[path = "tests/engine_isolation_tests.rs"]
+mod isolation_tests;

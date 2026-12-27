@@ -27,6 +27,7 @@ pub(crate) fn main_engine_settings(
     pre_endpoint: Option<arti_wrapper::Socks5PreEndpoint>,
 ) -> arti_wrapper::Settings {
     arti_wrapper::Settings {
+        stock_pt_proxy: pre_endpoint.is_some() && pt_binary.is_some(),
         bridges,
         pt_binary,
         state_dir: Some(state_dir),

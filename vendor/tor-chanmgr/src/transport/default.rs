@@ -96,7 +96,8 @@ async fn connect_to_one<R: Runtime>(
             let delay = rt.sleep(CONNECTION_DELAY * i as u32);
             let proxy = outbound_proxy.clone();
             delay.then(move |_| {
-                tracing::debug!("Connecting to {}", a);
+                // Metadata only: the destination address is never logged.
+                tracing::debug!(index = i, "Connecting to relay endpoint");
                 let a = *a;
                 async move {
                     let stream = if let Some(ref protocol) = proxy {
