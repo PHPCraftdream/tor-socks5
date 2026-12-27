@@ -104,6 +104,17 @@ impl Monitor {
         true
     }
 
+    /// The engine saw its own suspend. A recovery it interrupted starts over:
+    /// the channels rebuilt before the sleep are stale again. Returns as `wake`.
+    pub(super) fn slept(&mut self, now: Duration) -> bool {
+        if self.health != Health::Recovering {
+            return self.wake(now);
+        }
+        self.resets = 0;
+        self.reset_due = true;
+        true
+    }
+
     /// The default network changed. Returns whether a probe in flight must be dropped.
     pub(super) fn network_changed(&mut self, now: Duration) -> bool {
         if self.reset_due
@@ -151,9 +162,17 @@ impl Monitor {
     /// Returns the outage length when this result ends one.
     pub(super) fn on_probe(&mut self, now: Duration, alive: bool) -> Option<Duration> {
         if alive {
+            if self.reset_due {
+                // That probe began before the network changed: ask again.
+                self.reset_due = false;
+                self.health = Health::Checking;
+                self.threshold = 1;
+                self.deadline = None;
+                self.probe_at = now;
+                return None;
+            }
             let outage = self.episode.take().map(|start| now.saturating_sub(start));
             self.health = Health::Ok;
-            self.reset_due = false;
             self.deadline = None;
             self.failures = 0;
             self.resets = 0;

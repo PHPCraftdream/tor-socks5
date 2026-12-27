@@ -48,7 +48,7 @@ impl State {
         let mut abandon = false;
         if let Some(slept) = slept {
             info!(slept_secs = slept.as_secs(), "device sleep detected");
-            abandon |= self.monitor.wake(now);
+            abandon |= self.monitor.slept(now);
             self.publish(link, "sleep detected");
         }
         if events & NETWORK_CHANGED != 0 {

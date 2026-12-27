@@ -122,13 +122,45 @@ fn flapping_network_cannot_reset_forever() {
 }
 
 #[test]
-fn success_cancels_a_delayed_reset() {
+fn success_before_a_delayed_reset_is_confirmed_by_a_new_probe() {
+    let delayed = || {
+        let mut monitor = Monitor::new(secs(0));
+        monitor.network_changed(secs(0));
+        monitor.next_action(secs(0));
+        monitor.network_changed(secs(1));
+        assert_eq!(monitor.on_probe(secs(2), true), None);
+        assert_eq!(monitor.health(), Health::Checking);
+        assert_eq!(
+            monitor.next_action(secs(2)),
+            Action::Probe(WAKE_PROBE_TIMEOUT)
+        );
+        monitor
+    };
+
+    let mut monitor = delayed();
+    assert_eq!(monitor.on_probe(secs(3), true), Some(secs(3)));
+    assert_eq!(
+        monitor.next_action(secs(3)),
+        Action::Wait(PERIODIC_INTERVAL)
+    );
+
+    let mut monitor = delayed();
+    monitor.on_probe(secs(12), false);
+    assert_eq!(monitor.next_action(secs(12)), Action::Reset);
+}
+
+#[test]
+fn sleep_during_a_recovery_starts_it_over() {
     let mut monitor = Monitor::new(secs(0));
     monitor.network_changed(secs(0));
-    monitor.next_action(secs(0));
-    monitor.network_changed(secs(1));
-    monitor.on_probe(secs(2), true);
-    assert_eq!(monitor.next_action(secs(11)), Action::Wait(secs(36)));
+    assert_eq!(monitor.next_action(secs(0)), Action::Reset);
+    monitor.on_probe(secs(20), false);
+    // App events do not restart the window; a detected sleep does.
+    assert!(!monitor.wake(secs(25)));
+    assert!(monitor.slept(secs(30)));
+    assert_eq!(monitor.next_action(secs(30)), Action::Reset);
+    let failed_at = run_until_failed(&mut monitor, secs(30), None);
+    assert_eq!(failed_at - secs(30), RECOVERY_WINDOW);
 }
 
 #[test]
