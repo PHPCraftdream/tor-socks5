@@ -327,18 +327,62 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\install.ps1'
 # PowerShell 7: pwsh -NoProfile -File '.\install.ps1'
 ```
 
-- Default directory: `~/.local/bin` (Unix), `%LOCALAPPDATA%\Programs\tor-socks5` (Windows).
-- Custom directory: `sh './install.sh' --install-dir "$HOME/bin"` / `powershell -NoProfile -File '.\install.ps1' -InstallDir "$HOME\bin"`.
-- PATH and configuration files are **not** modified; sudo or administrator privileges are not required.
+- Default directory: `~/.local/bin` (Unix), `%LOCALAPPDATA%\Programs\tor-socks5` (Windows);
+  the install directory can also be set with the `TOR_SOCKS5_INSTALL_DIR` environment
+  variable.
+- Custom directory: `sh './install.sh' --install-dir "$HOME/bin"` (or the short `--dir`) / `powershell -NoProfile -File '.\install.ps1' -InstallDir "$HOME\bin"`.
+- Version: the **latest stable release** is installed by default; a specific version is
+  selected with `--version <v>` (POSIX) or `-Version <v>` (Windows), or the
+  `TOR_SOCKS5_VERSION` environment variable. The leading `v` is optional (`0.3.0` and
+  `v0.3.0` are equivalent).
+- Alternative source: `--base-url <url>` / `-BaseUrl <url>` (or `TOR_SOCKS5_BASE_URL`)
+  points the installer at an HTTP(S) URL, a `file://` URL or a local directory with
+  the same flat filenames. A custom base URL **requires an explicit version**
+  (`--version` / `-Version` or `TOR_SOCKS5_VERSION`); the latest stable release is
+  resolved only for the default source (official GitHub releases).
+- Offline installation: `--from-dir <dir>` / `-FromDir <dir>` (or `TOR_SOCKS5_FROM_DIR`)
+  installs from a local directory containing the archive and its checksum file(s).
+  Checksums are mandatory there too: a `SHA256SUMS` manifest is preferred, with the
+  legacy per-asset `.sha256` files as fallback when the manifest is absent — a
+  directory without any checksum fails the installation (fail-closed). The
+  version must be given explicitly, or a single suitable version in the directory is
+  used; `--from-dir` infers available assets from the directory contents and works
+  fully offline. `--from-dir` and `--base-url` are mutually exclusive.
+- Checksums: a `SHA256SUMS` manifest is preferred; the legacy per-asset `.sha256`
+  files are used only when the manifest is absent. Verification fails closed for
+  every version — a missing or mismatching checksum aborts the installation.
+- Licenses: future flat releases include `LICENSE-APACHE` and `LICENSE-MIT`, installed
+  into a `tor-socks5-licenses/` directory under the install dir. Installed files are
+  tracked by the installer itself (not by any registry). A legacy binary installed by
+  an older installer is untracked, but it can still be upgraded in place; until it is
+  adopted by a new-installer install (or deleted manually), `--uninstall` will not
+  remove it. Only exact installer-written files are removed: configuration, users,
+  logs and data are never deleted, nor are foreign files inside
+  `tor-socks5-licenses/`.
+- Quiet/help: `--quiet` / `-Quiet` suppresses progress output; `--help` / `-Help`
+  prints usage. On Windows, `-Proxy <url>` routes the download through a proxy.
+- Uninstall: `--uninstall` (POSIX) / `-Uninstall` (Windows) removes the installed
+  binary (and tracked licenses).
+- Profiles are **not** modified on POSIX. On Windows, `-AddToPath` optionally adds the
+  install directory to the **user** `PATH` as an entry tracked by the installer itself
+  (not registry-owned): existing entries and their kind are preserved, and on
+  uninstall only the entry added by the installer is removed and the previous
+  registry state is restored (the value kind is preserved; an originally empty value
+  stays empty, an originally absent value is removed again).
+- Configuration files are **not** modified; sudo or administrator privileges are not
+  required.
 - Automatic startup is not configured; the installer does not launch the application.
-- Updating a running application: no shutdown is required. On Unix, the old binary
-  is replaced atomically (`rename`) — the running process continues using the old
-  version; on Windows, the running `tor-socks5.exe` is renamed to
-  `tor-socks5.exe.old.<unique suffix>` and the new binary takes its place.
-- A running process does not switch to the new version automatically — subsequent
-  launches use it. Old copies are deleted only when exclusive access is available;
-  copies that are in use or inaccessible are kept until the next installation. Cleanup is limited to
-  the reserved names `tor-socks5.exe.old.<32 hex>`.
+- Updating a running application: no shutdown is required — the running binary is
+  renamed and the new one takes its place. On Unix, the old file is replaced
+  atomically (`rename`) and the running process continues using the old version; on
+  Windows, the running `tor-socks5.exe` is renamed to
+  `tor-socks5.exe.old.<unique suffix>` and the new binary takes its place. A running
+  process does not switch to the new version automatically — restart it manually.
+- A failed installation keeps the previous installation intact. Old copies are
+  deleted only when exclusive access is available; copies that are in use or
+  inaccessible are kept until the next installation. Cleanup is limited to the
+  reserved names `tor-socks5.exe.old.<32 hex>`; on Windows, a backup held by a
+  running process may be collected later.
 - Replacement on Windows is a transaction with rollback (the backup is restored on failure), not
   an atomic replacement: in theory, there may be a brief interval with no executable at the canonical path.
 - GNU is selected only for the known legacy latest release `v0.2.0`, only on x86_64, and only if `getconf GNU_LIBC_VERSION` explicitly confirms glibc; otherwise, the installer stops. For new Linux releases, the installer always requests a static musl archive for x86_64/aarch64, regardless of libc detection (including an unknown libc); GNU archives are available for manual download.
@@ -403,8 +447,9 @@ Both musl targets (`x86_64`/`aarch64-unknown-linux-musl`) are built with the
 an offline **Alpine smoke** check on the produced static binary; non-musl
 targets keep the stable toolchain.
 
-Every one of the **28 release artifacts** (7 targets × archive + `.sha256` +
-source companion + companion `.sha256`) carries **keyless GitHub provenance**
+Every one of the **29 release assets** (7 targets × archive + `.sha256` +
+source companion + companion `.sha256`, plus the `SHA256SUMS` manifest) carries
+**keyless GitHub provenance**
 (SLSA attestation signed by the release workflow's OIDC identity). Verify a
 downloaded file against the repository, the signing workflow and the tag ref:
 
@@ -422,26 +467,29 @@ yourself with `gh attestation verify` as above.
 Publication is automatic — there is no separate "manual publish" step. After a tag is pushed,
 the `.github/workflows/release.yml` workflow:
 
-- builds 7 native binaries (Linux x86_64 GNU/musl, Linux aarch64 GNU/musl, macOS x86_64/aarch64, Windows x86_64 MSVC) and publishes **28 assets**
-  (`tor-socks5-<tag>-<target>.tar.gz/.zip` + `.sha256`, and
-  `tor-socks5-<tag>-<target>-source.tar.gz` + `.sha256`, per target);
+- builds 7 native binaries (Linux x86_64 GNU/musl, Linux aarch64 GNU/musl, macOS x86_64/aarch64, Windows x86_64 MSVC) and publishes **29 assets**
+  (`tor-socks5-<tag>-<target>.tar.gz/.zip` + `.sha256`,
+  `tor-socks5-<tag>-<target>-source.tar.gz` + `.sha256`, per target, plus a
+  combined `SHA256SUMS` manifest);
 - re-checks the **remote tag** before publishing: the tag must exist on the
   remote and point at the commit being released;
 - first stages everything in a **draft release**; before upload, the SHA256 hashes
   of the local archives are checked against their checksum files; the remote
   release list is read through `gh api` only (state is `absent`, `draft`,
   `published` or an explicit failure — never a guess); after upload, the presence,
-  sizes and status of all 28 assets are checked; then the draft is published
-  (draft → published). A leftover **draft is recovered**: all 28 assets are
+  sizes and status of all 29 assets are checked; then the draft is published
+  (draft → published). A leftover **draft is recovered**: all 29 assets are
   re-uploaded to the resumed draft (`--clobber`, replacing any partial
   leftovers) and the draft is published;
 - selection of the stable release for `/releases/latest` is left to GitHub's rules (`legacy`):
   publication does not force every new maintenance tag to become latest;
   a prerelease (`vX.Y.Z-rc.N`) is published with the prerelease flag and **never**
   becomes latest;
-- rerunning for a tag with a complete set of 28 published assets is
-  a safe no-op: files are neither overwritten nor deleted. The old set
-  of 8 assets is rejected without changes; a draft can have its remaining assets uploaded and be published.
+- rerunning for a tag with a complete set of 29 published assets is
+  a safe no-op: files are neither overwritten nor deleted. An older complete set of
+  28 assets (without the `SHA256SUMS` manifest) is likewise treated as complete and
+  is a no-op when the manifest is absent from the intended release; a draft can have
+  its remaining assets uploaded and be published.
 
 Rules by owner and ref: releases are built **only from tags** (the workflow has
 no branch trigger), and tags are expected to point at commits on **`main`**

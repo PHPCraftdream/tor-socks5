@@ -17,13 +17,29 @@
 #                    temp-collision
 #   joinpath_path  — (collision / temp-collision) заранее созданный чужой
 #                    файл-коллизия / существующий каталог temp-коллизии
+#   status404[]     — URL, на который Invoke-WebRequest бросает 404 (та же
+#                     ps51-форма Response, что у redirect'ов, но БЕЗ Location):
+#                     проверенный absence -> install.ps1 возвращает $false
 #   log            — путь JSONL-журнала фактических вызовов mock'ов
+#
+# Параметры установщика (-Version/-Proxy/-FromDir/-Quiet/-Help/-AddToPath/
+# -Uninstall) пробрасываются в install.ps1 БЕЗ изменений; -Proxy дополнительно
+# фиксируется в журнале mock'ов для проверки проксирования запросов.
 
 param(
     [Parameter(Mandatory = $true)][string]$ScenarioPath,
     [Parameter(Mandatory = $true)][string]$ScriptPath,
     # Пустая строка = установить через LOCALAPPDATA по умолчанию
-    [string]$InstallDir
+    [string]$InstallDir,
+    # Проброс в install.ps1
+    [string]$Version,
+    [string]$Proxy,
+    [string]$FromDir,
+    [string]$BaseUrl,
+    [switch]$Quiet,
+    [switch]$Help,
+    [switch]$AddToPath,
+    [switch]$Uninstall
 )
 
 $ErrorActionPreference = 'Stop'
@@ -43,10 +59,11 @@ function Write-MockLog {
 }
 
 function Invoke-RestMethod {
-    param($Uri, $Method, $TimeoutSec, $MaximumRedirection, $Headers)
+    param($Uri, $Method, $TimeoutSec, $MaximumRedirection, $Headers, $Proxy)
     Write-MockLog @{
         fn = 'Invoke-RestMethod'; uri = [string]$Uri
         maximumRedirection = $MaximumRedirection
+        proxy = [string]$Proxy
     }
     if ($Scen.fail_api) {
         throw [System.Exception]::new('mock: сбой сети GitHub API')
@@ -79,11 +96,20 @@ function New-RedirectException {
 
 function Invoke-WebRequest {
     param($Uri, $MaximumRedirection, [switch]$UseBasicParsing, $TimeoutSec,
-          $Headers, $OutFile)
+          $Headers, $OutFile, $Proxy)
     $url = [string]$Uri
     Write-MockLog @{
         fn = 'Invoke-WebRequest'; uri = $url; outFile = [string]$OutFile
         maximumRedirection = $MaximumRedirection
+        proxy = [string]$Proxy
+    }
+    if ($Scen.PSObject.Properties['status404'] -and ($Scen.status404 -contains $url)) {
+        # ps51-форма: Response-carrying исключение, обёрнутое во внешнее БЕЗ
+        # Response (как у redirect'ов), но с StatusCode=404 и без Location
+        $resp = [pscustomobject]@{ StatusCode = 404; Headers = @{ } }
+        $inner = [System.Exception]::new('mock: 404 not found')
+        $inner | Add-Member -NotePropertyName Response -NotePropertyValue $resp
+        throw [System.Exception]::new('mock: iwr wrapper', $inner)
     }
     $downloads = $Scen.downloads
     $plan = $null
@@ -148,8 +174,18 @@ if ($Scen.joinpath_mode -and $Scen.joinpath_mode -ne 'none') {
 }
 
 try {
-    # НАСТОЯЩИЙ установщик, без копий и переопределений его функций
-    . $ScriptPath -InstallDir $InstallDir
+    # НАСТОЯЩИЙ установщик, без копий и переопределений его функций;
+    # параметры пробрасываются только если реально переданы wrapper'у
+    $installerArgs = @{ InstallDir = $InstallDir }
+    foreach ($k in 'Version', 'Proxy', 'FromDir', 'BaseUrl') {
+        if ($PSBoundParameters.ContainsKey($k)) {
+            $installerArgs[$k] = [string]$PSBoundParameters[$k]
+        }
+    }
+    foreach ($k in 'Quiet', 'Help', 'AddToPath', 'Uninstall') {
+        if ($PSBoundParameters.ContainsKey($k)) { $installerArgs[$k] = $true }
+    }
+    . $ScriptPath @installerArgs
 }
 catch {
     Write-Output ("FAILED: " + $_.Exception.Message)

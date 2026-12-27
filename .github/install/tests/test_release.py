@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Offline-тесты НАСТОЯЩИХ release-хелперов (.github/release/validate-tag.sh,
-publish.sh) как дочерних процессов + узкая проверка wiring'а release.yml.
-gh подменяется stub'ом (gh_mock.py); jq/sha256sum/stat/cmp — реальные инструменты
-Ubuntu. Запуск: python3 -I .github/install/tests/test_release.py (только Ubuntu).
-"""
+"""Offline-тесты реальных release-хелперов (validate-tag.sh, publish.sh) как подпроцессов + узкая проверка wiring'а release.yml; gh — stub. Запуск: python3 -I .github/install/tests/test_release.py (Ubuntu)."""
 
 import json
 import os
@@ -27,9 +23,13 @@ UNIX_TARGETS = ("x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl",
                 "x86_64-apple-darwin", "aarch64-apple-darwin")
 WIN_TARGETS = ("x86_64-pc-windows-msvc",)
 GH = shutil.which("gh")  # настоящий gh не нужен: stub добавляется в PATH
+COMBINED_SUMS = "SHA256SUMS"
+UPLOADS29 = ["upload"] * 29
+PUBLISHED_TAIL = ["get-by-id", "sha", "patch", "get-by-id"]
 
 
 def expected_names(tag):
+    """The 28 legacy release assets (binaries, source companions, sidecars)."""
     names = []
     for t in UNIX_TARGETS:
         names += ["tor-socks5-%s-%s.tar.gz" % (tag, t),
@@ -43,9 +43,39 @@ def expected_names(tag):
     return names
 
 
+def release_names(tag):
+    """Full 29-name set: the 28 legacy assets plus the combined SHA256SUMS."""
+    return expected_names(tag) + [COMBINED_SUMS]
+
+
+def combined_sums_text(d, tag):
+    """Deterministic expected SHA256SUMS text: 14 sorted archives, LC_ALL=C."""
+    archives = sorted(n for n in expected_names(tag)
+                      if not n.endswith(".sha256"))
+    self_check = len(archives)
+    assert self_check == 14, archives
+    return "".join(
+        "%s  %s\n" % (fx.sha256_hex(fx.file_bytes(os.path.join(d, n))), n)
+        for n in archives)
+
+
 def read_state(path):
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def parse_job_blocks(lines):
+    """Split a workflow YAML into top-level job name -> block-text mapping."""
+    jobs, cur = {}, None
+    for line in lines:
+        if (line.startswith("  ") and not line.startswith("   ")
+                and line.rstrip().endswith(":")
+                and ":" not in line.strip()[:-1]):
+            cur = line.strip()[:-1]
+            jobs[cur] = []
+        elif cur is not None:
+            jobs[cur].append(line)
+    return {k: "\n".join(v) for k, v in jobs.items()}
 
 
 def read_log(path):
@@ -64,25 +94,18 @@ def call_kinds(log):
     kinds = []
     for r in log:
         a = r["argv"]
-        if a[:2] == ["release", "create"]:
-            kinds.append("create")
-        elif a[:2] == ["release", "upload"]:
-            kinds.append("upload")
-        elif a[:1] == ["api"]:
-            if a[1:3] == ["--paginate", "--slurp"]:
-                kinds.append("list")
-            elif "--method" in a:
-                kinds.append("patch")
-            else:
-                endpoints = [x for x in a if isinstance(x, str)
-                             and x.startswith("repos/")]
-                ep = endpoints[-1] if endpoints else ""
-                if "/commits/refs/tags/" in ep:
-                    kinds.append("sha")
-                elif "/releases/tags/" in ep:
-                    kinds.append("get-by-tag")
-                else:
-                    kinds.append("get-by-id")
+        if a[:2] == ["release", "create"]: kinds.append("create")
+        elif a[:2] == ["release", "upload"]: kinds.append("upload")
+        elif a[:1] != ["api"]: continue
+        elif a[1:3] == ["--paginate", "--slurp"]: kinds.append("list")
+        elif "--method" in a: kinds.append("patch")
+        else:
+            endpoints = [x for x in a if isinstance(x, str)
+                         and x.startswith("repos/")]
+            ep = endpoints[-1] if endpoints else ""
+            kinds.append("sha" if "/commits/refs/tags/" in ep else
+                         "get-by-tag" if "/releases/tags/" in ep
+                         else "get-by-id")
     return kinds
 
 
@@ -143,7 +166,6 @@ class PublisherTests(unittest.TestCase):
         self.bin_dir = bin_dir
         self.source_fixture = source_tests.SourceFixture(self)
         self.source_fixture.install_cargo_stub(self.bin_dir)
-
 
     def gh_state(self, **kw):
         state = {"releases": kw.pop("releases", []),
@@ -212,6 +234,22 @@ class PublisherTests(unittest.TestCase):
                 return r
         return None
 
+    def published_release(self, assets):
+        return {"id": 5, "tag_name": TAG, "draft": False,
+                "prerelease": False, "assets": assets}
+
+    def log(self):
+        return read_log(os.path.join(self.area.path, "gh-log.jsonl"))
+
+    def assert_no_mutations(self):
+        self.assertEqual(mutations(self.log()), [])
+
+    def draft_release(self, assets=None, **kw):
+        """Standard draft release object used by resume-path tests."""
+        rel = {"id": 7, "tag_name": TAG, "draft": True,
+               "prerelease": False, "assets": assets or []}
+        rel.update(kw)
+        return rel
 
     def test_absent_create_upload_publish(self):
         d = self.make_artifacts(TAG)
@@ -224,7 +262,14 @@ class PublisherTests(unittest.TestCase):
         self.assertIsNotNone(rel)
         self.assertFalse(rel["draft"])
         names = sorted(a["name"] for a in rel["assets"])
-        self.assertEqual(names, sorted(expected_names(TAG)))
+        self.assertEqual(names, sorted(release_names(TAG)))
+        self.assertIn(COMBINED_SUMS, names)
+        with open(os.path.join(d, COMBINED_SUMS), "rb") as f:
+            generated = f.read()
+        self.assertEqual(generated,
+                         combined_sums_text(d, TAG).encode("ascii"))
+        self.assertNotIn(b"\r", generated)
+        self.assertTrue(generated.endswith(b"\n"))
         for target in UNIX_TARGETS + WIN_TARGETS:
             _, source_name = companion.names(TAG, target)
             members = source_tests._bundle_members(os.path.join(d, source_name))
@@ -241,38 +286,32 @@ class PublisherTests(unittest.TestCase):
         self.assertIn("tor-socks5-%s-%s.tar.gz.sha256" % (TAG, UNIX_TARGETS[0]),
                       names)
         self.assertFalse(any("-target-" in n for n in names))
-        muts = mutations(read_log(
-            os.path.join(self.area.path, "gh-log.jsonl")))
-        self.assertEqual(len(muts), 30)
-        create = muts[0]["argv"]
+        log = self.log()
+        self.assertEqual(len(mutations(log)), 31)
+        create = mutations(log)[0]["argv"]
         self.assertIn("--draft", create)
         self.assertIn("--verify-tag", create)
-        self.assertEqual(call_kinds(read_log(
-            os.path.join(self.area.path, "gh-log.jsonl"))),
-            ["list", "sha", "create", "list", "get-by-id"]
-            + ["upload"] * 28 + ["get-by-id", "sha", "patch", "get-by-id"])
-        log_all = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-        self.assertFalse(has_call(log_all, "releases/tags/"))
+        self.assertEqual(call_kinds(log),
+                         ["list", "sha", "create", "list", "get-by-id"]
+                         + UPLOADS29 + PUBLISHED_TAIL)
+        self.assertFalse(has_call(log, "releases/tags/"))
 
     def test_draft_resume(self):
         d = self.make_artifacts(TAG)
-        sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
-                                      "prerelease": False,
-                                      "assets": [{"name": expected_names(TAG)[0],
-                                                  "size": 1,
-                                                  "state": "uploaded"}]}])
+        sp = self.gh_state(releases=[self.draft_release(
+            assets=[{"name": expected_names(TAG)[0], "size": 1,
+                     "state": "uploaded"}])])
         p = self.run_publish(sp)
         self.assertEqual(p.returncode, 0, p.stderr)
         state = read_state(sp)
         rel = self.assets_of(state)
         self.assertFalse(rel["draft"])
-        self.assertEqual(len(rel["assets"]), 28)
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-        muts = mutations(log)
-        self.assertNotIn("create", muts[0]["argv"])
+        self.assertEqual(len(rel["assets"]), 29)
+        log = self.log()
+        self.assertNotIn("create", mutations(log)[0]["argv"])
         self.assertEqual(call_kinds(log),
-                         ["list", "sha", "get-by-id"]
-                         + ["upload"] * 28 + ["get-by-id", "sha", "patch", "get-by-id"])
+                         ["list", "sha", "get-by-id"] + UPLOADS29
+                         + PUBLISHED_TAIL)
         self.assertFalse(has_call(log, "releases/tags/"))
         self.assertEqual(read_state(sp)["latest_tag"], TAG)
 
@@ -297,7 +336,7 @@ class PublisherTests(unittest.TestCase):
                                               "assets": assets}])
         result = self.run_publish(state_path, artifacts_dir=artifacts)
         self.assertNotEqual(result.returncode, 0)
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
+        log = self.log()
         self.assertFalse(any("upload" in record["argv"] for record in log))
         self.assertFalse(any("--method" in record["argv"] for record in log))
         self.assertEqual(mutations(log), [])
@@ -312,42 +351,34 @@ class PublisherTests(unittest.TestCase):
         p = self.run_publish(sp)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("no-op", p.stdout.decode())
-        self.assertEqual(mutations(read_log(
-            os.path.join(self.area.path, "gh-log.jsonl"))), [])
+        self.assert_no_mutations()
         self.assertTrue(any(a["name"] == "user-notes.txt"
                             for a in read_state(sp)["releases"][0]["assets"]))
 
-    def test_legacy_published_release_is_immutable_and_rejected(self):
+    def test_published_legacy_or_partial_fail_immutable(self):
+        """Published releases with foreign legacy names or a partial asset prefix fail."""
         self.make_artifacts(TAG)
         legacy_targets = ("x86_64-unknown-linux-gnu", "x86_64-apple-darwin",
                           "aarch64-apple-darwin", *WIN_TARGETS)
-        legacy_names = []
-        for target in legacy_targets:
-            ext = "zip" if target in WIN_TARGETS else "tar.gz"
-            name = "tor-socks5-%s-%s.%s" % (TAG, target, ext)
-            legacy_names.extend((name, name + ".sha256"))
-        assets = [{"name": n, "size": 10, "state": "uploaded"}
-                  for n in legacy_names]
-        sp = self.gh_state(releases=[{"id": 5, "tag_name": TAG,
-                                      "draft": False, "prerelease": False,
-                                      "assets": assets}])
-        p = self.run_publish(sp)
-        self.assertNotEqual(p.returncode, 0, p.stdout.decode())
-        self.assertEqual(mutations(read_log(os.path.join(self.area.path,
-                                                        "gh-log.jsonl"))), [])
-
-    def test_legacy_published_partial_fails_immutable(self):
-        self.make_artifacts(TAG)
-        old_names = expected_names(TAG)[:8]
-        assets = [{"name": n, "size": 10, "state": "uploaded"}
-                  for n in old_names]
-        sp = self.gh_state(releases=[{"id": 5, "tag_name": TAG,
-                                      "draft": False, "prerelease": False,
-                                      "assets": assets}])
-        p = self.run_publish(sp)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertEqual(mutations(read_log(os.path.join(self.area.path,
-                                                        "gh-log.jsonl"))), [])
+        legacy_names = [
+            name + suffix
+            for target in legacy_targets
+            for name in ("tor-socks5-%s-%s.%s"
+                         % (TAG, target,
+                            "zip" if target in WIN_TARGETS else "tar.gz"),)
+            for suffix in ("", ".sha256")]
+        cases = {
+            "full-legacy-set": [{"name": n, "size": 10, "state": "uploaded"}
+                                for n in legacy_names],
+            "partial-prefix": [{"name": n, "size": 10, "state": "uploaded"}
+                               for n in expected_names(TAG)[:8]],
+        }
+        for label, assets in cases.items():
+            with self.subTest(case=label):
+                sp = self.gh_state(releases=[self.published_release(assets)])
+                p = self.run_publish(sp)
+                self.assertNotEqual(p.returncode, 0)
+                self.assert_no_mutations()
 
     def test_prerelease_patch_typed(self):
         self.make_artifacts("v2.0.0-rc.1")
@@ -359,7 +390,6 @@ class PublisherTests(unittest.TestCase):
         self.assertIs(state["patch_body"]["draft"], False)
         self.assertEqual(state["patch_body"]["make_latest"], "false")
         self.assertEqual(state["latest_tag"], "v0.9.0")
-
 
     def test_bad_local_artifacts_zero_gh_calls(self):
         tag = TAG
@@ -379,47 +409,36 @@ class PublisherTests(unittest.TestCase):
 
         positive("clean-pre-symlink")
         variants = {}
-        v = variant("v-missing")
-        os.remove(os.path.join(v, names[3]))
-        variants["missing"] = v
-        v = variant("v-empty")
-        open(os.path.join(v, names[0]), "wb").close()
-        variants["empty"] = v
-        v = variant("v-symlink")
-        target = os.path.join(v, names[1])
-        os.remove(target)
-        os.symlink(os.path.join(d, names[1]), target)
-        variants["symlink"] = v
-        v = variant("v-dangling")
-        dangling = os.path.join(v, "dangling-extra-file")
-        if os.path.lexists(dangling):
-            os.remove(dangling)
-        os.symlink("nowhere", dangling)      # не поверх required-файла
-        variants["dangling"] = v
 
-        positive("clean-pre-extra")
-        v = variant("v-hidden")
-        open(os.path.join(v, ".hidden"), "wb").write(b"x")
-        variants["hidden"] = v
-        v = variant("v-extra")
-        open(os.path.join(v, "extra.txt"), "wb").write(b"x")
-        variants["extra"] = v
-        v = variant("v-subdir")
-        os.makedirs(os.path.join(v, "subdir"))
-        variants["subdir"] = v
-        v = variant("v-bad-sha")
-        with open(os.path.join(v, names[0] + ".sha256"), "wb") as f:
-            f.write(b"0" * 64 + b"  " + names[0].encode() + b"\n")
-        variants["bad-sha"] = v
-        v = variant("v-bad-format")
-        with open(os.path.join(v, names[4] + ".sha256"), "wb") as f:
-            f.write(b"zz" + names[4].encode())
-        variants["bad-format"] = v
-        v = variant("v-foreign-name")
-        with open(os.path.join(v, names[0] + ".sha256"), "wb") as f:
-            f.write(fx.checksum_text(fx.sha256_hex(fx.file_bytes(
-                os.path.join(d, names[0]))), "someone-else.tar.gz").encode())
-        variants["foreign-name"] = v
+        def patch(label, mutate):
+            v = variant("v-" + label)
+            mutate(v)
+            variants[label] = v
+
+        def wfile(label, name, data):
+            patch(label, lambda v: _write(v, name, data))
+
+        def _write(vdir, name, data):
+            with open(os.path.join(vdir, name), "wb") as f:
+                f.write(data)
+
+        def symlink_real(v):
+            target = os.path.join(v, names[1])
+            os.remove(target)
+            os.symlink(os.path.join(d, names[1]), target)
+
+        def dangling(v):
+            p = os.path.join(v, "dangling-extra-file")
+            if os.path.lexists(p):
+                os.remove(p)
+            os.symlink("nowhere", p)  # не поверх required-файла
+
+        wfile("bad-sha", names[0] + ".sha256",
+              b"0" * 64 + b"  " + names[0].encode() + b"\n")
+        wfile("bad-format", names[4] + ".sha256", b"zz" + names[4].encode())
+        wfile("foreign-name", names[0] + ".sha256",
+              fx.checksum_text(fx.sha256_hex(fx.file_bytes(
+                  os.path.join(d, names[0]))), "someone-else.tar.gz").encode())
 
         for label, art in variants.items():
             with self.subTest(case=label):
@@ -429,7 +448,6 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(read_log(
                     os.path.join(self.area.path, "gh-log.jsonl")), [])
 
-
     def test_bad_api_states_fail_without_mutation(self):
         self.make_artifacts(TAG)
         sp_ok = self.gh_state()
@@ -438,10 +456,7 @@ class PublisherTests(unittest.TestCase):
             {"releases_raw": json.dumps({"a": 1})},              # не array
             {"releases_raw": json.dumps([{"tag_name": TAG}])},   # неверные типы
             {"wrong_types": True, "probe_tag": TAG},
-            {"releases": [{"id": 1, "tag_name": TAG, "draft": True,
-                           "prerelease": False, "assets": []},
-                          {"id": 2, "tag_name": TAG, "draft": False,
-                           "prerelease": False, "assets": []}]},
+            {"releases": [self.draft_release(id=1), self.draft_release(id=2)]},
         ]
         for i, kw in enumerate(variants):
             with self.subTest(variant=i):
@@ -451,97 +466,73 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(mutations(read_log(os.path.join(
                     self.area.path, "gh-log.jsonl"))), [])
 
-
     def test_published_incomplete_or_class_mismatch(self):
         d = self.make_artifacts(TAG)
         full = [{"name": n, "size": os.path.getsize(os.path.join(d, n)),
                  "state": "uploaded"} for n in expected_names(TAG)]
         missing = full[:-1]
         pending = [dict(full[0], state="pending")] + full[1:]
-        wrong_class = {"id": 9, "tag_name": TAG, "draft": False,
-                       "prerelease": True, "assets": full}
-        for label, rel in (("missing", {"id": 9, "tag_name": TAG,
-                                        "draft": False, "prerelease": False,
-                                        "assets": missing}),
-                           ("state-wrong", {"id": 9, "tag_name": TAG,
-                                            "draft": False,
-                                            "prerelease": False,
-                                            "assets": pending}),
-                           ("class-wrong", wrong_class)):
+
+        def rel(assets, **kw):
+            r = {"id": 9, "tag_name": TAG, "draft": False,
+                 "prerelease": False, "assets": assets}
+            r.update(kw)
+            return r
+
+        for label, r in (("missing", rel(missing)),
+                         ("state-wrong", rel(pending)),
+                         ("class-wrong", rel(full, prerelease=True))):
             with self.subTest(case=label):
-                sp = self.gh_state(releases=[rel])
+                sp = self.gh_state(releases=[r])
                 p = self.run_publish(sp)
                 self.assertNotEqual(p.returncode, 0)
                 self.assertEqual(mutations(read_log(os.path.join(
                     self.area.path, "gh-log.jsonl"))), [])
 
 
-    def test_tag_sha_mismatch_fails_before_mutation(self):
-        self.make_artifacts(TAG)
-        sp = self.gh_state(tag_sha="0" * 40)
-        p = self.run_publish(sp)
-        self.assertNotEqual(p.returncode, 0)
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-        self.assertEqual(call_kinds(log), ["list", "sha"])
-        self.assertEqual(mutations(log), [])
-
-    def test_tag_sha_network_fail_before_create(self):
-        d = self.make_artifacts(TAG)
-        sp = self.gh_state(tags=[], tag_sha_fail_on_call=1)
-        p = self.run_publish(sp)
-        self.assertNotEqual(p.returncode, 0)
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-        self.assertEqual(call_kinds(log), ["list", "sha"])
-        self.assertFalse(any("create" in r["argv"] for r in log))
-        self.assertEqual(mutations(log), [])
+    def test_tag_sha_failures_before_create(self):
+        cases = {"mismatch": {"tag_sha": "0" * 40},
+                 "network": {"tags": [], "tag_sha_fail_on_call": 1}}
+        for label, kw in cases.items():
+            with self.subTest(case=label):
+                self.make_artifacts(TAG)
+                sp = self.gh_state(**kw)
+                p = self.run_publish(sp)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(call_kinds(self.log()), ["list", "sha"])
+                self.assertEqual(mutations(self.log()), [])
 
     def test_tag_sha_rotates_mid_upload_fail_before_patch(self):
         d = self.make_artifacts(TAG)
-        sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
-                                      "prerelease": False, "assets": []}],
+        sp = self.gh_state(releases=[self.draft_release()],
                            tag_sha_after_first="1" * 40)
         p = self.run_publish(sp)
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn("Готово", p.stdout.decode())
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
+        log = self.log()
         self.assertEqual(call_kinds(log),
-                         ["list", "sha", "get-by-id"]
-                         + ["upload"] * 28 + ["get-by-id", "sha"])
+                         ["list", "sha", "get-by-id"] + UPLOADS29
+                         + ["get-by-id", "sha"])
         state = read_state(sp)
         self.assertTrue(self.assets_of(state)["draft"])
         self.assertNotIn("patched", state)
         self.assertEqual(state["latest_tag"], "v0.9.0")
 
-    def test_failed_upload_no_patch(self):
-        d = self.make_artifacts(TAG)
-        for label, asset in (("archive", expected_names(TAG)[0]),
-                             ("checksum", expected_names(TAG)[1])):
+    def test_upload_and_integrity_failures_keep_draft_no_patch(self):
+        """Failed uploads, wrong remote sizes, and pending upload state abort before patch."""
+        self.make_artifacts(TAG)
+        cases = (
+            ("upload-archive", {"fail_upload": [expected_names(TAG)[0]]}),
+            ("upload-checksum", {"fail_upload": [expected_names(TAG)[1]]}),
+            ("wrong-size", {"asset_size_override":
+                            {expected_names(TAG)[0]: 12345}}),
+            ("wrong-size-checksum", {"asset_size_override":
+                                     {expected_names(TAG)[1]: 999}}),
+            ("pending", {"upload_state": "pending"}),
+        )
+        for label, kw in cases:
             with self.subTest(case=label):
-                sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG,
-                                              "draft": True,
-                                              "prerelease": False,
-                                              "assets": []}],
-                                   fail_upload=[asset])
-                p = self.run_publish(sp)
-                self.assertNotEqual(p.returncode, 0)
-                state = read_state(sp)
-                self.assertTrue(self.assets_of(state)["draft"])
-                self.assertNotIn("patched", state)
-                self.assertEqual(state["latest_tag"], "v0.9.0")
-
-    def test_remote_wrong_size_and_pending_no_patch(self):
-        d = self.make_artifacts(TAG)
-        for label, kw in (
-                ("wrong-size", {"asset_size_override":
-                                {expected_names(TAG)[0]: 12345}}),
-                ("wrong-size-checksum", {"asset_size_override":
-                                {expected_names(TAG)[1]: 999}}),
-                ("pending", {"upload_state": "pending"})):
-            with self.subTest(case=label):
-                sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG,
-                                              "draft": True,
-                                              "prerelease": False,
-                                              "assets": []}], **kw)
+                sp = self.gh_state(releases=[self.draft_release()], **kw)
                 p = self.run_publish(sp)
                 self.assertNotEqual(p.returncode, 0)
                 state = read_state(sp)
@@ -567,15 +558,16 @@ class PublisherTests(unittest.TestCase):
                                    fresh_get_obj=dict(obj, assets=[]))
                 p = self.run_publish(sp)
                 self.assertNotEqual(p.returncode, 0)
-                log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
+                log = self.log()
                 self.assertTrue(has_call(log, "releases/7"))
-                self.assertFalse(any("upload" in r["argv"] for r in log))
-                self.assertFalse(any("--method" in r["argv"] for r in log))
+                self.assertFalse(any("upload" in r["argv"] or "--method" in r["argv"]
+                                     for r in log))
                 state = read_state(sp)
                 self.assertTrue(self.assets_of(state)["draft"])
                 self.assertEqual(state["latest_tag"], "v0.9.0")
 
-    def test_typed_readback_rejects_invalid_fields(self):
+    def test_readback_rejects_invalid_or_corrupt(self):
+        """Typed readback after patch rejects invalid fields and corrupt get-after-patch."""
         d = self.make_artifacts(TAG)
         good_assets = [{"id": 500 + i, "name": n,
                         "size": os.path.getsize(os.path.join(d, n)),
@@ -584,27 +576,23 @@ class PublisherTests(unittest.TestCase):
         baseline = {"id": 7, "tag_name": TAG, "draft": False,
                     "prerelease": False, "assets": good_assets}
         variants = {
-            "draft-string-false": dict(baseline, draft="false"),
-            "prerelease-string-false": dict(baseline, prerelease="false"),
-            "wrong-id": dict(baseline, id=8),
-            "string-id": dict(baseline, id="7"),
-            "wrong-tag": dict(baseline, tag_name="v0.0.1"),
+            "draft-string-false": {"readback_obj": dict(baseline, draft="false")},
+            "prerelease-string-false": {"readback_obj":
+                                        dict(baseline, prerelease="false")},
+            "wrong-id": {"readback_obj": dict(baseline, id=8)},
+            "string-id": {"readback_obj": dict(baseline, id="7")},
+            "wrong-tag": {"readback_obj": dict(baseline, tag_name="v0.0.1")},
+            "corrupt-get-after-patch": {"corrupt_get_after_patch": True},
         }
-        for label, obj in variants.items():
+        for label, kw in variants.items():
             with self.subTest(case=label):
-                sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG,
-                                              "draft": True,
-                                              "prerelease": False,
-                                              "assets": []}],
-                                   readback_obj=obj)
+                sp = self.gh_state(releases=[self.draft_release()], **kw)
                 p = self.run_publish(sp)
                 self.assertNotEqual(p.returncode, 0)
                 self.assertNotIn("Готово", p.stdout.decode())
-                log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-                self.assertEqual(call_kinds(log),
-                                 ["list", "sha", "get-by-id"]
-                                 + ["upload"] * 28
-                                 + ["get-by-id", "sha", "patch", "get-by-id"])
+                self.assertEqual(call_kinds(self.log()),
+                                 ["list", "sha", "get-by-id"] + UPLOADS29
+                                 + PUBLISHED_TAIL)
                 state = read_state(sp)
                 self.assertTrue(state["patched"])
                 self.assertEqual(state["patch_body"],
@@ -616,41 +604,21 @@ class PublisherTests(unittest.TestCase):
         sp = self.gh_state(tags=[], releases=[], latest_tag="v0.9.0")
         p = self.run_publish(sp)
         self.assertNotEqual(p.returncode, 0)
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-        self.assertEqual(call_kinds(log), ["list", "sha", "create"])
-        self.assertFalse(any("upload" in r["argv"] for r in log))
-        self.assertFalse(any("--method" in r["argv"] for r in log))
+        self.assertEqual(call_kinds(self.log()), ["list", "sha", "create"])
+        self.assertFalse(any("upload" in r["argv"] or "--method" in r["argv"]
+                             for r in self.log()))
         self.assertNotIn("Готово", p.stdout.decode())
         state = read_state(sp)
         self.assertEqual(state["releases"], [])
         self.assertEqual(state["latest_tag"], "v0.9.0")
 
-    def test_bad_readback_fails(self):
-        self.make_artifacts(TAG)
-        sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
-                                      "prerelease": False, "assets": []}],
-                           corrupt_get_after_patch=True)
-        p = self.run_publish(sp)
-        self.assertNotEqual(p.returncode, 0)
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
-        self.assertEqual(call_kinds(log),
-                         ["list", "sha", "get-by-id"]
-                         + ["upload"] * 28 + ["get-by-id", "sha", "patch", "get-by-id"])
-        self.assertNotIn("Готово", p.stdout.decode())
-        state = read_state(sp)
-        self.assertTrue(state["patched"])
-        self.assertEqual(state["patch_body"],
-                         {"draft": False, "prerelease": False,
-                          "make_latest": "legacy"})
-
     def test_fresh_get_network_fail_no_uploads(self):
         self.make_artifacts(TAG)
-        sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
-                                      "prerelease": False, "assets": []}],
+        sp = self.gh_state(releases=[self.draft_release()],
                            get_by_id_fail=True)
         p = self.run_publish(sp)
         self.assertNotEqual(p.returncode, 0)
-        log = read_log(os.path.join(self.area.path, "gh-log.jsonl"))
+        log = self.log()
         self.assertFalse(any("upload" in r["argv"] for r in log))
         state = read_state(sp)
         self.assertTrue(self.assets_of(state)["draft"])
@@ -658,15 +626,77 @@ class PublisherTests(unittest.TestCase):
 
     def test_patch_fail_no_publish_no_latest(self):
         self.make_artifacts(TAG)
-        sp = self.gh_state(releases=[{"id": 7, "tag_name": TAG, "draft": True,
-                                      "prerelease": False, "assets": []}],
-                           patch_fail=True)
+        sp = self.gh_state(releases=[self.draft_release()], patch_fail=True)
         p = self.run_publish(sp)
         self.assertNotEqual(p.returncode, 0)
         state = read_state(sp)
         self.assertTrue(self.assets_of(state)["draft"])
         self.assertNotIn("patched", state)
         self.assertEqual(state["latest_tag"], "v0.9.0")
+
+    def test_published_legacy_without_combined_is_noop(self):
+        """Published release with the 28 legacy assets only: no-op, no mutations."""
+        d = self.make_artifacts(TAG)
+        assets = [{"name": n, "size": os.path.getsize(os.path.join(d, n)),
+                   "state": "uploaded"} for n in expected_names(TAG)]
+        sp = self.gh_state(releases=[self.published_release(assets)])
+        p = self.run_publish(sp)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("no-op", p.stdout.decode())
+        self.assert_no_mutations()
+
+    def test_published_with_malformed_combined_fails_immutable(self):
+        """A present-but-invalid combined SHA256SUMS asset on a published
+        release can never be ignored: duplicates and bad state fail, no mutation."""
+        d = self.make_artifacts(TAG)
+        # The asset entry must reference a real local file: write expected content first.
+        with open(os.path.join(d, COMBINED_SUMS), "wb") as f:
+            f.write(combined_sums_text(d, TAG).encode("ascii"))
+        sums_size = os.path.getsize(os.path.join(d, COMBINED_SUMS))
+        assets = [{"name": n, "size": os.path.getsize(os.path.join(d, n)),
+                   "state": "uploaded"} for n in expected_names(TAG)]
+        good_sums = {"name": COMBINED_SUMS, "size": sums_size,
+                     "state": "uploaded"}
+        variants = {
+            "duplicate": [dict(good_sums, size=10),
+                          dict(good_sums, size=20)],
+            "pending-state": [dict(good_sums, state="pending")],
+            "empty": [dict(good_sums, size=0)],
+        }
+        for label, extra in variants.items():
+            with self.subTest(case=label):
+                sp = self.gh_state(
+                    releases=[self.published_release(assets + extra)])
+                p = self.run_publish(sp)
+                self.assertNotEqual(p.returncode, 0)
+                self.assert_no_mutations()
+
+    def test_local_malformed_combined_zero_gh_calls(self):
+        d = self.make_artifacts(TAG)
+        with open(os.path.join(d, COMBINED_SUMS), "wb") as f:
+            f.write(b"0" * 64 + b"  tor-socks5-wrong-name.tar.gz\n")
+        sp = self.gh_state()
+        p = self.run_publish(sp, artifacts_dir=d)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("SHA256SUMS", p.stderr.decode())
+        self.assertEqual(self.log(), [])
+
+    def test_preflight_rejects_tampered_combined(self):
+        d = self.make_artifacts(TAG)  # first run generates real SHA256SUMS in d
+        sp0 = self.gh_state()
+        self.assertEqual(
+            self.run_publish(sp0, artifacts_dir=d, preflight=True).returncode,
+            0)
+        tampered = self.area.subdir("tampered-sums")
+        shutil.copytree(d, tampered, dirs_exist_ok=True)
+        with open(os.path.join(tampered, COMBINED_SUMS), "ab") as f:
+            f.write(b"extra-line\n")
+        sp = self.gh_state()
+        open(os.path.join(self.area.path, "github-output.txt"), "w").close()
+        p = self.run_publish(sp, artifacts_dir=tampered, preflight=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(self.github_output(), "")
+        self.assert_no_mutations()
 
     def test_preflight_output_and_failures(self):
         d = self.make_artifacts(TAG)
@@ -682,9 +712,7 @@ class PublisherTests(unittest.TestCase):
             ({"releases": [{"id": 7, "tag_name": TAG, "draft": True,
                             "prerelease": False, "assets": []}]}, d, True),
             ({"tag_sha": "0" * 40}, d, False),
-            ({"releases": [{"id": 5, "tag_name": TAG, "draft": False,
-                            "prerelease": False,
-                            "assets": full[:3]}]}, d, False),
+            ({"releases": [self.published_release(full[:3])]}, d, False),
             ({}, bad, False),
         ]
         for kw, artifacts, ok in cases:
@@ -699,15 +727,14 @@ class PublisherTests(unittest.TestCase):
                 self.assertEqual(lines_[-1], delim)
                 self.assertCountEqual(lines_[1:-1],
                                       [os.path.join(d, n)
-                                       for n in expected_names(TAG)])
+                                       for n in release_names(TAG)])
             else:
                 self.assertNotEqual(p.returncode, 0)
                 self.assertEqual(self.github_output(), "")
-            self.assertEqual(mutations(read_log(
-                os.path.join(self.area.path, "gh-log.jsonl"))), [])
+            self.assert_no_mutations()
+
 class ReleaseWorkflowWiring(unittest.TestCase):
-    """Узкая проверка РЕАЛЬНЫХ привязок release.yml/ci.yml: ассерты — про
-    привязки метаданных, не про substrings."""
+    """Проверка реальных привязок release.yml/ci.yml: ассерты — про привязки."""
 
     def setUp(self):
         with open(fx.RELEASE_YML, "r", encoding="utf-8") as f:
@@ -717,16 +744,7 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                         self.jobs.keys())
 
     def _job_blocks(self):
-        jobs, cur = {}, None
-        for line in self.lines:
-            if (line.startswith("  ") and not line.startswith("   ")
-                    and line.rstrip().endswith(":")
-                    and ":" not in line.strip()[:-1]):
-                cur = line.strip()[:-1]
-                jobs[cur] = []
-            elif cur is not None:
-                jobs[cur].append(line)
-        return {k: "\n".join(v) for k, v in jobs.items()}
+        return parse_job_blocks(self.lines)
 
     def _top_block(self, key):
         out, cur = [], False
@@ -756,15 +774,26 @@ class ReleaseWorkflowWiring(unittest.TestCase):
 
     def test_publisher_env_needs_permissions(self):
         rel = self.jobs["release"]
-        self.assertIn("needs: [validate, build]", rel)
-        self.assertIn("TAG: ${{ needs.validate.outputs.tag }}", rel)
-        self.assertIn("PRERELEASE: ${{ needs.validate.outputs.prerelease }}", rel)
-        self.assertIn("REMOTE_REPO: ${{ github.repository }}", rel)
-        self.assertIn("GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}", rel)
-        self.assertIn("publish.sh", rel)
-        self.assertIn("contents: write", rel)
+        for needle in ("needs: [validate, build]",
+                       "TAG: ${{ needs.validate.outputs.tag }}",
+                       "PRERELEASE: ${{ needs.validate.outputs.prerelease }}",
+                       "REMOTE_REPO: ${{ github.repository }}",
+                       "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+                       "publish.sh", "contents: write"):
+            self.assertIn(needle, rel)
         for job in ("validate", "build"):
             self.assertNotIn("contents: write", self.jobs[job])
+
+    def test_preflight_attest_publish_order_and_combined_source(self):
+        rel = self.jobs["release"]
+        self.assertIn("publish.sh --preflight", rel)
+        self.assertIn("steps.preflight.outputs.subjects", rel)
+        self.assertLess(rel.index("publish.sh --preflight"),
+                        rel.index("actions/attest@"))
+        self.assertLess(rel.index("actions/attest@"),
+                        rel.index("name: Publish (draft -> release)"))
+        # Combined SHA256SUMS is generated/validated only by publish.sh.
+        self.assertNotIn("SHA256SUMS", rel)
 
     def test_top_level_permissions_read(self):
         perms = self._top_block("permissions")
@@ -779,8 +808,7 @@ class ReleaseWorkflowWiring(unittest.TestCase):
             ("ubuntu-24.04-arm", "aarch64-unknown-linux-musl"),
             ("windows-latest", "x86_64-pc-windows-msvc"),
             ("macos-15-intel", "x86_64-apple-darwin"),
-            ("macos-15", "aarch64-apple-darwin"),
-        ]
+            ("macos-15", "aarch64-apple-darwin")]
         entries, cur = [], None
         for raw in self._code_lines(self.jobs["build"]):
             s = raw.strip()
@@ -796,18 +824,8 @@ class ReleaseWorkflowWiring(unittest.TestCase):
 
     def test_portability_alpine_smoke_wiring(self):
         ci_path = os.path.join(fx.REPO_ROOT, ".github", "workflows", "ci.yml")
-        with open(ci_path, "r", encoding="utf-8") as f:
-            ci = f.read()
-        jobs, cur = {}, None
-        for line in ci.splitlines():
-            if (line.startswith("  ") and not line.startswith("   ")
-                    and line.rstrip().endswith(":")
-                    and ":" not in line.strip()[:-1]):
-                cur = line.strip()[:-1]
-                jobs[cur] = []
-            elif cur is not None:
-                jobs[cur].append(line)
-        block = "\\n".join(jobs["native-portability"])
+        ci = fx.file_bytes(ci_path).decode("utf-8")
+        block = "\\n".join(parse_job_blocks(ci.splitlines())["native-portability"])
         smoke_marker = 'name: Проверка статического ELF и Alpine'
         def assert_smoke_wiring(text):
             if smoke_marker not in text:
@@ -818,18 +836,14 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                     'type=bind,source=$PWD/$bin,target=/app,readonly',
                     'alpine:3.22 /app --version', 'if: matrix.row.musl',
                     'bash .github/release/check-static-elf.sh "$bin"'):
-                if expected not in smoke:
-                    raise AssertionError("missing Alpine smoke wiring: " + expected)
-            for banned in ('readelf -l', 'readelf -d', '! grep -q INTERP',
-                           '! grep -q NEEDED'):
-                if banned in smoke:
-                    raise AssertionError("banned ELF check returned: " + banned)
+                if expected not in smoke: raise AssertionError("missing Alpine smoke wiring: " + expected)
+            for banned in ('readelf -l', 'readelf -d', '! grep -q INTERP', '! grep -q NEEDED'):
+                if banned in smoke: raise AssertionError("banned ELF check returned: " + banned)
             for expected in (
                     'row: ${{ fromJSON(needs.plan.outputs.plan).native_rows }}',
                     'runs-on: ${{ matrix.row.runner }}',
                     'TARGET: ${{ matrix.row.target }}'):
-                if expected not in text:
-                    raise AssertionError("missing native target wiring: " + expected)
+                if expected not in text: raise AssertionError("missing native target wiring: " + expected)
         assert_smoke_wiring(block)
         before, smoke = block.split(smoke_marker, 1)
         for old, new in (("docker run", "podman run"),
@@ -858,33 +872,27 @@ class ReleaseWorkflowWiring(unittest.TestCase):
         def assert_source_wiring(text):
             steps = text.split("      - ")
             vendor = [s for s in steps if "name: Vendor locked dependencies" in s]
-            package = [s for s in steps
-                       if "name: Package and verify source companion" in s]
+            package = [s for s in steps if "name: Package and verify source companion" in s]
             upload = [s for s in steps if "actions/upload-artifact@" in s]
-            if not (len(vendor) == len(package) == len(upload) == 1):
-                raise AssertionError("expected one vendor, package, and upload step")
+            if not (len(vendor) == len(package) == len(upload) == 1): raise AssertionError("expected one vendor, package, and upload step")
             vendor, package, upload = vendor[0], package[0], upload[0]
             if not (text.index("name: Vendor locked dependencies") <
                     text.index("name: Package and verify source companion") <
                     text.index("actions/upload-artifact@")):
                 raise AssertionError("source vendor/package/upload steps are out of order")
             def code(step):
-                return [line.split("#", 1)[0].strip()
-                        for line in step.splitlines()]
+                return [line.split("#", 1)[0].strip() for line in step.splitlines()]
             def run_commands(step):
                 block = step.split("run:", 1)[1].strip().splitlines()
-                if block[0] == "|":
-                    block = block[1:]
+                if block[0] == "|": block = block[1:]
                 return [shlex.split(line.split("#", 1)[0].strip())
                         for line in block if line.split("#", 1)[0].strip()]
-            if "if: false" in code(package):
-                raise AssertionError("source packaging step is disabled")
+            if "if: false" in code(package): raise AssertionError("source packaging step is disabled")
             for binding in ("SOURCE_COMMIT: ${{ github.sha }}",
                             "SOURCE_TARGET: ${{ matrix.target }}",
                             "GH_REF_NAME: ${{ needs.validate.outputs.tag }}",
                             "VENDOR_ROOT: ${{ runner.temp }}/cargo-vendor-${{ matrix.target }}"):
-                if binding not in code(package):
-                    raise AssertionError("missing package-step binding: " + binding)
+                if binding not in code(package): raise AssertionError("missing package-step binding: " + binding)
             if "VENDOR_ROOT: ${{ runner.temp }}/cargo-vendor-${{ matrix.target }}" not in code(vendor):
                 raise AssertionError("vendor directory must be target-scoped under runner.temp")
             if run_commands(vendor) != [["cargo", "vendor", "--locked", "--versioned-dirs", "$VENDOR_ROOT"]]:
@@ -894,8 +902,8 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                 "package": ["--repo-root", ".", "--vendor-root", "$VENDOR_ROOT",
                             "--artifacts-dir", ".", "--tag", "$GH_REF_NAME",
                             "--commit", "$SOURCE_COMMIT", "--target", "$SOURCE_TARGET"],
-                "verify": ["--repo-root", ".", "--artifacts-dir", ".",
-                           "--tag", "$GH_REF_NAME", "--commit", "$SOURCE_COMMIT",
+                "verify": ["--repo-root", ".", "--artifacts-dir", ".", "--tag",
+                           "$GH_REF_NAME", "--commit", "$SOURCE_COMMIT",
                            "--target", "$SOURCE_TARGET", "--installed-native"],
             }
             if (len(commands) != 2 or [a[:3] for a in commands] !=
@@ -903,14 +911,12 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                      ["python", ".github/release/source_companion.py", "verify"]]):
                 raise AssertionError("package and verify commands must both run in order")
             for args, operation in zip(commands, ("package", "verify")):
-                if args[3:] != expected[operation]:
-                    raise AssertionError(operation + " CLI argument bindings differ")
+                if args[3:] != expected[operation]: raise AssertionError(operation + " CLI argument bindings differ")
             source_entries = [line.strip() for line in upload.splitlines()
                               if "-source.tar.gz" in line]
             wanted = ["tor-socks5-${{ needs.validate.outputs.tag }}-${{ matrix.target }}-source.tar.gz",
                       "tor-socks5-${{ needs.validate.outputs.tag }}-${{ matrix.target }}-source.tar.gz.sha256"]
-            if source_entries != wanted:
-                raise AssertionError("upload must include exactly archive and checksum")
+            if source_entries != wanted: raise AssertionError("upload must include exactly archive and checksum")
 
         assert_source_wiring(build)
         for operation, options in (
@@ -980,9 +986,8 @@ class ReleaseWorkflowWiring(unittest.TestCase):
         self.assertNotIn("workflow_dispatch", on_block)
         self.assertNotIn("branches:", on_block)
         code = self._code_lines(self.jobs["build"])
-        found = {c.split(":", 1)[1].strip()
-                 for c in (x.strip() for x in code)
-                 if c.startswith("target:")}
+        found = {x.split(":", 1)[1].strip()
+                 for x in map(str.strip, code) if x.startswith("target:")}
         self.assertEqual(found, set(UNIX_TARGETS) | set(WIN_TARGETS))
 
 

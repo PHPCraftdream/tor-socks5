@@ -7,14 +7,14 @@
 # Аргументы: без аргументов (обычный режим публикации) или ровно один аргумент
 # `--preflight`. Любой другой аргумент — ошибка exit 1 (без gh-вызовов).
 #
-# Режим --preflight (только чтение): выполняет все проверки обычного режима,
-# которые не мутируют — шаг 0 (validate-tag.sh + сверка PRERELEASE), шаг 1
-# (комплект/симлинки/пустые файлы, побайтная сверка .sha256, source-companion
-# verify), шаг 2 (read-only gh: состояние релиза) и шаг 2.5 (tag identity:
+# Режим --preflight (read-only на remote): выполняет все проверки обычного
+# режима до любых gh-мутаций — шаг 0 (validate-tag.sh + сверка PRERELEASE), шаг 1
+# (комплект/симлинки/пустые файлы, побайтная сверка .sha256, генерация/сверка
+# SHA256SUMS локально в ARTIFACTS_DIR, source-companion verify), шаг 2 (read-only gh: состояние релиза) и шаг 2.5 (tag identity:
 # refs/tags/$TAG == SOURCE_COMMIT). Затем exit 0 ДО любых мутаций:
 #   - absent|draft → в $GITHUB_OUTPUT пишется multiline-блок `subjects<<EOF`
-#     с точными путями всех 28 валидированных файлов (по одному на строку,
-#     без glob) для actions/attest subject-path;
+#     с точными путями всех 29 валидированных файлов (28 ассетов + объединённый
+#     SHA256SUMS, по одному на строку, без glob) для actions/attest subject-path;
 #   - published → вывода нет (outputs.subjects пуст — workflow пропускает
 #     attestation), скрипт продолжает работу и завершается обычным no-op
 #     (проверка полноты/класса ассетов).
@@ -23,8 +23,12 @@
 #   TAG           — имя тега (vX.Y.Z или vX.Y.Z-prerelease); повторно валидируется
 #                   через .github/release/validate-tag.sh, класс сверяется с PRERELEASE;
 #   PRERELEASE    — true|false (из validate-tag.sh);
-#   ARTIFACTS_DIR — directory containing exactly 28 files: 7 archives, 7 source companions,
-#                   and 14 checksum files; all entries are non-empty regular files, not symlinks;
+#   ARTIFACTS_DIR — directory containing the 28 release files (7 archives,
+#                   7 source companions, 14 checksum files); all entries are
+#                   non-empty regular files, not symlinks. The combined
+#                   SHA256SUMS may already exist here (then it is byte-checked,
+#                   never silently ignored); otherwise publish.sh generates it
+#                   deterministically, giving 29 local/upload/attested files.
 #   GH_TOKEN      — GitHub token (set by workflow; never printed);
 #   SOURCE_COMMIT — full checkout object ID bound to the source companions;
 #   REMOTE_REPO   — "owner/name" (github.repository in workflow); never printed.
@@ -35,6 +39,10 @@
 # recalculate archive sha256 (check sha256sum status separately, not in a pipeline),
 # then cmp <(printf '<hash>  <name>\n') for tar.gz and <(printf '<hash> *<name>')
 # without LF for zip. Bad hex/CRLF/second line/hash mismatch fails WITHOUT gh calls.
+# After the per-archive checks the combined SHA256SUMS is generated (or, if
+# already present, byte-validated): a deterministic manifest of all 14 binary
+# and source archives (sorted, LC_ALL=C), normal '<hash>  <name>' + LF format,
+# sidecars themselves are NOT listed.
 # Source verification regenerates Cargo vendor data and may access the registry.
 # Step 2 (read-only gh): query "repos/$REMOTE_REPO/releases" with gh api and
 # jq for the exact tag => absent | draft | published. API/network failure is
@@ -48,9 +56,14 @@
 # again immediately before the publication PATCH.
 # Step 3 (mutations): a complete published release (one asset per name, size>0,
 # state=uploaded) of the matching class is a no-op, exit 0 without a success
-# message; any mismatch fails without mutations. Draft/absent requires a fresh
-# typed GET before upload, then uploads all 28 files, validates state/assets/sizes,
-# PATCHes publication, and validates typed readback/assets/sizes. The local size
+# message; any mismatch fails without mutations. Already-published LEGACY
+# releases with exactly the 28 pre-SHA256SUMS assets stay a no-op: absence of
+# the combined SHA256SUMS asset is the ONLY tolerated deviation there; if a
+# SHA256SUMS asset is present it must itself be a valid single asset (a
+# malformed/present combined file is never ignored). Draft/absent requires a
+# fresh typed GET before upload, then uploads all 29 files (28 + SHA256SUMS),
+# validates state/assets/sizes, PATCHes publication, and validates typed
+# readback/assets/sizes. The local size
 # manifest is calculated before the first gh call; published sizes are not
 # compared with local rebuilds. Validate release ID before URL mutations and fail
 # on duplicate matching releases.
@@ -119,18 +132,21 @@ for f in $expected_files; do
 done
 
 # Every directory entry (dotglob: including hidden files, dangling symlinks, directories)
-# must be one of the 28 expected names. Do not remove extras — fail instead.
+# must be one of the 28 expected names, or the combined SHA256SUMS (whose content
+# is byte-validated below — a malformed one present here is never ignored).
+# Do not remove extras — fail instead.
 actual_count=0
 for p in "$ARTIFACTS_DIR"/*; do
   actual_count=$((actual_count + 1))
   b="${p##*/}"
-  in_expected "$b" || fail "посторонняя запись в каталоге артефактов: $b"
+  if ! in_expected "$b" && [ "$b" != "SHA256SUMS" ]; then
+    fail "посторонняя запись в каталоге артефактов: $b"
+  fi
   [ -e "$p" ] || fail "запись является dangling symlink: $b"
   [ -L "$p" ] && fail "запись является symlink: $b"
   [ -f "$p" ] || fail "запись не обычный файл: $b"
   [ -s "$p" ] || fail "файл пуст: $b"
 done
-[ "$actual_count" -eq "$expected_count" ] || fail "ожидалось $expected_count файлов, найдено $actual_count"
 
 # Побайтная сверка .sha256: пересчёт sha256 (статус НЕ маскируем pipeline'ом),
 # затем точное сравнение ожидаемой строки через cmp с process substitution.
@@ -162,6 +178,32 @@ for f in $expected_files; do
   esac
 done
 echo "Шаг 1: комплект из $expected_count файлов и контрольные суммы в порядке."
+
+# === Combined SHA256SUMS: deterministic digest manifest of all 14 archives ===
+# All 14 archives (7 binaries + 7 source companions), sorted LC_ALL=C, in the
+# normal '<hash>  <name>' + LF sha256sum text format. The 14 .sha256 sidecars
+# are NOT listed. Hashes are computed directly here; every sidecar was just
+# verified byte-for-byte against the same recomputation, so 'from sidecars'
+# and 'computed' agree by construction.
+sums_archives="$(printf '%s\n' $expected_files | grep -v '\.sha256$' | LC_ALL=C sort)"
+[ -n "$sums_archives" ] || fail "пустой список архивов для SHA256SUMS"
+[ "$(printf '%s\n' "$sums_archives" | grep -c .)" -eq 14 ] \
+  || fail "ожидалось ровно 14 архивов для SHA256SUMS"
+sums_expected="$(cd "$ARTIFACTS_DIR" && sha256sum $sums_archives)" \
+  || fail "не удалось вычислить совмещённый SHA256SUMS"
+if [ -e "$ARTIFACTS_DIR/SHA256SUMS" ]; then
+  cmp -s <(printf '%s\n' "$sums_expected") "$ARTIFACTS_DIR/SHA256SUMS" \
+    || fail "существующий SHA256SUMS не совпадает с вычисленным содержимым — некорректный совмещённый файл не может быть проигнорирован"
+else
+  printf '%s\n' "$sums_expected" > "$ARTIFACTS_DIR/SHA256SUMS"
+  actual_count=$((actual_count + 1))
+fi
+expected_files="$expected_files SHA256SUMS"
+expected_count=$((expected_count + 1))
+[ "$actual_count" -eq "$expected_count" ] \
+  || fail "ожидалось $expected_count файлов (28 ассетов + SHA256SUMS), найдено $actual_count"
+echo "Шаг 1.5: SHA256SUMS (14 архивов, LF, два пробела) сгенерирован/проверен."
+
 # === Local file checks and Cargo source verification (before gh release operations) ===
 # Source companion verification independently regenerates Cargo vendor data;
 # Cargo may access the registry before any gh release operation.
@@ -170,8 +212,9 @@ python3 "$script_dir/source_companion.py" verify \
   --commit "${SOURCE_COMMIT:-}" \
   || fail "source companions are missing, incomplete, or not bound to this release checkout"
 
-# Before the FIRST gh call, build a size manifest for ALL 28 local files,
-# including .sha256, so network steps do not depend on local stat.
+# Before the FIRST gh call, build a size manifest for ALL 29 local files
+# (28 assets, including every .sha256, plus SHA256SUMS), so network steps do
+# not depend on local stat.
 sizes_json='{}'
 for f in $expected_files; do
   p="$ARTIFACTS_DIR/$f"
@@ -181,8 +224,11 @@ done
 
 shopt -u dotglob nullglob
 
-# Asset names for jq, one per line; the complete set includes binaries,
-# source companions, and all checksum files.
+# Asset names for jq, one per line.
+# core_names_json: the 28 legacy assets every published release must still
+# have (used for the published no-op check). names_json: the full 29-name
+# upload/readback/attestation set including the combined SHA256SUMS.
+core_names_json="$(printf '%s\n' $expected_files | grep -v -x 'SHA256SUMS' | jq -Rn '[inputs]')"
 names_json="$(printf '%s\n' $expected_files | jq -Rn '[inputs]')"
 
 # === Step 2: read-only — remote release state (through gh only) ===
@@ -260,8 +306,8 @@ fi
 # and .state == "uploaded". Argument: report (JSON release, stdin).
 # Output: list of "bad" names (empty string means everything is valid).
 check_assets() {
-  local report="$1"
-  printf '%s' "$report" | jq -r --argjson names "$names_json" '
+  local report="$1" asset_names="$2"
+  printf '%s' "$report" | jq -r --argjson names "$asset_names" '
     [.assets[]?] as $assets
     | [ $names[] as $n
         | ([$assets[] | select(.name == $n)]) as $m
@@ -278,8 +324,8 @@ check_assets() {
 # For a DRAFT after upload, each asset's API size must match the local file
 # size in bytes (not used for published releases because rebuilds are
 # nondeterministic).
-# Arguments: report (JSON release, stdin) and sizes_json (manifest of all 28
-# files, including .sha256).
+# Arguments: report (JSON release, stdin) and sizes_json (manifest of all 29
+# files, including .sha256 and SHA256SUMS).
 check_asset_sizes() {
   local report="$1" sizes_json="$2"
   printf '%s' "$report" | jq -r --argjson sizes "$sizes_json" '
@@ -291,7 +337,7 @@ check_asset_sizes() {
   ' || fail "не удалось сверить размеры ассетов (jq)"
 }
 
-# === Step 3: draft branch — upload the 28 assets and publish ===
+# === Step 3: draft branch — upload the 29 assets (28 + SHA256SUMS) and publish ===
 
 # Узкая проверка state релиза перед мутацией/после неё (НЕ атомарная защита
 # от любых внешних гонок). Аргументы: report (stdin) и ожидаемый числовой id.
@@ -333,7 +379,7 @@ upload_and_publish() {
     .id == $id and .tag_name == $tag and (.draft | type) == "boolean" and .draft == true
     and (.prerelease | type) == "boolean"
   ' >/dev/null || fail "после загрузки релиз не является draft с ожидаемым id/tag"
-  bad="$(check_assets "$report")"
+  bad="$(check_assets "$report" "$names_json")"
   [ -z "$bad" ] || fail "проверка ассетов не пройдена: $bad (релиз остался в draft, latest не изменён)"
   bad="$(check_asset_sizes "$report" "$sizes_json")"
   [ -z "$bad" ] || fail "сверка размеров ассетов не пройдена: $bad (релиз остался в draft, latest не изменён)"
@@ -358,7 +404,7 @@ upload_and_publish() {
     || fail "не удалось перечитать релиз после PATCH"
   # Typed-сравнение через jq (не shell-текст): id/tag/draft=false/prerelease.
   verify_release_obj "$report" "$release_id"
-  bad="$(check_assets "$report")"
+  bad="$(check_assets "$report" "$names_json")"
   [ -z "$bad" ] || fail "readback: проверка ассетов не пройдена: $bad"
   bad="$(check_asset_sizes "$report" "$sizes_json")"
   [ -z "$bad" ] || fail "readback: сверка размеров ассетов не пройдена: $bad"
@@ -369,12 +415,26 @@ case "$state" in
     info="$(printf '%s' "$releases_json" | jq -c --arg tag "$TAG" '
       (if (type == "array") and ((.[0]? // null | type) == "array") then flatten else . end)
       | map(select(.tag_name == $tag))[0]')"
-    # For a 7-target manifest, require the complete set of binaries,
+    # For the 7-target manifest, require the complete set of binaries,
     # source companions, and checksums.
     # Старые 4-target релизы неотличимы от частичной загрузки нового комплекта;
     # безопаснее отказать, чем принимать их по числу или составу ассетов.
-    bad="$(check_assets "$info")"
+    bad="$(check_assets "$info" "$core_names_json")"
     [ -z "$bad" ] || fail "релиз $TAG уже PUBLISHED, но ассеты неполны/невалидны: $bad; перезапись/удаление запрещены — исправьте вручную"
+    # Already-published LEGACY releases (28 assets, no combined SHA256SUMS)
+    # remain a no-op — absence of SHA256SUMS is the only tolerated deviation.
+    # If a SHA256SUMS asset IS present, it must be a single valid asset; a
+    # malformed present combined file cannot be ignored.
+    combined_count="$(printf '%s' "$info" | jq '[.assets[]? | select(.name == "SHA256SUMS")] | length')" \
+      || fail "не удалось проверить наличие ассета SHA256SUMS (jq)"
+    case "$combined_count" in
+      0) : ;;
+      1)
+        bad="$(check_assets "$info" "$names_json")"
+        [ -z "$bad" ] || fail "релиз $TAG уже PUBLISHED и содержит некорректный ассет SHA256SUMS: $bad — исправьте вручную"
+        ;;
+      *) fail "ассет SHA256SUMS встречается $combined_count раз в опубликованном релизе $TAG — неоднозначно, мутации запрещены" ;;
+    esac
     is_pre="$(printf '%s' "$info" | jq -r '.prerelease | tostring')" || fail "jq: prerelease"
     [ "$is_pre" = "$PRERELEASE" ] || fail "класс prerelease релиза ($is_pre) не совпадает с тегом ($PRERELEASE) — мутации запрещены"
     # Размеры при published намеренно НЕ сверяем с локальным rebuild (недетерминизм).
