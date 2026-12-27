@@ -1,3 +1,4 @@
+// Modified locally for tor-socks5; see vendor/PROVENANCE.md.
 //! Connect to relays via a proxy.
 //!
 //! This code is here for two reasons:
@@ -83,10 +84,6 @@ pub(crate) async fn connect_via_proxy<R: NetStreamProvider + Send + Sync>(
     protocol: &Protocol,
     target: &PtTargetAddr,
 ) -> Result<R::Stream, ProxyError> {
-    trace!(
-        "Launching a proxied connection to {} via proxy at {} using {:?}",
-        target, proxy, protocol
-    );
     // We don't (yet) use any custom options on the socket.
     let connect_options = Default::default();
     let stream = runtime
@@ -138,11 +135,17 @@ async fn do_socks_handshake<R: NetStreamProvider + Send + Sync>(
     let mut handshake = SocksClientHandshake::new(request);
 
     let mut buf = tor_socksproto::Buffer::new();
+    let mut require_password =
+        *version == SocksVersion::V5 && matches!(auth, SocksAuth::Username(..));
     let reply = loop {
         use tor_socksproto::NextStep as NS;
         match handshake.step(&mut buf).map_err(ProxyError::SocksProto)? {
             NS::Send(send) => {
-                stream.write_all(&send).await?;
+                if require_password {
+                    stream.write_all(&[5, 1, 2]).await?;
+                } else {
+                    stream.write_all(&send).await?;
+                }
                 stream.flush().await?;
             }
             NS::Finished(fin) => {
@@ -151,6 +154,17 @@ async fn do_socks_handshake<R: NetStreamProvider + Send + Sync>(
                     .map_err(ProxyError::SocksProto)?;
             }
             NS::Recv(mut recv) => {
+                if require_password {
+                    let response = &mut recv.buf()[..2];
+                    stream.read_exact(response).await?;
+                    if response != [5, 2] {
+                        return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+                            .into());
+                    }
+                    recv.note_received(2).map_err(ProxyError::SocksProto)?;
+                    require_password = false;
+                    continue;
+                }
                 let n = stream.read(recv.buf()).await?;
                 recv.note_received(n).map_err(ProxyError::SocksProto)?;
             }

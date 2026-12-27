@@ -4400,7 +4400,11 @@ name = "pt-helper"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "arti-wrapper",
+ "ptrs-gesher-bridge-line",
  "ptrs-gesher-lyrebird",
+ "rustls",
+ "tempfile",
  "tokio",
 ]
 

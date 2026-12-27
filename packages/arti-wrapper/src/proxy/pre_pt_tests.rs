@@ -117,7 +117,11 @@ async fn refusing_exchange(mut peer: tokio::net::TcpStream, target: std::net::So
     assert_eq!(greeting[0], 5, "не SOCKS5 приветствие");
     let mut methods = vec![0; greeting[1] as usize];
     peer.read_exact(&mut methods).await.unwrap();
-    assert!(methods.contains(&2), "SOCKS должен предложить пароль");
+    assert_eq!(
+        methods,
+        vec![2u8],
+        "SOCKS должен предложить только парольный метод"
+    );
     peer.write_all(&[5, 2]).await.unwrap();
     let mut auth = [0u8; 2];
     peer.read_exact(&mut auth).await.unwrap();
@@ -362,4 +366,63 @@ async fn no_bridge_direct_warm_fails_when_pre_proxy_port_is_closed() {
         ),
         "в очереди обнаружено прямое подключение warm после завершения"
     );
+}
+
+#[tokio::test]
+async fn bootstrap_fails_closed_when_pre_proxy_selects_anonymous_method() {
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
+
+    ensure_crypto_provider();
+    let state = tempfile::tempdir().unwrap();
+    let trap = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = trap.local_addr().unwrap();
+    let trap_bridge: BridgeLine = format!("{} 3333333333333333333333333333333333333333", target)
+        .parse()
+        .unwrap();
+    let pre = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings = Settings {
+        state_dir: Some(state.path().to_path_buf()),
+        bridges: vec![trap_bridge],
+        disable_preemptive_circuits: true,
+        pre_endpoint: Some(Socks5PreEndpoint::new(
+            pre.local_addr().unwrap(),
+            Some(("warm-user".to_owned(), "warm-secret".to_owned())),
+        )),
+        ..Default::default()
+    };
+    let tunnel = TorTunnel::create_unbootstrapped_with(settings).unwrap();
+
+    timeout(Duration::from_secs(20), async {
+        tokio::select! {
+            _ = tunnel.wait_bootstrapped() => panic!("bootstrap ended"),
+            _ = trap.accept() => panic!("direct"),
+            _ = async {
+                let (mut peer, _) = pre.accept().await.unwrap();
+                let mut greeting = [0u8; 3];
+                peer.read_exact(&mut greeting).await.unwrap();
+                assert_eq!(greeting, [5, 1, 2]);
+                peer.write_all(&[5, 0]).await.unwrap();
+                match peer.read(&mut [0u8; 1]).await {
+                    Ok(0) => (),
+                    Err(e) if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) => (),
+                    _ => panic!("expected close without CONNECT"),
+                }
+            } => {}
+        }
+    })
+    .await
+    .unwrap();
+
+    let waker = futures::task::noop_waker();
+    assert!(matches!(
+        trap.poll_accept(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
 }

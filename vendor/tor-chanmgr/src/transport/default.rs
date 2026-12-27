@@ -1,3 +1,4 @@
+// Modified locally for tor-socks5; see vendor/PROVENANCE.md.
 //! Implement the default transport, which opens TCP connections using a
 //! happy-eyeballs style parallel algorithm.
 

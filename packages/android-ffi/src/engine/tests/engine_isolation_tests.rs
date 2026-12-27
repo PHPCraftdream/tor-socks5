@@ -1,4 +1,5 @@
-//! Cross-process engine-slot isolation regression.
+//! Cross-process engine-slot isolation regression, driven through the real
+//! watchdog (`watchdog::run`) in every child process.
 
 use std::process::Command;
 use std::process::Stdio;
@@ -8,14 +9,19 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
-/// Child role spec: `state|ready|release|user|pass|pct`. Credentials and
-/// paths are never logged; on failure only the child's test output is dumped.
+/// Child role spec: `state|ready|notify|stop|reset|user|pass|pct`. Credentials
+/// and paths are never logged; on failure only the child's output is dumped.
 const CHILD_ENV: &str = "ENGINE_ISOLATION_CHILD_SPEC";
 
-const READY_WAIT: Duration = Duration::from_secs(120);
-const EXIT_WAIT: Duration = Duration::from_secs(90);
-/// Bounded observation window for the auth+CONNECT through the fake proxy.
+const READY_WAIT: Duration = Duration::from_secs(90);
+const EXIT_WAIT: Duration = Duration::from_secs(60);
+/// Bounded window for the first auth+CONNECT through the fake proxy.
 const OBSERVE_WAIT: Duration = Duration::from_secs(60);
+/// Bounded windows for the reset and the post-stop fresh exchange.
+const RESET_WAIT: Duration = Duration::from_secs(30);
+const WARM_WAIT: Duration = Duration::from_secs(30);
+/// Marker-poll cadence in the child.
+const POLL: Duration = Duration::from_millis(10);
 
 /// Kills the child on drop so a failing assertion cannot leak a process.
 struct ChildGuard(std::process::Child);
@@ -51,7 +57,7 @@ fn wait_for_file(path: &std::path::Path, deadline: Duration) -> bool {
         if start.elapsed() > deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(POLL);
     }
     true
 }
@@ -65,15 +71,29 @@ fn wait_for_exit(child: &mut ChildGuard, deadline: Duration) -> Option<std::proc
         if start.elapsed() > deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(POLL);
     }
 }
 
-/// TS-ISO regression: two child engine processes must be mutually inert.
+fn touch(path: &std::path::Path) {
+    use std::io::Write;
+    std::fs::File::create(path)
+        .and_then(|mut f| f.write_all(b""))
+        .expect("write marker");
+}
+
+/// Single poll of the accept: `true` only while no connection is
+/// queued — i.e. nothing reached this trap directly.
+async fn nothing_connected(listener: &tokio::net::TcpListener) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(listener.poll_accept(cx).is_pending())).await
+}
+
+/// TS-ISO regression: two child engine processes, each running the real
+/// watchdog, must be mutually inert; killing A must not leave B with stale
+/// proxy state — B must still be able to drive a fresh authenticated
+/// exchange over its original route.
 #[test]
 fn killing_one_child_engine_leaves_the_other_alive() {
-    use std::io::Write;
-
     // `--exact` filters on the full module path; build it from this module's
     // own path so a future module rename cannot silently break the harness.
     let child_test = format!(
@@ -97,20 +117,28 @@ fn killing_one_child_engine_leaves_the_other_alive() {
     let role = |tag: &str, user: &str, pass: &str, pct: u8| {
         let state = base.join(tag);
         std::fs::create_dir_all(&state).expect("mkdir state dir");
-        let (ready, release) = (state.join("ready"), state.join("release"));
+        let markers: Vec<_> = ["ready", "notify", "stop", "reset"]
+            .iter()
+            .map(|m| state.join(m))
+            .collect();
+        let [ready, notify, stop, reset] = markers.try_into().expect("4 markers");
         let spec = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             state.display(),
             ready.display(),
-            release.display(),
+            notify.display(),
+            stop.display(),
+            reset.display(),
             user,
             pass,
             pct
         );
-        (ready, release, spec)
+        (ready, notify, stop, reset, spec)
     };
-    let (a_ready, _a_release, a_spec) = role("a", "child-a-user", "child-a-pass", 10);
-    let (b_ready, b_release, b_spec) = role("b", "child-b-user", "child-b-pass", 20);
+    let (a_ready, a_notify, _a_stop, a_reset, a_spec) =
+        role("a", "child-a-user", "child-a-pass", 10);
+    let (b_ready, _b_notify, b_stop, b_reset, b_spec) =
+        role("b", "child-b-user", "child-b-pass", 20);
 
     let spawn = |spec: &str| {
         Command::new(std::env::current_exe().unwrap())
@@ -135,27 +163,34 @@ fn killing_one_child_engine_leaves_the_other_alive() {
         child_output(&mut child_b)
     );
 
+    // Network change only for A: B must stay untouched.
+    touch(&a_notify);
+    assert!(
+        wait_for_file(&a_reset, RESET_WAIT),
+        "child A never observed its watchdog reset; output:\n{}",
+        child_output(&mut child_a)
+    );
+    assert!(
+        !b_reset.exists(),
+        "child B reset in response to child A's network change"
+    );
+
+    // Kill A and confirm it died abnormally; B must still be parked.
     child_a.0.kill().expect("kill child A");
     let a_status = wait_for_exit(&mut child_a, EXIT_WAIT).expect("child A did not die after kill");
     assert!(
         !a_status.success(),
         "killed child A must report an abnormal exit, got {a_status:?}"
     );
+    assert!(
+        child_b.0.try_wait().expect("poll child B").is_none(),
+        "child B died when child A was killed; output:\n{}",
+        child_output(&mut child_b)
+    );
 
-    // Recheck B after A has fully exited: it must still be parked.
-    let still_alive_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < still_alive_deadline {
-        assert!(
-            child_b.0.try_wait().expect("poll child B").is_none(),
-            "child B died when child A was killed; output:\n{}",
-            child_output(&mut child_b)
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
-    std::fs::File::create(&b_release)
-        .and_then(|mut f| f.write_all(b""))
-        .expect("write child B release marker");
+    // Stop (release) B: it must drive a FRESH authenticated exchange over
+    // its original route+credentials, not replay anything queued pre-stop.
+    touch(&b_stop);
     let b_status =
         wait_for_exit(&mut child_b, EXIT_WAIT).expect("child B never finished after release");
     assert!(
@@ -175,72 +210,61 @@ async fn isolation_child_helper_must_noop_without_env() {
     use arti_wrapper::Socks5PreEndpoint;
     use arti_wrapper::TorTunnel;
     use tokio::net::TcpListener;
-    use tokio::sync::mpsc;
+    use tokio::sync::watch;
 
     let Some(spec) = std::env::var(CHILD_ENV).ok() else {
         return;
     };
     let parts: Vec<String> = spec.split('|').map(str::to_owned).collect();
-    let [state, ready, release, user, pass, pct]: [String; 6] =
-        parts.try_into().expect("6-field spec");
+    let [state, ready, notify, stop, reset, user, pass, pct]: [String; 8] =
+        parts.try_into().expect("8-field spec");
     let pct: u8 = pct.parse().expect("status pct");
-    let (state, ready, release) = (
+    let (state, ready, notify, stop, reset) = (
         std::path::PathBuf::from(state),
         std::path::PathBuf::from(ready),
-        std::path::PathBuf::from(release),
+        std::path::PathBuf::from(notify),
+        std::path::PathBuf::from(stop),
+        std::path::PathBuf::from(reset),
     );
     let _ = std::fs::create_dir_all(&state);
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    // Ephemeral loopback ports: the authenticated fake SOCKS5 proxy (the
-    // tunnel's pre route) and the trap (the bridge target it relays to).
+    // Ephemeral loopback ports: the fake authenticated SOCKS5 proxy (the
+    // tunnel's pre route) and two trap listeners it never dials, so a
+    // pending accept proves nothing reached them directly.
     let socks = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind fake socks");
     let trap = TcpListener::bind("127.0.0.1:0").await.expect("bind trap");
+    let fresh_trap = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fresh trap");
     let socks_addr = socks.local_addr().expect("socks addr");
     let trap_addr = trap.local_addr().expect("trap addr");
+    let fresh_addr = fresh_trap.local_addr().expect("fresh trap addr");
+    let (exchanges_tx, mut exchanges_rx) = watch::channel(0u64);
+    let (fresh_tx, mut fresh_rx) = watch::channel(0u64);
 
-    let creds = (user, pass);
-    let trap_dials = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-    // Fired once: an authenticated exchange whose CONNECT named the exact
-    // trap address/port and was relayed there. Readiness is this fact.
-    let (observed_tx, mut observed_rx) = mpsc::channel::<()>(1);
-
-    let stop = tokio_util::sync::CancellationToken::new();
-    let stop_socks = stop.clone();
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (reset_tx, mut reset_rx) = watch::channel(0u64);
     let mut tasks = tokio::task::JoinSet::new();
 
-    let trap_accept = trap;
-    let dials = trap_dials.clone();
-    tasks.spawn(async move {
-        // Trap target: count every dial, then drop the stream so the relay
-        // (and any bootstrap attempt riding it) fails promptly.
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                accepted = trap_accept.accept() => {
-                    if let Ok((stream, _)) = accepted {
-                        dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        drop(stream);
-                    }
-                }
-            }
-        }
-    });
-    let (user_c, pass_c) = (creds.0.clone(), creds.1.clone());
+    // Clone before the task moves them; the socks loop gets its own watch
+    // receiver so the others keep theirs independent.
+    let (user_c, pass_c) = (user.clone(), pass.clone());
+    let mut stop_socks = stop_tx.subscribe();
     tasks.spawn(async move {
         loop {
             tokio::select! {
-                _ = stop_socks.cancelled() => break,
+                _ = stop_socks.changed() => break,
                 accepted = socks.accept() => {
                     let Ok((stream, _)) = accepted else { break };
                     let handler = serve_socks(
                         stream,
                         user_c.clone(),
                         pass_c.clone(),
-                        trap_addr,
-                        observed_tx.clone(),
+                        (trap_addr, exchanges_tx.clone()),
+                        (fresh_addr, fresh_tx.clone()),
                     );
                     tokio::spawn(async move {
                         // A hung client must not pin a handler forever.
@@ -256,52 +280,129 @@ async fn isolation_child_helper_must_noop_without_env() {
         .expect("trap bridge line parses");
     let settings = Settings {
         state_dir: Some(state.clone()),
-        pre_endpoint: Some(Socks5PreEndpoint::new(socks_addr, Some(creds))),
-        bridges: vec![bridge],
+        pre_endpoint: Some(Socks5PreEndpoint::new(
+            socks_addr,
+            Some((user.clone(), pass.clone())),
+        )),
+        bridges: vec![bridge.clone()],
         ..Default::default()
     };
     let tunnel = TorTunnel::create_unbootstrapped_with(settings)
         .expect("child tunnel construction is synchronous and does no I/O");
 
-    // Real process-local slots: this child's distinct status, the current
-    // tunnel slot, and the watchdog link primed with a network-change event.
+    // Real process-local slots, plus the real watchdog on the real link —
+    // exactly the wiring `engine_main` uses.
     super::set_final_status(super::EngineStatus::Starting(pct));
     super::set_current_tunnel(Some(tunnel.clone()));
     let watchdog_link = super::watchdog::register();
-    super::watchdog::notify(1);
+    tokio::spawn(super::watchdog::run(
+        tunnel.clone(),
+        stop_rx.clone(),
+        watchdog_link,
+        reset_tx,
+    ));
 
     // Drive the real bootstrap concurrently with the fake proxy; the trap
-    // guarantees it cannot complete, so cancelling the wait afterwards is
-    // safe (the tunnel is owned outside the future).
+    // guarantees it cannot complete but keeps retrying, so the tunnel stays
+    // owned outside this future and cancellation is unnecessary.
     let bootstrap_tunnel = tunnel.clone();
     let bootstrap = tokio::spawn(async move {
         let _ = bootstrap_tunnel.wait_bootstrapped().await;
     });
 
-    // Readiness: an authenticated CONNECT relayed all the way to the trap.
-    let observed = tokio::time::timeout(OBSERVE_WAIT, observed_rx.recv()).await;
-    bootstrap.abort();
-    let _ = bootstrap.await;
-    observed
-        .expect("observe window expired")
-        .expect("event channel closed");
+    // Readiness: one authenticated CONNECT observed by the fake proxy.
+    let observed = tokio::time::timeout(OBSERVE_WAIT, async {
+        loop {
+            if *exchanges_rx.borrow() >= 1 {
+                return;
+            }
+            if exchanges_rx.changed().await.is_err() {
+                panic!("exchange counter dropped");
+            }
+        }
+    })
+    .await;
+    assert!(observed.is_ok(), "observe window expired");
+    // Nothing may have reached either trap directly by readiness.
     assert!(
-        trap_dials.load(std::sync::atomic::Ordering::SeqCst) >= 1,
-        "the CONNECT must have reached the trap listener"
+        nothing_connected(&trap).await && nothing_connected(&fresh_trap).await,
+        "something connected to a trap directly before readiness"
     );
 
-    std::fs::File::create(&ready).expect("write ready marker");
+    touch(&ready);
 
-    // Park until the parent releases us — which only happens after the
-    // sibling was killed. A sibling's death must not wake, fail or disturb
-    // this process while parked, and our slots must be intact afterwards.
+    // Park until the parent signals us. Two signals, whichever comes first:
+    // `notify` (child A only) drives a network change through the running
+    // watchdog and requires the reset to be observed; `stop` (child B only)
+    // demands a fresh post-stop exchange. A signal the sibling received must
+    // never arrive here — the parent only ever writes our own marker.
     let parked = Instant::now();
-    while !release.exists() {
+    loop {
         assert!(
             parked.elapsed() < Duration::from_secs(120),
-            "child: no release marker arrived"
+            "child: no notify/stop marker arrived"
         );
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        if notify.exists() {
+            // Real in-process watchdog path: notify, then require the reset
+            // (`terminate_all_channels` + `reset_tx` bump) to be observed.
+            super::watchdog::notify(1);
+            let saw_reset = tokio::time::timeout(RESET_WAIT, async {
+                loop {
+                    if *reset_rx.borrow() >= 1 {
+                        return;
+                    }
+                    if reset_rx.changed().await.is_err() {
+                        panic!("reset counter dropped");
+                    }
+                }
+            })
+            .await;
+            assert!(saw_reset.is_ok(), "reset was not observed after notify");
+            touch(&reset);
+            // Child A: park until the parent kills us. A sibling's death must
+            // not wake, fail or disturb this process while parked, and the
+            // slots must stay intact up to that point.
+            while !stop.exists() {
+                assert!(
+                    parked.elapsed() < Duration::from_secs(120),
+                    "child A: no stop marker and no kill arrived"
+                );
+                tokio::time::sleep(POLL).await;
+            }
+            break;
+        }
+        if stop.exists() {
+            break;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+
+    if stop.exists() {
+        // Post-stop phase: a FRESH exchange with a NEW bridge identity and
+        // endpoint, so the fresh counter cannot be satisfied stale.
+        assert_eq!(*reset_rx.borrow(), 0, "no reset may have run in this child");
+        let fresh_bridge: super::BridgeLine =
+            format!("{fresh_addr} BBBB0000BBBB0000BBBB0000BBBB0000BBBB0000")
+                .parse()
+                .expect("fresh trap bridge line parses");
+        let warm = tokio::time::timeout(WARM_WAIT, tunnel.warm_bridge(&fresh_bridge)).await;
+        // The proxy refuses after verifying the CONNECT, so the warm result
+        // itself may be an error.
+        let _ = warm;
+        let fresh = tokio::time::timeout(WARM_WAIT, fresh_rx.wait_for(|count| *count >= 1)).await;
+        assert!(
+            matches!(fresh, Ok(Ok(_))),
+            "no fresh authenticated exchange after stop"
+        );
+        assert!(
+            nothing_connected(&trap).await && nothing_connected(&fresh_trap).await,
+            "something connected to a trap directly after stop"
+        );
+        assert_eq!(
+            *reset_rx.borrow(),
+            0,
+            "the sibling's lifecycle must not have caused a reset here"
+        );
     }
 
     assert_eq!(
@@ -311,16 +412,14 @@ async fn isolation_child_helper_must_noop_without_env() {
         super::EngineStatus::Starting(pct),
         "status slot must still hold this child's own distinct status"
     );
-    assert_eq!(
-        super::watchdog::take_pending(&watchdog_link),
-        super::watchdog::PENDING_NETWORK_CHANGED,
-        "the network-change event must still be pending in this child's link"
-    );
     assert!(
         super::watchdog::health().is_some(),
         "the watchdog link must still be registered"
     );
 
+    bootstrap.abort();
+    let _ = bootstrap.await;
+    stop_tx.send_modify(|value| *value = true);
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     super::set_current_tunnel(None);
@@ -329,16 +428,18 @@ async fn isolation_child_helper_must_noop_without_env() {
     let _ = std::fs::remove_dir_all(&state);
 }
 
-/// One authenticated SOCKS5 session. Signals `observed` only after a
-/// successful RFC 1929 auth AND a CONNECT naming exactly `trap_addr` (IPv4
-/// only) relayed to the trap listener. Wrong credentials or any other
-/// destination fail the exchange immediately.
+/// One authenticated SOCKS5 session. After a successful RFC 1929 auth AND a
+/// CONNECT naming exactly one of the two trap endpoints (IPv4 only), that
+/// endpoint's counter is incremented and the session is refused — the traps
+/// are never dialed by the proxy, so any connection they see came from
+/// somewhere else. Wrong credentials or any other destination fail
+/// immediately, uncounted.
 async fn serve_socks(
     mut stream: TcpStream,
     user: String,
     pass: String,
-    trap_addr: std::net::SocketAddr,
-    observed: tokio::sync::mpsc::Sender<()>,
+    (trap_addr, exchanges): (std::net::SocketAddr, tokio::sync::watch::Sender<u64>),
+    (fresh_addr, fresh): (std::net::SocketAddr, tokio::sync::watch::Sender<u64>),
 ) -> Option<()> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await.ok()?;
@@ -376,17 +477,20 @@ async fn serve_socks(
     }
     let mut rest = [0u8; 6];
     stream.read_exact(&mut rest).await.ok()?;
-    let std::net::IpAddr::V4(trap_ip) = trap_addr.ip() else {
-        return None;
-    };
-    if rest[0..4] != trap_ip.octets() || u16::from_be_bytes([rest[4], rest[5]]) != trap_addr.port()
-    {
+    let ip = std::net::Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
+    let requested = std::net::SocketAddr::new(
+        std::net::IpAddr::V4(ip),
+        u16::from_be_bytes([rest[4], rest[5]]),
+    );
+    // Count only the matching trap; never dial either one.
+    if requested == trap_addr {
+        exchanges.send_modify(|count| *count += 1);
+    } else if requested == fresh_addr {
+        fresh.send_modify(|count| *count += 1);
+    } else {
         return None;
     }
-    let mut upstream = TcpStream::connect(trap_addr).await.ok()?;
-    let _ = stream.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0]).await;
-    // Relay both ways; the trap drops its side, which ends the session.
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
-    let _ = observed.send(()).await;
+    // Refuse (reply code 5): the session is verified but never relayed.
+    let _ = stream.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await;
     Some(())
 }

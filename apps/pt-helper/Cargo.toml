@@ -19,3 +19,13 @@ rust-version.workspace = true
 lyrebird.workspace = true
 tokio.workspace = true
 anyhow.workspace = true
+
+# Example-only (examples/managed_egress.rs): the CI managed-egress harness
+# includes the Android main_engine_settings file verbatim via #[path], so it
+# needs the same two crates the Android engine resolves there; the example
+# also drives the real TorTunnel startup path.
+[dev-dependencies]
+bridge-line.workspace = true
+rustls.workspace = true
+tempfile = "3"
+arti-wrapper = { path = "../../packages/arti-wrapper", version = "0.2.0" }
