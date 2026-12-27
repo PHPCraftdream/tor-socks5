@@ -22,8 +22,9 @@ import urllib.request
 # Bounded retries cover only transient transport failures (URLError/OSError,
 # including Errno 101 network-unreachable, mid-read failures, and HTTP
 # 408/429/5xx). Size, redirect, and SHA-256 pin checks fail closed.
-MUSL_SOURCE_FETCH_ATTEMPTS = 3
-MUSL_SOURCE_FETCH_BACKOFF_SECONDS = (1, 2)
+# The window is close to a minute: an overloaded CDN stays so for seconds.
+MUSL_SOURCE_FETCH_ATTEMPTS = 5
+MUSL_SOURCE_FETCH_BACKOFF_SECONDS = (2, 5, 15, 30)
 MUSL_SOURCE_TRANSIENT_STATUS = frozenset((408, 429)) | frozenset(range(500, 600))
 
 ROOT = "native-material/"
