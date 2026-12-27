@@ -15,7 +15,7 @@ mod help_cmd;
 #[path = "lifecycle/mod.rs"]
 mod lifecycle;
 #[cfg(not(target_os = "android"))]
-mod mcp;
+mod mcp_jack;
 #[path = "commands/onion/mod.rs"]
 mod onion;
 #[path = "process/mod.rs"]
@@ -25,6 +25,7 @@ mod service;
 #[path = "commands/users_cli/mod.rs"]
 mod users_cli;
 
+use std::io::{self, Write};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
@@ -88,18 +89,31 @@ fn main() -> Result<ExitCode> {
     // Dispatch before building the proxy runtime. Only local commands need
     // proxy configuration; SDK help and management must work without it.
     #[cfg(not(target_os = "android"))]
-    if let Some(Command::Mcp { local, args }) = cli.command {
+    if let Some(Command::McpJack { local, args }) = cli.command {
         if let Some(action) = local {
             let config = config::Config::load_with_override(cli.config.as_deref())?.into_config();
             match action {
-                cli::McpLocal::Init => mcp::credentials::init(&config)?,
-                cli::McpLocal::Info => mcp::credentials::info(&config)?,
+                cli::McpJackLocal::Init => mcp_jack::credentials::init(&config)?,
+                cli::McpJackLocal::Info => mcp_jack::credentials::info(&config)?,
+                cli::McpJackLocal::Add { name, out, admin } => {
+                    mcp_jack::credentials::add(&config, &name, &out, admin)?
+                }
+                // recover-admin is always an admin credential.
+                cli::McpJackLocal::RecoverAdmin { name, out } => {
+                    mcp_jack::credentials::add(&config, &name, &out, true)?
+                }
             }
             return Ok(ExitCode::SUCCESS);
         }
-        return Ok(ExitCode::from(mcp_jack::commands::run(
+        // Forwarded help stays verbatim; the local command list is printed
+        // alongside it so `tor-socks5 mcp-jack help` covers both halves.
+        if matches!(args.as_slice(), [arg] if arg == "help" || arg == "--help") {
+            writeln!(io::stdout(), "{}", cli::MCP_JACK_LOCAL_HELP)
+                .context("writing mcp-jack local help")?;
+        }
+        return Ok(ExitCode::from(::mcp_jack::commands::run(
             &args,
-            "tor-socks5 mcp",
+            "tor-socks5 mcp-jack",
             &mut std::io::stdout(),
             &mut std::io::stderr(),
         )));
@@ -186,7 +200,9 @@ fn warn_on_stdout_stderr_logging(config_override: Option<&std::path::Path>) {
 async fn async_main(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         #[cfg(not(target_os = "android"))]
-        Some(Command::Mcp { .. }) => unreachable!("MCP is dispatched before Tokio startup"),
+        Some(Command::McpJack { .. }) => {
+            unreachable!("mcp-jack is dispatched before Tokio startup")
+        }
         Some(Command::Users { action }) => {
             return users_cli::run(action, cli.config.as_deref(), &mut RpasswordPrompt)
                 .map(|()| ExitCode::SUCCESS);

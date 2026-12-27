@@ -1,5 +1,5 @@
 //! Encrypted test transport: a synchronous in-process loopback that drives the
-//! MCP `Service` (a `tower::util::BoxCloneService`) through one HTTP round trip,
+//! mcp-jack `Service` (a `tower::util::BoxCloneService`) through one HTTP round trip,
 //! satisfying `mcp_jack::client::transport::Transport` without a real socket.
 
 use super::*;
@@ -27,7 +27,9 @@ impl Transport for Loopback {
         // Clone the service out of the lock, then release before awaiting.
         let service = self.service.lock().unwrap().clone();
         self.handle.block_on(async move {
-            let mut builder = Request::builder().method(req.method.as_str()).uri("/mcp");
+            let mut builder = Request::builder()
+                .method(req.method.as_str())
+                .uri("/mcp-jack");
             if req.header("Host").is_none() {
                 builder = builder.header(header::HOST, HOST);
             }

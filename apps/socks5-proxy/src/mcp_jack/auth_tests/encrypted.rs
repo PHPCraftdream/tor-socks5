@@ -30,7 +30,7 @@ async fn call_encrypted(
         method: "POST".to_owned(),
         // http to a literal loopback address is allowed by the client URL
         // policy even in `Required` mode: the envelope carries the secret.
-        url: format!("http://{HOST}/mcp"),
+        url: format!("http://{HOST}/mcp-jack"),
         headers: vec![
             ("Host".to_owned(), HOST.to_owned()),
             ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -69,7 +69,7 @@ async fn encrypted_transport_credential_mutations_persist_audit_and_reject_empty
     let _serial = MANAGEMENT_TEST.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.ktav");
-    std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();
+    std::fs::write(&config_path, "mcp-jack.enabled: true\n").unwrap();
     let users_path = UsersConfig::resolve_path(&config_path);
     // Seed a valid single-user registry and touch the bridges sibling so each
     // backend starts from real on-disk state.

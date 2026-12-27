@@ -277,7 +277,7 @@ async fn retry(
 }
 
 #[cfg(not(target_os = "android"))]
-fn mcp_bind_error(error: anyhow::Error) -> ServerError {
+fn mcp_jack_bind_error(error: anyhow::Error) -> ServerError {
     // bind also validates configuration and loads credentials.
     if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
         matches!(
@@ -285,14 +285,14 @@ fn mcp_bind_error(error: anyhow::Error) -> ServerError {
             std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
         )
     }) {
-        ServerError::Bind(error.context("binding MCP listener"))
+        ServerError::Bind(error.context("binding mcp-jack listener"))
     } else {
-        ServerError::Config(error.context("initializing MCP endpoint"))
+        ServerError::Config(error.context("initializing mcp-jack endpoint"))
     }
 }
 
 #[cfg(not(target_os = "android"))]
-fn finish_mcp_attempt(
+fn finish_mcp_jack_attempt(
     result: Result<(), ServerError>,
     failure: Option<anyhow::Error>,
 ) -> Result<(), ServerError> {
@@ -434,7 +434,7 @@ pub(crate) async fn run_server_process(
 
     let process = init_server_process(&config);
     #[cfg(not(target_os = "android"))]
-    let launch = crate::mcp::LaunchOverrides::new(
+    let launch = crate::mcp_jack::LaunchOverrides::new(
         upstream_addr.clone(),
         upstream_user.clone(),
         upstream_pass.clone(),
@@ -443,7 +443,7 @@ pub(crate) async fn run_server_process(
 
     let result = retry(shutdown, async |stop: Pin<&mut dyn Future<Output = ()>>| {
         // The readiness watcher for this attempt is aborted on scope exit
-        // (including the MCP early return), so a never-`Running` attempt
+        // (including the mcp-jack early return), so a never-`Running` attempt
         // never leaves a detached task holding the owner session alive.
         #[cfg(not(target_os = "android"))]
         let mut readiness_watcher = ReadinessWatcherGuard(None);
@@ -492,9 +492,9 @@ pub(crate) async fn run_server_process(
         }
 
         #[cfg(not(target_os = "android"))]
-        if config.mcp.enabled {
+        if config.mcp_jack.enabled {
             // Each attempt owns a new listener and the matching SDK watches.
-            let endpoint = crate::mcp::bind(
+            let endpoint = crate::mcp_jack::bind(
                 config.clone(),
                 config_path.clone(),
                 builder.subscribe(),
@@ -502,7 +502,7 @@ pub(crate) async fn run_server_process(
                 launch.clone(),
             )
             .await
-            .map_err(mcp_bind_error)?;
+            .map_err(mcp_jack_bind_error)?;
             let mut failure = None;
             // Race only the stop signals: run_until must finish worker cleanup.
             let shutdown = async {
@@ -511,14 +511,14 @@ pub(crate) async fn run_server_process(
                     () = stop => {}
                     result = endpoint.serve() => {
                         failure = Some(match result {
-                            Ok(()) => anyhow::anyhow!("MCP endpoint stopped unexpectedly"),
-                            Err(error) => error.context("MCP endpoint failed"),
+                            Ok(()) => anyhow::anyhow!("mcp-jack endpoint stopped unexpectedly"),
+                            Err(error) => error.context("mcp-jack endpoint failed"),
                         });
                     }
                 }
             };
             let result = builder.run_until(shutdown).await;
-            return finish_mcp_attempt(result, failure);
+            return finish_mcp_jack_attempt(result, failure);
         }
 
         builder.run_until(stop).await
@@ -566,28 +566,31 @@ mod tests {
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn mcp_address_conflict_is_retryable_but_invalid_credentials_are_not() {
+    fn mcp_jack_address_conflict_is_retryable_but_invalid_credentials_are_not() {
         let busy = std::io::Error::from(std::io::ErrorKind::AddrInUse);
-        assert!(matches!(mcp_bind_error(busy.into()), ServerError::Bind(_)));
-        let invalid = mcp_bind_error(anyhow!("private credential detail"));
+        assert!(matches!(
+            mcp_jack_bind_error(busy.into()),
+            ServerError::Bind(_)
+        ));
+        let invalid = mcp_jack_bind_error(anyhow!("private credential detail"));
         assert!(matches!(invalid, ServerError::Config(_)));
-        assert_eq!(server_detail(&invalid), "initializing MCP endpoint");
+        assert_eq!(server_detail(&invalid), "initializing mcp-jack endpoint");
     }
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn mcp_failure_overrides_retry_without_exposing_inner_details() {
-        let endpoint = anyhow!("private detail").context("MCP endpoint failed");
+    fn mcp_jack_failure_overrides_retry_without_exposing_inner_details() {
+        let endpoint = anyhow!("private detail").context("mcp-jack endpoint failed");
         let error =
-            finish_mcp_attempt(Err(bind_err("server failure")), Some(endpoint)).unwrap_err();
+            finish_mcp_jack_attempt(Err(bind_err("server failure")), Some(endpoint)).unwrap_err();
         assert!(matches!(error, ServerError::Runtime(_)));
-        assert_eq!(server_detail(&error), "MCP endpoint failed");
+        assert_eq!(server_detail(&error), "mcp-jack endpoint failed");
         assert_eq!(
             error.into_anyhow().root_cause().to_string(),
             "server failure"
         );
         assert!(matches!(
-            finish_mcp_attempt(Err(bind_err("busy")), None),
+            finish_mcp_jack_attempt(Err(bind_err("busy")), None),
             Err(ServerError::Bind(_))
         ));
     }

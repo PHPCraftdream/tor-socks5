@@ -5577,6 +5577,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "mcp-jack",
+ "persist-lock",
  "ptrs-gesher-bridge-line",
  "regex",
  "rpassword",

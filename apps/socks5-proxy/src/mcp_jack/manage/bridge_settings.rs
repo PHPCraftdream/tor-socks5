@@ -1,4 +1,4 @@
-//! MCP bridge-management settings backend (`bridges.*` scalar thresholds,
+//! mcp-jack bridge-management settings backend (`bridges.*` scalar thresholds,
 //! seed/auto-fetch switches, and a safe subset of fetch sources).
 //!
 //! Unlike [`super::settings`], these keys live in the sibling bridges file
@@ -9,7 +9,7 @@
 //! Sources are deliberately not caller-authored. A `BridgeSource` can carry
 //! `headers`, `cookies`, and a cross-origin redirect credential policy — i.e.
 //! bearer tokens and session credentials that would be persisted verbatim and
-//! sent to whatever the URL resolves to. An MCP caller therefore may only
+//! sent to whatever the URL resolves to. An mcp-jack caller therefore may only
 //! *select* sources that already exist: either exact `label` + `url` matches of
 //! the locally configured sources, or exact matches of the project's built-in
 //! collector defaults. Everything else (new URLs, headers, cookies, redirect
@@ -81,7 +81,7 @@ pub(super) fn run(
     // Full startup validation, including per-user custom pre/post routes that
     // the scalar checks above cannot see. A static reason only: the detailed
     // validator message may quote user or pool material that must not reach
-    // the MCP caller. The registry is read at the path the next startup would
+    // the mcp-jack caller. The registry is read at the path the next startup would
     // resolve (`auth.users_file` anchored at the main config, else the
     // sibling default); with auth disabled the next startup loads no
     // registry, so the configured file is never read.
@@ -291,7 +291,7 @@ mod tests {
             &json!([{"label":"x","url":"https://a","headers":["A: b"]}])
         )
         .is_err());
-        assert!(validate_setting("mcp.listen", &json!("0.0.0.0:1")).is_err());
+        assert!(validate_setting("mcp-jack.listen", &json!("0.0.0.0:1")).is_err());
     }
 
     #[test]

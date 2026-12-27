@@ -45,8 +45,8 @@ mod dns_server;
 #[path = "sections/listen_addresses.rs"]
 mod listen_addresses;
 pub use dns_server::DnsServerConfig;
-mod mcp;
-pub use mcp::{McpConfig, DEFAULT_MCP_LISTEN};
+mod mcp_jack;
+pub use mcp_jack::{McpJackConfig, DEFAULT_MCP_JACK_LISTEN};
 #[path = "sections/onion_services.rs"]
 mod onion_services;
 pub use onion_services::{
@@ -105,9 +105,9 @@ pub struct Config {
     pub listen: Vec<String>,
     /// Logging configuration.
     pub log: LogConfig,
-    /// MCP listener, disabled by default.
-    #[serde(deserialize_with = "mcp::deserialize")]
-    pub mcp: McpConfig,
+    /// mcp-jack listener (the mcp-jack control plane), disabled by default.
+    #[serde(rename = "mcp-jack", deserialize_with = "mcp_jack::deserialize")]
+    pub mcp_jack: McpJackConfig,
     /// Absolute parent of the loaded file; not part of the Ktav schema.
     #[serde(skip)]
     pub config_dir: PathBuf,
@@ -790,7 +790,7 @@ impl Default for Config {
         Self {
             listen: vec!["127.0.0.1:1080".to_string()],
             log: LogConfig::default(),
-            mcp: McpConfig::default(),
+            mcp_jack: McpJackConfig::default(),
             config_dir: PathBuf::new(),
             bridges: BridgesConfig::default(),
             watchdog: WatchdogConfig::default(),
@@ -853,7 +853,7 @@ impl Config {
     /// Writes the bridges file first, then the main config (without the
     /// bridge pool); see [`Config::write_bridges`] to touch only the pool.
     pub fn write(&self, path: &Path) -> Result<()> {
-        self.mcp.validate()?;
+        self.mcp_jack.validate()?;
         self.write_bridges(path)?;
         if !self.onion_services.is_empty() {
             Self::write_onion_services(path, &self.onion_services)?;

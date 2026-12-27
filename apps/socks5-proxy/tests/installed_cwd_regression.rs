@@ -394,9 +394,9 @@ fn cli_flag_beats_env_var() {
 fn per_user_default_is_created_on_first_use() {
     let case = Case::new("per-user-first-use");
     // CWD пуст: load_with_override(None) должен инициализировать шаблон
-    // per-user default'а, а не в CWD. `mcp init` — несетевая подкоманда,
+    // per-user default'а, а не в CWD. `mcp-jack init` — несетевая подкоманда,
     // грузящая конфиг именно по этой цепочке.
-    let _ = assert_ok_output(&run_bounded(&mut case.command(&["mcp", "init"])));
+    let _ = assert_ok_output(&run_bounded(&mut case.command(&["mcp-jack", "init"])));
     let per_user = case.per_user_default();
     assert!(
         per_user.exists(),
