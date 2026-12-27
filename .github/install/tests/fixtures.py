@@ -51,7 +51,8 @@ MARKER_OLD = b"TOR-SOCKS5-OLD-INACTIVE-BINARY\x00\n"
 # (всё остальное — stub'ы в fakebin).
 SH_REAL_TOOLS = [
     "tar", "gzip", "awk", "od", "tr", "tail", "cut", "wc", "grep",
-    "mktemp", "rm", "mkdir", "mv", "chmod", "cat", "sed", "sort",
+    "mktemp", "rm", "rmdir", "mkdir", "cp", "mv", "chmod", "cat", "sed",
+    "sort",
 ]
 
 

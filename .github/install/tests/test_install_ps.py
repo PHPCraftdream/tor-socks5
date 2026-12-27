@@ -1,17 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Offline-тесты НАСТОЯЩЕГО установщика .github/install/install.ps1 как
-дочернего процесса.
+"""Offline-тесты НАСТОЯЩЕГО установщика .github/install/install.ps1 как дочернего процесса.
 
-Транспорт подменяется ТОЛЬКО в harness: powershell_mock.ps1 определяет mock
-Invoke-RestMethod / Invoke-WebRequest (и в узких сценариях Join-Path) и
-ПОЛНОСТЬЮ вызывает настоящий install.ps1.
-
-Запуск (Python -I, изоляция sys.path, helpers подключаются явно):
-  python  -I .github/install/tests/test_install_ps.py PowerShellInstallTests  # windows
+Транспорт подменяется ТОЛЬКО в harness: powershell_mock.ps1 определяет mock Invoke-RestMethod / Invoke-WebRequest (и в узких сценариях Join-Path) и ПОЛНОСТЬЮ вызывает настоящий install.ps1. Запуск (python -I):
+  python -I .github/install/tests/test_install_ps.py PowerShellInstallTests
 
 Тег latest в mock (v9.8.7) заведомо не совпадает с Cargo-тегами проекта.
-Payload-байты — маркеры, НИКОГДА не исполняются. Все subprocess — с таймаутом.
-Версия для sh — test_install_sh.py.
 """
 
 import json
@@ -37,16 +30,13 @@ def read_log(path):
 
 
 class PowerShellInstallTests(unittest.TestCase):
-    """install.ps1: Windows PowerShell 5.1 (`powershell`) И PowerShell 7
-    (`pwsh`) — обе настоящие версии движка, одна не заменяет другую."""
+    """install.ps1: Windows PowerShell 5.1 (`powershell`) И PowerShell 7 (`pwsh`) — обе настоящие версии движка, одна не заменяет другую."""
 
     ARCHIVE_NAME = "tor-socks5-%s-x86_64-pc-windows-msvc.zip" % fx.MOCK_TAG
 
     def setUp(self):
         self.area = fx.TempArea(self)
-        self._build_n = 0   # уникальный лог-путь на каждый build: JSONL
-        # одного прогона не должен смешиваться с записями других прогонов
-        # того же теста (иначе ассерты на len(лог)/[] видят чужие записи)
+        self._build_n = 0   # уникальный лог-путь на каждый build (JSONL)
 
     # --- helpers -------------------------------------------------------
 
@@ -62,8 +52,7 @@ class PowerShellInstallTests(unittest.TestCase):
         archive_path = self.area.file("dl/" + self.ARCHIVE_NAME,
                                       fx.MARKER)
         fx.make_zip(archive_path, [{"name": "tor-socks5.exe"}])
-        # хеш считаем от РЕАЛЬНЫХ байт файла (zip сжат);
-        # default — ТОЛЬКО когда checksum is None (пустой b'' не подменяем)
+        # хеш от РЕАЛЬНЫХ байт файла (zip сжат); default — только когда checksum is None
         archive_bytes = fx.file_bytes(archive_path)
         if checksum is None:
             checksum = fx.checksum_text(fx.sha256_hex(archive_bytes),
@@ -92,7 +81,8 @@ class PowerShellInstallTests(unittest.TestCase):
         return {"scen": scen_path, "log": scen["log"], "a_url": a_url,
                 "s_url": s_url, "archive_path": archive_path}
 
-    def ps_run(self, ctx, install_dir, env_extra=None, engine="powershell"):
+    def ps_run(self, ctx, install_dir, env_extra=None, engine="powershell",
+               extra_args=None):
         # Каждая оболочка строит собственный PSModulePath, не наследует модули pwsh.
         env = {key: value for key, value in os.environ.items()
                if key.upper() != "PSMODULEPATH"}
@@ -105,14 +95,14 @@ class PowerShellInstallTests(unittest.TestCase):
                            "-ExecutionPolicy", "Bypass", "-File", PS_WRAPPER,
                            "-ScenarioPath", ctx["scen"],
                            "-ScriptPath", fx.INSTALL_PS1,
-                           "-InstallDir", install_dir], env=env)
+                           "-InstallDir", install_dir] + (extra_args or []),
+                          env=env)
 
     def ps_log(self, ctx):
         return read_log(ctx["log"])
 
     def for_each_engine(self):
-        # Обе версии ОБЯЗАТЕЛЬНЫ: отсутствие powershell ИЛИ pwsh — ошибка
-        # (не skip); ни одна не подменяет другую
+        # обе версии ОБЯЗАТЕЛЬНЫ: отсутствие любой — ошибка (не skip)
         missing = [e for e in ("powershell", "pwsh") if shutil.which(e) is None]
         self.assertFalse(
             missing, "на windows-latest отсутствуют PS-движки: %s" % missing)
@@ -235,6 +225,9 @@ class PowerShellInstallTests(unittest.TestCase):
                           "browser_download_url": a_url + "?X-Amz=1"},
                          {"name": self.ARCHIVE_NAME + ".sha256",
                           "browser_download_url": s_url}]}
+        # ожидаемые IWR по кейсу: duplicate / unsafe-tag / non-https / query-in-url отклоняются ДО скачивания; missing-checksum успевает скачать архив (checksum не найден уже после Get-AssetFromSource).
+        expected_iwr = {"duplicate": [], "unsafe-tag": [], "non-https": [],
+                        "query-in-url": [], "missing-checksum": [a_url]}
         for label, release in (("duplicate", dup), ("missing-checksum", missing),
                                ("unsafe-tag", bad_tag), ("non-https", bad_url),
                                ("query-in-url", query_url)):
@@ -258,7 +251,8 @@ class PowerShellInstallTests(unittest.TestCase):
                                      "https://api.github.com/repos/%s/%s/releases/latest"
                                      % (fx.OWNER, fx.REPO))
                     self.assertEqual(
-                        [r for r in log if r["fn"] == "Invoke-WebRequest"], [])
+                        [r["uri"] for r in log if r["fn"] == "Invoke-WebRequest"],
+                        expected_iwr[label])
                     self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
                     self.assertEqual(fx.file_bytes(conf), b"key=value\n")
 
@@ -274,7 +268,7 @@ class PowerShellInstallTests(unittest.TestCase):
                 a_url, s_url = self.asset_urls()
                 archive_path = self.area.file("dl/" + self.ARCHIVE_NAME, fx.MARKER)
                 fx.make_zip(archive_path, [{"name": "tor-socks5.exe"}])
-                # хеш от РЕАЛЬНЫХ байт zip-файла (сжат), не от маркера
+                # хеш от РЕАЛЬНЫХ байт zip-файла (сжат)
                 archive_digest = fx.sha256_hex(fx.file_bytes(archive_path))
                 sum_path = self.area.file(
                     "dl/%s.sha256" % self.ARCHIVE_NAME,
@@ -340,30 +334,21 @@ class PowerShellInstallTests(unittest.TestCase):
                     uris = [r["uri"] for r in self.ps_log(ctx)
                             if r["fn"] == "Invoke-WebRequest"]
                     if label == "loop-10-plus":
-                        # граница: максимум начальный вызов + 10 hop'ов
-                        # (hop>10 — Fail); вся цепочка — легальный URL,
-                        # checksum не качается
+                        # граница: начальный вызов + максимум 10 hop'ов
                         self.assertEqual(len(uris), 11)
                         self.assertTrue(all(u == a_url for u in uris))
                         self.assertNotIn(s_url, uris)
                         continue
-                    # РОВНО ожидаемый достигнутый префикс: единственный вызов —
-                    # начальный download URL; forbidden hop mock'ом НЕ вызван
-                    # (install.ps1 отвергает Location до вызова; журнал пишется
-                    # mock'ом ДО его собственной ошибки, так что «не вызван»
-                    # здесь — факт, а не молчание лога)
+                    # РОВНО ожидаемый достигнутый префикс: единственный вызов — начальный download URL; forbidden hop отвергнут ДО вызова (журнал пишется mock'ом до его ошибки)
                     self.assertEqual(uris, [a_url])
                     forbidden = location if location else None
                     if forbidden:
                         self.assertNotIn(forbidden, uris)
-                # missing-location: первый request зафиксирован в журнале —
-                # ассерт выше (uris == [a_url]) это и проверяет
 
     # --- checksum-файл (PS-парсер) ----------------------------------------
 
     def test_checksum_positive_forms(self):
-        # Windows-формы: '  ' (2 пробела), ' *', uppercase hex,
-        # LF / CRLF / без финального LF — все ДОПУСТИМЫ; digest — от реального zip
+        # '  '/' *', uppercase hex, LF/CRLF/без LF — все ДОПУСТИМЫ; digest от zip
         ctx0 = self.build()
         digest = fx.sha256_hex(fx.file_bytes(ctx0["archive_path"]))
         forms = [
@@ -414,8 +399,7 @@ class PowerShellInstallTests(unittest.TestCase):
     # --- zip-контейнер -----------------------------------------------------
 
     def test_zip_entries(self):
-        # sentinel ПОД НАШИМ tempRoot: traversal/absolute entry указывает сюда;
-        # ассерт — именно этот путь не изменён
+        # sentinel ПОД НАШИМ tempRoot: traversal/absolute указывает сюда
         esc = self.area.subdir("zip-escape-sentinel")
         abs_name = os.path.join(esc, "evil.exe")
         cases = [
@@ -457,7 +441,7 @@ class PowerShellInstallTests(unittest.TestCase):
                         f.write(fx.MARKER_OLD)
                     p = self.ps_run(ctx, dest, engine=engine)
                     self.assertEqual(p.returncode, 0 if ok else 1, p.stdout)
-                    # traversal/absolute цель — под НАШИМ tempRoot: не изменена
+                    # traversal/absolute цель не изменена
                     self.assertEqual(os.listdir(esc), [])
                     if ok:
                         self.assertEqual(fx.file_bytes(exe), fx.MARKER)
@@ -472,8 +456,7 @@ class PowerShellInstallTests(unittest.TestCase):
 
     def test_temp_dir_collision_new_item_fails_foreign_kept(self):
         # НАСТОЯЩАЯ temp-коллизия: Join-Path mock возвращает СУЩЕСТВУЮЩИЙ
-        # чужой каталог для child 'tor-socks5-<GUID>' — настоящий New-Item
-        # без -Force обязан отказаться; finally НЕ удаляет чужое содержимое
+        # чужой каталог; New-Item без -Force отказывается, finally не трогает его
         for engine in self.for_each_engine():
             with self.subTest(engine=engine):
                 ctx = self.build()
@@ -488,12 +471,12 @@ class PowerShellInstallTests(unittest.TestCase):
                                   joinpath_path=foreign)
                 p = self.ps_run(ctx2, self.area.subdir("dest"), engine=engine)
                 self.assertNotEqual(p.returncode, 0)
-                # чужое содержимое НЕ тронуто, новых записей не появилось
+                # чужое содержимое НЕ тронуто
                 self.assertEqual(fx.file_bytes(keep), b"foreign temp")
                 self.assertEqual(fx.file_bytes(pre), b"was here")
                 self.assertEqual(sorted(os.listdir(foreign)),
                                  ["keep-marker.txt", "pre-existing.txt"])
-                # загрузки не было: latest API достигнут, downloads НЕТ
+                # загрузки не было: API достигнут, downloads НЕТ
                 log = self.ps_log(ctx2)
                 self.assertEqual(
                     len([r for r in log if r["fn"] == "Invoke-RestMethod"]), 1)
@@ -525,8 +508,7 @@ class PowerShellInstallTests(unittest.TestCase):
                     f.write(fx.MARKER_OLD)
                 p = self.ps_run(ctx, dest, engine=engine)
                 self.assertNotEqual(p.returncode, 0)
-                # rollback: старый бинарник восстановлен byte-identical,
-                # backup и staging не остались
+                # rollback: старый бинарник восстановлен byte-identical
                 self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
                 self.assertEqual([n for n in os.listdir(dest)
                                   if ".old." in n or ".tmp-" in n], [])
@@ -541,10 +523,9 @@ class PowerShellInstallTests(unittest.TestCase):
                 self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
 
     def test_reparse_point_old_backup_skipped(self):
-        # reparse point (junction) в НАШЕМ reserved namespace
-        # (tor-socks5.exe.old.<32 hex>) НЕ удаляется как обычный файл —
-        # installation обязана завершиться успешно, junction и его цель целы.
-        # Создание junction не требует привилегий — сбой создания = ошибка теста.
+        # junction в reserved namespace (.old.<32hex>) не удаляется как файл;
+        # установка успешна, junction и его цель целы. Создание junction не
+        # требует привилегий — сбой создания = ошибка теста.
         import _winapi
         for engine in self.for_each_engine():
             with self.subTest(engine=engine):
@@ -565,11 +546,9 @@ class PowerShellInstallTests(unittest.TestCase):
                     os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
 
     def test_file_symlink_old_backup_skipped(self):
-        # НАСТОЯЩИЙ ФАЙЛОВЫЙ reparse point (symlink, не junction) в reserved
-        # namespace tor-socks5.exe.old.<32hex>: EnumerateFiles его ВИДИТ, и
-        # ветка FileAttributes.ReparsePoint обязана сработать для ФАЙЛА.
-        # Fixture создаёт python (os.symlink), это право CI-windows-runner
-        # (админ), а не installer ACL: сбой создания = ошибка теста (не skip).
+        # ФАЙЛОВЫЙ reparse point (symlink) в reserved namespace .old.<32hex>:
+        # EnumerateFiles его ВИДИТ, ветка ReparsePoint обязана сработать.
+        # Fixture создаёт python (os.symlink) — право CI-runner; сбой = ошибка.
         targets = ("c1" * 16, "c2" * 16)   # уникальные hex на каждый движок
         for idx, engine in enumerate(self.for_each_engine()):
             with self.subTest(engine=engine):
@@ -582,11 +561,435 @@ class PowerShellInstallTests(unittest.TestCase):
                 os.symlink(target, link)
                 p = self.ps_run(ctx, dest, engine=engine)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                # link не удалён, данные по цели не изменены, установка ок
+                # link не удалён, данные по цели не изменены
                 self.assertTrue(os.path.islink(link))
                 self.assertEqual(fx.file_bytes(target), b"link-target-data")
                 self.assertEqual(fx.file_bytes(
                     os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+
+    # --- -FromDir / fail-closed checksum ---------------------------------
+
+    def build_fromdir(self):
+        # Сценарий БЕЗ release/downloads, fail_api=true: FromDir сеть не трогает
+        self._build_n += 1
+        scen = {"fail_api": True,
+                "log": os.path.join(self.area.path,
+                                    "ps-log-%d.jsonl" % self._build_n)}
+        scen_path = self.area.file("scenario.json",
+                                   json.dumps(scen).encode("utf-8"))
+        return {"scen": scen_path, "log": scen["log"]}
+
+    def fromdir_zip_name(self):
+        return "tor-socks5-%s-x86_64-pc-windows-msvc.zip" % fx.MOCK_TAG
+
+    def make_fromdir(self, zip_entries, sums=None, sidecar=None):
+        """Каталог -FromDir: архив + SHA256SUMS + legacy sidecar (bytes/str/callable(digest)->str/None). Callable вызывается ПОСЛЕ подсчёта digest."""
+        src = self.area.subdir("fromdir")
+        archive = os.path.join(src, self.fromdir_zip_name())
+        fx.make_zip(archive, zip_entries)
+        digest = fx.sha256_hex(fx.file_bytes(archive))
+        if callable(sums):
+            sums = sums(digest)
+        if callable(sidecar):
+            sidecar = sidecar(digest)
+        if sums is not None:
+            self.area.file("fromdir/SHA256SUMS",
+                           sums if isinstance(sums, bytes)
+                           else sums.encode("utf-8"))
+        if sidecar is not None:
+            self.area.file("fromdir/%s.sha256" % self.fromdir_zip_name(),
+                           sidecar if isinstance(sidecar, bytes)
+                           else sidecar.encode("utf-8"))
+        return src, digest
+
+    def test_fromdir_combined_manifest_success(self):
+        # zip + SHA256SUMS + валидный sidecar; лицензии тоже ставятся; сеть не трогается
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                # digest нужен ДО сборки каталога: callable-хук получает его
+                # из make_fromdir (аргументы вычисляются до присваивания)
+                src, _ = self.make_fromdir(
+                    [{"name": "tor-socks5.exe"},
+                     {"name": "LICENSE-MIT", "data": b"MIT\n"},
+                     {"name": "LICENSE-APACHE", "data": b"APACHE\n"}],
+                    sums=lambda d: fx.checksum_text(d, self.fromdir_zip_name()),
+                    sidecar=lambda d: fx.checksum_text(
+                        d, self.fromdir_zip_name(), sep=" *"))
+                dest = self.area.subdir("dest-fromdir-" + engine)
+                ctx = self.build_fromdir()
+                p = self.ps_run(ctx, dest, engine=engine, extra_args=["-FromDir", src])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(fx.file_bytes(
+                    os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+                self.assertEqual(fx.file_bytes(
+                    os.path.join(dest, "tor-socks5-licenses", "LICENSE-MIT")),
+                    b"MIT\n")
+                self.assertEqual(fx.file_bytes(
+                    os.path.join(dest, "tor-socks5-licenses", "LICENSE-APACHE")),
+                    b"APACHE\n")
+                self.assertTrue(os.path.exists(os.path.join(
+                    dest, ".tor-socks5-installer")))
+                # ни одного обращения к сети
+                self.assertEqual(self.ps_log(ctx), [])
+
+    def test_fromdir_malformed_sums_fail_closed_despite_valid_sidecar(self):
+        # SHA256SUMS неразборчив: fail-closed, откат на валидный sidecar ЗАПРЕЩЁН
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                src, _ = self.make_fromdir(
+                    [{"name": "tor-socks5.exe"}],
+                    sums="zzzz-not-a-checksum-line\n",
+                    sidecar=lambda d: fx.checksum_text(
+                        d, self.fromdir_zip_name()))
+                dest = self.area.subdir("dest-mal-" + engine)
+                exe = os.path.join(dest, "tor-socks5.exe")
+                with open(exe, "wb") as f:
+                    f.write(fx.MARKER_OLD)
+                conf = os.path.join(dest, "tor-socks5.conf")
+                with open(conf, "wb") as f:
+                    f.write(b"key=value\n")
+                ctx = self.build_fromdir()
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-FromDir", src])
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
+                self.assertEqual(fx.file_bytes(conf), b"key=value\n")
+                self.assertEqual(
+                    [n for n in os.listdir(dest) if ".tmp-" in n], [])
+                self.assertEqual(self.ps_log(ctx), [])
+
+    def test_fromdir_checksum_mismatch_fails(self):
+        # Манифест валиден по формату, но хеш от ДРУГИХ байт — Fail
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                src, _ = self.make_fromdir(
+                    [{"name": "tor-socks5.exe"}],
+                    sums=lambda d: fx.checksum_text(
+                        "0" * 64, self.fromdir_zip_name()))
+                dest = self.area.subdir("dest-mis-" + engine)
+                exe = os.path.join(dest, "tor-socks5.exe")
+                with open(exe, "wb") as f:
+                    f.write(fx.MARKER_OLD)
+                ctx = self.build_fromdir()
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-FromDir", src])
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
+                self.assertEqual(self.ps_log(ctx), [])
+
+    def test_fromdir_version_param(self):
+        # -Version перекрывает версию из имён файлов: отсутствующий архив = Fail
+        src, _ = self.make_fromdir([{"name": "tor-socks5.exe"}])
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                dest = self.area.subdir("dest-ver-" + engine)
+                ctx = self.build_fromdir()
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-FromDir", src,
+                                            "-Version", "1.0.0"])
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(self.ps_log(ctx), [])
+
+    # --- -Version / -Quiet / -Help ----------------------------------------
+
+    def test_version_param_targets_tag_api(self):
+        # -Version 9.8.7 -> тег v9.8.7 -> tag API (не latest); архив MOCK_TAG совпадает
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                ctx = self.build()
+                dest = self.area.subdir("dest-ver-" + engine)
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-Version", "9.8.7"])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(fx.file_bytes(
+                    os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+                irm = [r for r in self.ps_log(ctx)
+                       if r["fn"] == "Invoke-RestMethod"]
+                self.assertEqual(len(irm), 1)
+                self.assertEqual(
+                    irm[0]["uri"],
+                    "https://api.github.com/repos/%s/%s/releases/tags/v9.8.7"
+                    % (fx.OWNER, fx.REPO))
+            with self.subTest(engine=engine, case="invalid-version"):
+                # некорректный тег отвергается ДО любых сетевых вызовов
+                ctx2 = self.build()
+                p = self.ps_run(ctx2, self.area.subdir("dv2-" + engine),
+                                engine=engine,
+                                extra_args=["-Version", "1.0/../x"])
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(self.ps_log(ctx2), [])
+
+    # --- зеркальный -BaseUrl (всегда с явным -Version, БЕЗ GitHub API) ------
+
+    MIRROR = "https://mirror.example/base"
+
+    def mirror_build(self, version="1.2.3", status404=None, sums=True,
+                     sidecar=False):
+        # Зеркало: fail_api=true, downloads на плоские '<base>/<asset>'
+        self._build_n += 1
+        tag = "v" + version.lstrip("v")
+        archive_name = "tor-socks5-%s-x86_64-pc-windows-msvc.zip" % tag
+        archive_path = self.area.file("dl/" + archive_name, fx.MARKER)
+        fx.make_zip(archive_path, [
+            {"name": "tor-socks5.exe"},
+            {"name": "LICENSE-MIT", "data": b"MIT\n"},
+            {"name": "LICENSE-APACHE", "data": b"APACHE\n"}])
+        digest = fx.sha256_hex(fx.file_bytes(archive_path))
+        downloads = {self.MIRROR + "/" + archive_name:
+                     {"file": archive_path, "redirects": []}}
+        if sums:
+            sp = self.area.file("dl/%s-sums" % tag,
+                                fx.checksum_text(digest, archive_name).encode("ascii"))
+            downloads[self.MIRROR + "/SHA256SUMS"] = {"file": sp,
+                                                      "redirects": []}
+        if sidecar:
+            cp = self.area.file("dl/%s-sidecar" % tag,
+                                fx.checksum_text(digest, archive_name).encode("ascii"))
+            downloads[self.MIRROR + "/" + archive_name + ".sha256"] = {
+                "file": cp, "redirects": []}
+        scen = {"fail_api": True, "downloads": downloads,
+                "status404": status404 or [],
+                "log": os.path.join(self.area.path,
+                                    "ps-log-%d.jsonl" % self._build_n)}
+        scen_path = self.area.file(
+            "scenario.json", json.dumps(scen, ensure_ascii=False).encode("utf-8"))
+        return {"scen": scen_path, "log": scen["log"],
+                "archive_name": archive_name}
+
+    def assert_mirror_installed(self, p, ctx, dest, engine):
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(fx.file_bytes(
+            os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+        for lic, body in (("LICENSE-MIT", b"MIT\n"),
+                          ("LICENSE-APACHE", b"APACHE\n")):
+            self.assertEqual(fx.file_bytes(
+                os.path.join(dest, "tor-socks5-licenses", lic)), body)
+        self.assertTrue(os.path.exists(os.path.join(
+            dest, ".tor-socks5-installer")))
+        log = self.ps_log(ctx)
+        self.assertEqual([r for r in log if r["fn"] == "Invoke-RestMethod"], [])
+        return log
+
+    def test_mirror_baseurl_no_api_install(self):
+        # -BaseUrl + -Version: SHA256SUMS в зеркале; GitHub API НИКОГДА не вызывается
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                ctx = self.mirror_build()
+                dest = self.area.subdir("dest-mir-" + engine)
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-BaseUrl", self.MIRROR,
+                                            "-Version", "1.2.3"])
+                log = self.assert_mirror_installed(p, ctx, dest, engine)
+                uris = sorted(r["uri"] for r in log
+                              if r["fn"] == "Invoke-WebRequest")
+                self.assertEqual(uris, sorted([
+                    self.MIRROR + "/" + ctx["archive_name"],
+                    self.MIRROR + "/SHA256SUMS"]))
+
+    def test_mirror_sums_404_falls_back_to_sidecar(self):
+        # SHA256SUMS -> 404 -> sidecar '<archive>.sha256'; ровно 3 IWR в порядке
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                ctx = self.mirror_build(sums=False, sidecar=True,
+                                        status404=[self.MIRROR + "/SHA256SUMS"])
+                dest = self.area.subdir("dest-mir404-" + engine)
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-BaseUrl", self.MIRROR,
+                                            "-Version", "1.2.3"])
+                self.assert_mirror_installed(p, ctx, dest, engine)
+                uris = [r["uri"] for r in self.ps_log(ctx)
+                        if r["fn"] == "Invoke-WebRequest"]
+                self.assertEqual(uris, [
+                    self.MIRROR + "/" + ctx["archive_name"],
+                    self.MIRROR + "/SHA256SUMS",
+                    self.MIRROR + "/" + ctx["archive_name"] + ".sha256"])
+
+    def test_quiet_help_no_network(self):
+        # -Quiet: только ошибки (пустой stdout); -Help: usage, без сети
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine, case="quiet"):
+                ctx = self.build()
+                dest = self.area.subdir("dest-q-" + engine)
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-Quiet"])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(p.stdout.strip(), b"")
+                self.assertEqual(fx.file_bytes(
+                    os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+            with self.subTest(engine=engine, case="help"):
+                ctx = self.build()
+                p = self.ps_run(ctx, self.area.subdir("d"), engine=engine,
+                                extra_args=["-Help"])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("Использование", p.stdout.decode("utf-8", "replace"))
+                self.assertEqual(self.ps_log(ctx), [])
+
+    # --- -Proxy ------------------------------------------------------------
+    def test_proxy_forwarded_to_all_transport_calls(self):
+        # -Proxy доходит до КАЖДОГО сетевого вызова (API + оба download'а)
+        proxy = "http://127.0.0.1:9050"
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                ctx = self.build()
+                dest = self.area.subdir("dest-px-" + engine)
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-Proxy", proxy])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual(fx.file_bytes(
+                    os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+                entries = self.ps_log(ctx)
+                self.assertEqual(len(entries), 3)   # 1 IRM + 2 IWR
+                self.assertTrue(all(e["proxy"] == proxy for e in entries),
+                                entries)
+                # контроль: без -Proxy поле пустое
+                ctx2 = self.build()
+                p = self.ps_run(ctx2, self.area.subdir("dest-px2-" + engine),
+                                engine=engine)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                entries2 = self.ps_log(ctx2)
+                self.assertEqual(len(entries2), 3)
+                self.assertTrue(all(e["proxy"] == "" for e in entries2),
+                                entries2)
+
+    # --- -Uninstall ----------------------------------------------------------
+
+    def test_uninstall_removes_only_tracked_files(self):
+        # Установка (с лицензиями) + чужие файлы; -Uninstall удаляет ТОЛЬКО tracked
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                src, _ = self.make_fromdir(
+                    [{"name": "tor-socks5.exe"},
+                     {"name": "LICENSE-MIT", "data": b"MIT\n"},
+                     {"name": "LICENSE-APACHE", "data": b"APACHE\n"}],
+                    sums=lambda d: fx.checksum_text(
+                        d, self.fromdir_zip_name()))
+                dest = self.area.subdir("dest-un-" + engine)
+                ctx = self.build_fromdir()
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-FromDir", src])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+                conf = os.path.join(dest, "tor-socks5.conf")
+                with open(conf, "wb") as f:
+                    f.write(b"key=value\n")
+                logf = os.path.join(dest, "tor-socks5.log")
+                with open(logf, "wb") as f:
+                    f.write(b"log line\n")
+                datafile = os.path.join(dest, "data", "state.bin")
+                os.makedirs(os.path.dirname(datafile))
+                with open(datafile, "wb") as f:
+                    f.write(b"state")
+                foreign_lic = os.path.join(dest, "tor-socks5-licenses",
+                                           "NOTICE.txt")
+                with open(foreign_lic, "wb") as f:
+                    f.write(b"foreign license")
+
+                ctx2 = self.build_fromdir()
+                p = self.ps_run(ctx2, dest, engine=engine,
+                                extra_args=["-Uninstall"])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertFalse(os.path.exists(
+                    os.path.join(dest, "tor-socks5.exe")))
+                self.assertFalse(os.path.exists(os.path.join(
+                    dest, ".tor-socks5-installer")))
+                self.assertFalse(os.path.exists(os.path.join(
+                    dest, "tor-socks5-licenses", "LICENSE-MIT")))
+                self.assertFalse(os.path.exists(os.path.join(
+                    dest, "tor-socks5-licenses", "LICENSE-APACHE")))
+                # чужое — НЕ тронуто; каталог лицензий не удалён (не пуст)
+                self.assertEqual(fx.file_bytes(conf), b"key=value\n")
+                self.assertEqual(fx.file_bytes(logf), b"log line\n")
+                self.assertEqual(fx.file_bytes(datafile), b"state")
+                self.assertEqual(fx.file_bytes(foreign_lic), b"foreign license")
+                self.assertTrue(os.path.isdir(
+                    os.path.join(dest, "tor-socks5-licenses")))
+                # больше нечего удалять
+                ctx3 = self.build_fromdir()
+                p = self.ps_run(ctx3, dest, engine=engine,
+                                extra_args=["-Uninstall"])
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(fx.file_bytes(foreign_lic),
+                                 b"foreign license")
+            with self.subTest(engine=engine, case="untracked-exe"):
+                # бинарник без marker-файла не наш — удаление отклонено
+                dest = self.area.subdir("dest-untr-" + engine)
+                exe = os.path.join(dest, "tor-socks5.exe")
+                with open(exe, "wb") as f:
+                    f.write(fx.MARKER_OLD)
+                conf = os.path.join(dest, "tor-socks5.conf")
+                with open(conf, "wb") as f:
+                    f.write(b"key=value\n")
+                ctx = self.build_fromdir()
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-Uninstall"])
+                self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
+                self.assertEqual(fx.file_bytes(conf), b"key=value\n")
+
+    # --- -AddToPath: реальный HKCU со снапшотом/восстановлением -------------
+
+    def test_add_to_path_raw_registry_lifecycle(self):
+        import winreg
+        env_key_path = "Environment"
+
+        def read_raw():
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, env_key_path,
+                                0, winreg.KEY_READ) as k:
+                try:
+                    value, kind = winreg.QueryValueEx(k, "Path")
+                    return value, kind
+                except OSError:
+                    return None, None
+
+        def write_raw(value, kind):
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, env_key_path,
+                                0, winreg.KEY_SET_VALUE) as k:
+                if value is None:
+                    try:
+                        winreg.DeleteValue(k, "Path")
+                    except OSError:
+                        pass
+                else:
+                    winreg.SetValueEx(k, "Path", 0, kind, value)
+
+        # РЕАЛЬНЫЙ HKCU: снапшот value+kind и безусловное восстановление
+        orig_value, orig_kind = read_raw()
+        self.addCleanup(write_raw, orig_value, orig_kind)
+
+        seeded = "%SystemRoot%\\system32"
+        write_raw(seeded, winreg.REG_EXPAND_SZ)
+
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                dest = self.area.subdir("dest-path-" + engine)
+                ctx = self.build()
+                p = self.ps_run(ctx, dest, engine=engine,
+                                extra_args=["-AddToPath"])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                value, kind = read_raw()
+                self.assertEqual(kind, winreg.REG_EXPAND_SZ)
+                # чужой raw-сегмент сохранён ДОСЛОВНО (без раскрытия %...%)
+                self.assertEqual(value, seeded + ";" + dest)
+                self.assertEqual(
+                    value.lower().split(";").count(dest.lower()), 1)
+                # повторная установка: дубль НЕ создаётся
+                ctx2 = self.build()
+                p = self.ps_run(ctx2, dest, engine=engine,
+                                extra_args=["-AddToPath"])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                value, kind = read_raw()
+                self.assertEqual(kind, winreg.REG_EXPAND_SZ)
+                self.assertEqual(value, seeded + ";" + dest)
+                # -Uninstall убирает ТОЛЬКО наш сегмент, kind сохранён
+                ctx3 = self.build_fromdir()
+                p = self.ps_run(ctx3, dest, engine=engine,
+                                extra_args=["-Uninstall"])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                value, kind = read_raw()
+                self.assertEqual(kind, winreg.REG_EXPAND_SZ)
+                self.assertEqual(value, seeded)
+                self.assertFalse(os.path.exists(
+                    os.path.join(dest, "tor-socks5.exe")))
 
 
 if __name__ == "__main__":
