@@ -76,11 +76,11 @@ tor-socks5 mcp user-revoke --config "$admin" --kid "$reader_kid"
 
 ## What clients can read
 
-Every enrolled user can call `server_status`. Only admins can call `config_read` (redacted), `log_tail` and `log_search`. Set `log.output: file` and a nonempty `log.file` for logs. Only the current proxy log is read, never rotated files or caller-selected paths.
+Every enrolled user can call `server_status`. Only admins can call `config_read` (redacted), `log_tail` and `log_search`. Set `log.output: file` and a nonempty `log.file` for logs. `log_tail` and `log_search` read only the configured `log.file` and its rotation slots (`.1` through `.6`), never caller-selected paths. The active file is scanned first, newest physical line first, then the slots; missing slots are skipped, so the archive stays usable while the active file is briefly absent. Paths that are symlinks or not regular files are refused, and the log directory must be a trusted one. Scans are best-effort during concurrent rotations: gaps are possible and offsets can shift on append or rotation.
 
 - `config_read` and the `server_status` bridge summary reflect startup settings. With live metrics during startup or operation, `dns` reports `disabled`, `pending` (no sockets yet), `listening` (actual bound addresses) or `exited` (DNS task stopped, including bind failure). `tor_bootstrap` reports `disabled` for upstream-only runs, `ready` or `not_ready` with a progress `fraction`, or `unavailable` without a sample. Both report `unavailable` without live metrics.
 - Tail and search return actual tracing lines as timestamp, level and message (spans, target, text and fields). **Only recognized secret patterns are masked.** Other sensitive data can remain visible and searchable. Search matches the redacted message using exactly one case-insensitive `text` or `regex` (1–256 UTF-8 bytes). `since` and `until` are inclusive RFC3339 bounds.
-- Each call scans newest first, up to 1 MiB and 8,192 lines, skipping partial, malformed and over-16-KiB lines. Request 1–100 entries (default 25). A page may end early because the 896 KiB budget counts both JSON and escaped text copies. `truncated` flags clipping, not pagination. Pass a non-null `next_offset` as `offset` with the same filters; appends can shift pages.
+- Each call scans newest first across the active file and its slots, up to 1 MiB and 8,192 lines in total (aggregate across slots), skipping partial, malformed and over-16-KiB lines. Request 1–100 entries (default 25). A page may end early because the 896 KiB budget counts both JSON and escaped text copies. `truncated` flags clipping, not pagination. Pass a non-null `next_offset` as `offset` with the same filters; appends can shift pages.
 
 ## Admin mutations
 
