@@ -222,6 +222,86 @@ async fn background_start_builds_only_clients_that_are_not_started() {
         .unwrap();
 }
 
+/// RT-01: close joins stored backgrounds without holding the state lock across
+/// the join, even when a background task ignores cancellation and parks close.
+#[tokio::test]
+async fn close_joins_backgrounds_without_holding_the_state_lock() {
+    use tokio::task::JoinHandle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let parked: JoinHandle<()> = tokio::spawn(async move {
+        // Ignores cancellation: close must join it without holding the state lock.
+        let _ = release_rx.await;
+    });
+    registry.joins.lock().await.push(parked);
+
+    let closer = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.close().await }
+    });
+    // Wait until close marks the registry closed (starts joining).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = registry.state.lock().await;
+            if state.closed {
+                break;
+            }
+            drop(state);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close never marked the registry closed");
+    // Parked handle is still unfinished while close is parked in the join.
+    assert!(!closer.is_finished());
+    // Close parked in the join: it must not hold the state lock across it.
+    let state = tokio::time::timeout(Duration::from_millis(100), registry.state.lock())
+        .await
+        .expect("close holds the state lock while joining backgrounds");
+    assert!(state.start_retries.is_empty());
+    drop(state);
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closer)
+        .await
+        .expect("close never finished after the background task ended")
+        .unwrap()
+        .unwrap();
+    assert!(registry.joins.lock().await.is_empty());
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_background_start_is_retried_until_the_member_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    registry.revive_hook = Some(Arc::new(|| Box::pin(async { Ok(()) })));
+    registry.retry_interval = Duration::ZERO;
+    let entry = failed_entry_with_tunnel(&registry, dir.path(), "retry-me").await;
+    let registry = Arc::new(registry);
+
+    let pre = Some(endpoint("retry-me"));
+    let _ = registry.start_background(vec![endpoint("retry-me")]).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !registry.is_ready(&pre).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the failed member never came back");
+    assert!(!entry.state.lock().await.failed);
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(registry.state.lock().await.start_retries.is_empty());
+}
+
 #[tokio::test]
 async fn overlapping_background_starts_deduplicate_endpoints() {
     let dir = tempfile::tempdir().unwrap();
@@ -335,13 +415,10 @@ async fn background_start_limit_is_shared_across_batches() {
         let batch_b: Vec<_> = names[3..].iter().map(|name| endpoint(name)).collect();
         tokio::join!(a.start_background(batch_a), b.start_background(batch_b))
     };
-    // Park every constructor before releasing any, deterministically. All
-    // six entry locks held means each select_inner branch was polled (each
-    // holds its entry lock while running: in the hook or waiting for a
-    // shared permit); with the shared semaphore exactly three constructors
-    // have spawned at that point — a removed or per-batch semaphore lets
-    // all six spawn, failing this check before the gate opens. Bounded so a
-    // regression cannot hang the test.
+    // Park every constructor before releasing any. All six entry locks held
+    // means each select_inner branch was polled; with the shared semaphore
+    // exactly three constructors have spawned — a removed or per-batch
+    // semaphore lets all six spawn. Bounded so a regression cannot hang.
     let park = tokio::time::timeout_at(Instant::now() + Duration::from_secs(10), async {
         loop {
             let mut all_held = true;
@@ -369,11 +446,8 @@ async fn background_start_limit_is_shared_across_batches() {
         "only START_CONCURRENCY constructors spawn while the rest wait for permits"
     );
     // A real on-demand first-use selection now contends with the held
-    // background slots. Queued is a state, not a delay: the selection has
-    // reserved its entry and holds the entry state lock while waiting on
-    // the semaphore (`select_inner` waits for the permit under that lock —
-    // nothing else holds a fresh entry's lock), so try_lock failing on an
-    // unfinished selection proves it is queued on the shared limit.
+    // background slots. try_lock failing on an unfinished selection proves
+    // it is queued on the shared limit (it holds the entry state lock).
     let on_demand = tokio::spawn({
         let registry = Arc::clone(&registry);
         async move { registry.select_endpoint(Some(endpoint("ondemand"))).await }
@@ -412,9 +486,7 @@ async fn background_start_limit_is_shared_across_batches() {
         !registry.is_ready(&Some(endpoint("ondemand"))).await,
         "a queued owner is not ready"
     );
-    // All six constructors are parked; release them together so the parked
-    // three and the permit-waiting three still contend for one shared limit
-    // (a per-batch limit would run 6).
+    // Release all six together: they still contend for one shared limit.
     gate_tx.send(true).ok();
     for handle in [done_a, done_b].into_iter().flatten() {
         handle.await.unwrap();
@@ -466,8 +538,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
 }
 
 /// Abnormal background batch (injected panic after its constructors really
-/// completed, no network): the batch logs a safe event, the production
-/// `pre-pool-start` supervision scan classifies the monitor as panicked and
+/// completed): the supervision scan classifies the monitor as panicked,
 /// retains it payload-free for the join, and close still fails via the
 /// stored batch handle carrying the original panic.
 #[tokio::test]
@@ -492,12 +563,10 @@ async fn abnormal_background_batch_is_visible_to_supervision_and_to_close() {
         .start_background(vec![endpoint("abnormal")])
         .await
         .expect("one fresh client");
-    // Production registration path (phase_launch_producers): the monitor is
-    // a finite named producer under runtime supervision.
+    // Production registration path: a finite named producer under supervision.
     owner.add_finite_named("pre-pool-start", start);
 
-    // Actual supervision scan (the production reap tick), driven repeatedly
-    // under a bounded wait until the abnormal monitor is reaped.
+    // Actual supervision scan, driven repeatedly until the monitor is reaped.
     tokio::time::timeout(Duration::from_secs(60), async {
         while owner.has_retained_handle().await {
             owner.supervise_once().await;
@@ -521,16 +590,15 @@ async fn abnormal_background_batch_is_visible_to_supervision_and_to_close() {
     // Payload-free: the retained error never carries the injected payload.
     assert!(!format!("{retained}").contains("injected"));
     let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
-    // The supervision event is logged by `supervise_once`, called from this
-    // test — no dependence on a subscriber inside spawned futures.
+    // Logged by `supervise_once`, called from this test directly.
     assert!(log.contains("panicked while serving"));
     assert!(log.contains("pre-pool-start"));
     assert!(log.contains("task_id"));
     // Nothing retained or logged leaks the injected payload.
     assert!(!log.contains("injected background batch panic"));
 
-    // The original panic is preserved on the stored batch handle: the
-    // registry close reports it, exactly once, through `close_failed`.
+    // The original panic is preserved on the stored batch handle, reported
+    // exactly once through `close_failed`.
     let close = registry.close().await;
     assert!(
         close.is_err(),
@@ -924,6 +992,8 @@ fn assert_running_at(handle: &crate::ServerHandle, port: Option<u16>) {
                 );
             }
         }
-        status => panic!("expected Running with actual bound address, got {status:?}"),
+        status => {
+            panic!("expected Running with actual bound address, got {status:?}")
+        }
     }
 }

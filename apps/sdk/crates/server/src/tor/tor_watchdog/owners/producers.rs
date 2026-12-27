@@ -724,7 +724,7 @@ mod tests {
             }),
         );
         // Finite one-shot completion is expected and stays silent.
-        owner.add_finite_named("finite-ok", tokio::spawn(async {}));
+        owner.add_finite_named("one-shot-ok", tokio::spawn(async {}));
 
         ok_tx.send(()).unwrap();
         panic_tx.send(()).unwrap();
@@ -751,7 +751,7 @@ mod tests {
         assert!(log.contains("task_id"));
         // Panic payloads are never logged; the finite completion stays silent.
         assert!(!log.contains("supervision payload secret"));
-        assert!(!log.contains("finite-ok"));
+        assert!(!log.contains("one-shot-ok"));
 
         // The panic is retained for the terminal shutdown join.
         assert_eq!(owner.supervised_failure_count(), 1);

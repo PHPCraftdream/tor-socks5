@@ -54,6 +54,10 @@ impl Default for LogConfig {
         targets.insert("socks5_proxy".to_string(), "debug".to_string());
         targets.insert("arti_wrapper".to_string(), "debug".to_string());
         targets.insert("bridge_line".to_string(), "debug".to_string());
+        // Without an explicit target it inherits the level of `socks5_proxy`
+        // (`debug` here), whose debug lines disclose the full origin address
+        // (IP:port, onion service name) of every client connection.
+        targets.insert("tor_socks5_server".to_string(), "info".to_string());
         targets.insert("tor_".to_string(), "warn".to_string());
         targets.insert("arti_".to_string(), "warn".to_string());
         Self {

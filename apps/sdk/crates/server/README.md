@@ -43,6 +43,13 @@ Owner storage has a process-lifetime quarantine of 15 slots. Each run that alloc
 
 The library does not load the config file: the host loads `Config` and must pass an associated path via `config_path`. Process-wide tracing/subscriber setup, rustls crypto-provider installation, child-process binding, `NO_COLOR` handling, OS signal registration, and CLI/service management remain host responsibilities.
 
+## Pre-pool rotation behavior
+
+Two cases do not rotate a connection to the next member of a pre pool:
+
+- **Unassigned timeout.** The setup deadline wraps the whole connector, including the post pool, so a timeout cannot be attributed to the pre proxy. Such timeouts are scored `NotProxy` and stop the rotation without quarantining the member.
+- **Failed secondary bootstrap.** A member other than the main one whose background bootstrap fails keeps its retained tunnel and retries starting every 30 seconds, independently of quarantine. Only a client that cannot start behind its pre proxy is scored `ProxyHard` and quarantined until the direct proxy probe answers again.
+
 ## Internal compatibility surface
 
 The server implementation tree and `run_server` are internal, not part of the SDK API; there is no compatibility export at the crate root.

@@ -244,7 +244,10 @@ pub struct TorTunnel {
 }
 
 mod bootstrap_event;
+mod isolation;
 use bootstrap_event::emit_bootstrap_event;
+use isolation::stream_prefs;
+pub use isolation::AccountIsolation;
 
 /// Render an error plus its whole `source()` chain into one line
 /// ("msg: cause: cause") — thiserror's `Display` stops at the top layer,
@@ -377,6 +380,33 @@ impl TorTunnel {
                 port,
                 source,
             })
+    }
+
+    /// [`connect`] with optional per-account stream isolation.
+    ///
+    /// `Some(iso)` pins the stream to `iso`'s isolation group, so streams of
+    /// one authenticated account share circuits only with each other; `None`
+    /// keeps the stock shared-circuit behavior used by anonymous traffic.
+    pub async fn connect_isolated(
+        &self,
+        host: &str,
+        port: u16,
+        iso: Option<&AccountIsolation>,
+    ) -> Result<DataStream> {
+        match iso {
+            Some(iso) => {
+                let prefs = stream_prefs(Some(iso));
+                self.inner
+                    .connect_with_prefs((host, port), &prefs)
+                    .await
+                    .map_err(|source| TorError::Connect {
+                        host: host.to_string(),
+                        port,
+                        source,
+                    })
+            }
+            None => self.connect(host, port).await,
+        }
     }
 
     /// Access the inner `TorClient` for features not exposed by the wrapper.
@@ -770,7 +800,10 @@ mod pre_endpoint;
 mod routed_stream;
 mod validate;
 pub use blame::{is_pre_path_failure, PostBlame, PostFailure};
-pub use post_endpoint::{connect_post_proxy, connect_post_proxy_blamed, connect_post_socks};
+pub use post_endpoint::{
+    connect_post_proxy, connect_post_proxy_blamed, connect_post_proxy_blamed_isolated,
+    connect_post_socks,
+};
 pub use post_pool::{spawn_post_prober, PostPools};
 pub use post_probe::{probe_post_proxy, probe_proxy_direct, ProxyProbe};
 pub use pre_endpoint::Socks5PreEndpoint;
@@ -942,32 +975,16 @@ fn build_config(settings: &Settings) -> Result<TorClientConfig> {
 #[cfg(test)]
 mod tests;
 
-// Offline, in-file tests: outside any `#[tokio::test]`, there is no entered
-// Tokio runtime, so every constructor must fail with `BuildConfig` instead of
-// panicking.
+// Offline: with no entered Tokio runtime every constructor must fail with
+// `BuildConfig` instead of panicking.
 #[cfg(test)]
 #[test]
-fn create_unbootstrapped_without_tokio_runtime_returns_build_config() {
-    assert!(matches!(
-        TorTunnel::create_unbootstrapped(TorClientConfig::default()),
-        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
-    ));
-}
-
-#[cfg(test)]
-#[test]
-fn create_unbootstrapped_with_without_tokio_runtime_returns_build_config() {
-    assert!(matches!(
-        TorTunnel::create_unbootstrapped_with(Settings::default()),
-        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
-    ));
-}
-
-#[cfg(test)]
-#[test]
-fn create_manual_with_without_tokio_runtime_returns_build_config() {
-    assert!(matches!(
-        TorTunnel::create_manual_with(Settings::default()),
-        Err(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")
-    ));
+fn constructors_without_tokio_runtime_return_build_config() {
+    for error in [
+        TorTunnel::create_unbootstrapped(TorClientConfig::default()).err(),
+        TorTunnel::create_unbootstrapped_with(Settings::default()).err(),
+        TorTunnel::create_manual_with(Settings::default()).err(),
+    ] {
+        assert!(matches!(error, Some(TorError::BuildConfig(msg)) if msg.contains("Tokio runtime")));
+    }
 }
