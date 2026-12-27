@@ -101,3 +101,38 @@ pub fn validate_startup_config(
         upstream,
     )
 }
+
+/// Validate a startup configuration before the server is spawned, applying
+/// upstream CLI overrides.
+///
+/// Like [`validate_startup_config`], but instead of a plain upstream flag,
+/// takes the CLI upstream overrides `(address, user, pass,
+/// force_disable)` and resolves them against `cfg.upstream` using the same
+/// "CLI overrides config" rule as the server startup path. The resolved
+/// "upstream enabled" decision feeds the same validation checks.
+///
+/// `config_path` is the path the configuration was loaded from (used for
+/// route ownership diagnostics).
+///
+/// # Errors
+///
+/// Returns an error describing the first validation failure encountered,
+/// including an invalid resolved upstream address or credentials.
+pub fn validate_startup_config_with_upstream_overrides(
+    cfg: &Config,
+    users: &auth::UsersConfig,
+    config_path: &std::path::Path,
+    upstream: (Option<&str>, Option<&str>, Option<&str>, bool),
+    pt: &PtBinary,
+) -> anyhow::Result<()> {
+    let (cli_address, cli_user, cli_pass, force_disable) = upstream;
+    let has_upstream = upstream::pick_upstream(
+        &cfg.upstream,
+        cli_address,
+        cli_user,
+        cli_pass,
+        force_disable,
+    )?
+    .is_some();
+    validate_startup_config(cfg, users, config_path, has_upstream, pt)
+}

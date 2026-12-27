@@ -9,16 +9,16 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use tor_socks5::auth::UsersConfig;
-use tor_socks5_server::{validate_startup_config, PtBinary};
 
-use super::Action;
+use super::{Action, LaunchOverrides};
 use crate::config::{Config, OnionServiceEntry, OnionServicePort};
 
-pub(super) fn run(
+pub(super) fn run_with_launch(
     path: &Path,
     action: Action,
     args: Value,
     active_mcp: SocketAddr,
+    launch: &LaunchOverrides,
 ) -> Result<Value, &'static str> {
     let fields = args.as_object().ok_or("Expected object arguments")?;
     let main_cfg = main_snapshot(path)?;
@@ -79,7 +79,7 @@ pub(super) fn run(
                 });
                 let mut prospective = main_cfg.clone();
                 prospective.onion_services = services.clone();
-                validate_prospective(&prospective, path)?;
+                validate_prospective(&prospective, path, launch)?;
                 Ok(())
             })
             .map_err(|err| {
@@ -162,7 +162,7 @@ pub(super) fn run(
                 }
                 let mut prospective = main_cfg.clone();
                 prospective.onion_services = services.clone();
-                validate_prospective(&prospective, path)?;
+                validate_prospective(&prospective, path, launch)?;
                 Ok(())
             })
             .map_err(|err| {
@@ -215,18 +215,34 @@ impl std::error::Error for ProspectiveStartupError {}
 /// with (for example global `pre_proxies` combined with an enabled onion
 /// service) before the change is written. Raw validator details are not
 /// surfaced to MCP callers.
-fn validate_prospective(cfg: &Config, path: &Path) -> Result<(), anyhow::Error> {
-    let users = UsersConfig::load(&UsersConfig::resolve_path(path)).map_err(|_| {
-        anyhow::Error::msg("Unable to read the users file; refusing to change onion services")
-    })?;
-    validate_startup_config(
-        cfg,
-        &users,
-        path,
-        cfg.upstream.enabled,
-        &PtBinary::Environment,
-    )
-    .map_err(|_| anyhow::Error::new(ProspectiveStartupError))
+fn validate_prospective(
+    cfg: &Config,
+    path: &Path,
+    launch: &LaunchOverrides,
+) -> Result<(), anyhow::Error> {
+    // The registry the next startup would actually load: default and empty
+    // when auth is disabled, so the configured file is never read or created
+    // for a server that will not use it.
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&super::startup_users_path(path, cfg)).map_err(|_| {
+            anyhow::Error::msg("Unable to read the users file; refusing to change onion services")
+        })?
+    } else {
+        UsersConfig::default()
+    };
+    launch
+        .validate(cfg, &users, path)
+        .map_err(|_| anyhow::Error::new(ProspectiveStartupError))
+}
+
+#[cfg(test)]
+fn run(
+    path: &Path,
+    action: Action,
+    args: Value,
+    active_mcp: SocketAddr,
+) -> Result<Value, &'static str> {
+    run_with_launch(path, action, args, active_mcp, &LaunchOverrides::default())
 }
 
 fn exact(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'static str> {

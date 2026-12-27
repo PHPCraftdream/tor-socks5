@@ -8,6 +8,8 @@ mod manage;
 mod snapshot;
 mod tools;
 
+pub(crate) use manage::LaunchOverrides;
+
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -49,6 +51,7 @@ pub(crate) async fn bind(
     config_path: std::path::PathBuf,
     status: watch::Receiver<ServerStatus>,
     metrics: watch::Receiver<Option<ServerMetrics>>,
+    launch: LaunchOverrides,
 ) -> anyhow::Result<Endpoint> {
     anyhow::ensure!(cfg.mcp.enabled, "MCP listener is disabled");
     cfg.mcp.validate()?;
@@ -57,7 +60,7 @@ pub(crate) async fn bind(
     let config_path = std::path::absolute(config_path)?;
     let service = signed_service(
         layer,
-        tools::Tools::new(cfg, status, metrics, config_path, audit),
+        tools::Tools::new(cfg, status, metrics, config_path, audit).with_launch_overrides(launch),
     );
     Ok(Endpoint { listener, service })
 }

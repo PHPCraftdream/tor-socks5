@@ -96,6 +96,8 @@ fn validate_setting(key: &str, v: &Value) -> Result<(), &'static str> {
         {
             Ok(())
         }
+        "watchdog.enabled" if v == &Value::Bool(true) => Ok(()),
+        "watchdog.enabled" => Err("watchdog.enabled may only be true"),
         // Soft-failover knobs tune when the watchdog signals a guard failure,
         // which influences arti's later guard selection among the configured
         // bridges; they add no endpoints.
@@ -240,7 +242,9 @@ mod tests {
         assert!(validate_setting("watchdog.rebuild_cooldown_secs", &json!(10)).is_ok());
         assert!(validate_setting("watchdog.rebuild_cooldown_secs", &json!(86400)).is_ok());
         assert!(validate_setting("watchdog.rebuild_cooldown_secs", &json!(9)).is_err());
+        assert!(validate_setting("watchdog.enabled", &json!(true)).is_ok());
         assert!(validate_setting("watchdog.enabled", &json!(false)).is_err());
+        assert!(validate_setting("watchdog.enabled", &json!("yes")).is_err());
         assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!(1)).is_ok());
         assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!(20)).is_ok());
         assert!(validate_setting("watchdog.failover_min_circuit_fails", &json!(0)).is_err());
@@ -420,5 +424,31 @@ mod tests {
             json!({"key":"tor.guard_spread","value":2}),
         )
         .expect("guard spread write");
+    }
+    #[test]
+    fn watchdog_enabled_is_true_only_and_persists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.ktav");
+        std::fs::write(&path, "watchdog.enabled: false\n").expect("seed config");
+        run(
+            &path,
+            Action::ConfigSet,
+            json!({"key":"watchdog.enabled","value":true}),
+        )
+        .expect("watchdog enabled write");
+        let cfg = Config::load_with_override(Some(&path))
+            .expect("typed re-read")
+            .into_config();
+        assert!(cfg.watchdog.enabled);
+        for bad in [json!(false), json!("true")] {
+            let before = std::fs::read(&path).expect("read before");
+            assert!(run(
+                &path,
+                Action::ConfigSet,
+                json!({"key":"watchdog.enabled","value":bad})
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&path).expect("read after"), before);
+        }
     }
 }

@@ -27,7 +27,6 @@ use std::path::Path;
 use tor_socks5::auth::UsersConfig;
 use tor_socks5::config::{default_bridge_sources, BridgeSource, Config};
 use tor_socks5::persist::{PathLock, CLI_LOCK_WAIT};
-use tor_socks5_server::{validate_startup_config, PtBinary};
 
 const MAX_SOURCES: usize = 16;
 
@@ -41,7 +40,11 @@ const MAX_MIN_ALIVE: u64 = 128;
 /// buffering, never yield more bridges.
 const MAX_MAX_BODY_MIB: u64 = 64;
 
-pub(super) fn run(path: &Path, args: Value) -> Result<Value, &'static str> {
+pub(super) fn run(
+    path: &Path,
+    args: Value,
+    launch: &super::LaunchOverrides,
+) -> Result<Value, &'static str> {
     let o = args.as_object().ok_or("Expected object arguments")?;
     if o.len() != 2 || !o.contains_key("key") || !o.contains_key("value") {
         return Err("Unexpected or missing arguments");
@@ -78,17 +81,19 @@ pub(super) fn run(path: &Path, args: Value) -> Result<Value, &'static str> {
     // Full startup validation, including per-user custom pre/post routes that
     // the scalar checks above cannot see. A static reason only: the detailed
     // validator message may quote user or pool material that must not reach
-    // the MCP caller.
-    let users = UsersConfig::load(&UsersConfig::resolve_path(path))
-        .map_err(|_| "Bridge configuration unavailable")?;
-    validate_startup_config(
-        &cfg,
-        &users,
-        path,
-        cfg.upstream.enabled,
-        &PtBinary::Environment,
-    )
-    .map_err(|_| "Change would make the startup configuration invalid")?;
+    // the MCP caller. The registry is read at the path the next startup would
+    // resolve (`auth.users_file` anchored at the main config, else the
+    // sibling default); with auth disabled the next startup loads no
+    // registry, so the configured file is never read.
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&super::startup_users_path(path, &cfg))
+            .map_err(|_| "Bridge configuration unavailable")?
+    } else {
+        UsersConfig::default()
+    };
+    launch
+        .validate(&cfg, &users, path)
+        .map_err(|_| "Change would make the startup configuration invalid")?;
 
     cfg.write_bridges(path)
         .map_err(|_| "Bridge configuration unavailable")?;
@@ -249,6 +254,10 @@ mod tests {
         run(path, json!({"key": key, "value": value}))
     }
 
+    fn run(path: &Path, args: Value) -> Result<Value, &'static str> {
+        super::run(path, args, &super::super::LaunchOverrides::default())
+    }
+
     #[test]
     fn allowlist_and_bounds() {
         let numerics: &[(&str, u64, u64)] = &[
@@ -390,5 +399,38 @@ mod tests {
         assert!(set(&path, "bridges.sources", json!("all")).is_err());
         assert!(run(&path, json!({"key":"bridges.min_alive"})).is_err());
         assert_eq!(std::fs::read(Config::bridges_path(&path)).unwrap(), before);
+    }
+
+    /// #763: with auth enabled, a corrupted configured registry must fail the
+    /// prospective check (and leave the bridges file untouched); with auth
+    /// disabled the same file is never read and the same edit persists.
+    #[test]
+    fn invalid_users_registry_gates_only_while_auth_enabled() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("proxy.ktav");
+        let configured = dir.path().join("custom.ktav");
+        std::fs::write(&configured, "this is not a registry\n[[\n").unwrap();
+        // The sibling default stays absent on purpose: only the configured
+        // `auth.users_file` is resolved at startup.
+        let main = |enabled: bool| {
+            format!(
+                "listen: 127.0.0.1:1080\nauth.enabled: {enabled}\nauth.users_file: custom.ktav\n"
+            )
+        };
+        std::fs::write(&path, main(true)).unwrap();
+
+        assert_eq!(
+            set(&path, "bridges.min_alive", json!(4)),
+            Err("Bridge configuration unavailable")
+        );
+        // Refused before any write: the sibling bridges file was never created.
+        assert!(!Config::bridges_path(&path).exists());
+
+        std::fs::write(&path, main(false)).unwrap();
+        set(&path, "bridges.min_alive", json!(4)).unwrap();
+        let cfg = Config::load_with_override(Some(&path))
+            .unwrap()
+            .into_config();
+        assert_eq!(cfg.bridges.min_alive, 4);
     }
 }
