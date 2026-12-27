@@ -825,10 +825,10 @@ fn real_cli_writers_preserve_allowed_clients() {
 #[test]
 fn add_rejects_invalid_username() {
     for (name, needle) in [
-        ("", "must not be empty"),
-        (&"x".repeat(256), "too long"),
-        ("bad:name", "colon or control"),
-        ("bad\u{7}name", "colon or control"),
+        ("", "invalid user name"),
+        (&"x".repeat(256), "invalid user name"),
+        ("bad:name", "invalid user name"),
+        ("bad\u{7}name", "invalid user name"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = tmp_users_path(dir.path());

@@ -390,3 +390,143 @@ fn a_broken_services_file_is_replaced_by_the_saved_services() {
     assert_eq!(stored[0].nickname, "web");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A hand-kept file: `alpha` states no `enabled` (the default is true) and
+/// a `##` comment sits between the entries.
+fn hand_kept_file() -> &'static str {
+    "services: [\n\
+\t{\n\
+\t\tnickname: alpha\n\
+\t\tports: [ 80=127.0.0.1:8080 ]\n\
+\t}\n\
+\t## alpha is the public face; beta stays internal\n\
+\t{\n\
+\t\tnickname: beta\n\
+\t\tports: [ 81=127.0.0.1:8081 ]\n\
+\t}\n\
+]\n"
+}
+
+fn write_hand_kept(dir: &std::path::Path, tag: &str) -> PathBuf {
+    let path = dir.join(format!("tor-socks5-{tag}.ktav"));
+    fs::write(Config::onion_path(&path), hand_kept_file()).unwrap();
+    path
+}
+
+#[test]
+fn removing_a_service_keeps_the_comment_and_the_omitted_default() {
+    let dir = tmp_dir("remove-omitted-default");
+    let path = write_hand_kept(&dir, "remove");
+    let onion_path = Config::onion_path(&path);
+
+    // Before the fix, the survivor's omitted `enabled` made its raw text
+    // differ from the canonical rendering, so the removal fell back to a
+    // whole-file rewrite that dropped the comment and wrote `enabled`.
+    Config::update_onion_services(&path, |services| {
+        services.retain(|service| service.nickname != "alpha");
+        Ok(())
+    })
+    .unwrap();
+
+    let text = fs::read_to_string(&onion_path).unwrap();
+    assert!(
+        text.contains("## alpha is the public face; beta stays internal"),
+        "{text}"
+    );
+    // The untouched survivor keeps its raw prose: no `enabled` line, and
+    // the port mapping in the operator's spelling.
+    assert!(!text.contains("enabled:"), "{text}");
+    assert!(text.contains("ports: [ 81=127.0.0.1:8081 ]"), "{text}");
+    assert!(!text.contains("nickname: alpha"), "{text}");
+    let stored = Config::read_onion_services(&path).unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].nickname, "beta");
+    assert!(stored[0].enabled, "an omitted enabled defaults to true");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adding_a_service_keeps_the_comment_and_the_omitted_default() {
+    let dir = tmp_dir("add-omitted-default");
+    let path = write_hand_kept(&dir, "add");
+
+    Config::update_onion_services(&path, |services| {
+        services.push(entry("api", None, None));
+        Ok(())
+    })
+    .unwrap();
+
+    let text = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    assert!(
+        text.contains("## alpha is the public face; beta stays internal"),
+        "{text}"
+    );
+    // Neither survivor gained an explicit `enabled`; only the new entry
+    // states one (as the canonical rendering always does).
+    assert_eq!(text.matches("enabled:").count(), 1, "{text}");
+    let stored = Config::read_onion_services(&path).unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|s| s.nickname.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta", "api"]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn changing_a_service_keeps_the_comment_inside_it() {
+    let dir = tmp_dir("change-inner-comment");
+    let path = dir.join("tor-socks5.ktav");
+    let hand = "services: [\n\
+\t{\n\
+\t\tnickname: web\n\
+\t\t## web is rate limited upstream\n\
+\t\tports: [ 81=127.0.0.1:8081 ]\n\
+\t}\n\
+]\n";
+    fs::write(Config::onion_path(&path), hand).unwrap();
+
+    let mut changed = entry("web", None, None);
+    changed.ports[0] = OnionServicePort {
+        onion_port: 80,
+        target: "127.0.0.1:8080".to_owned(),
+    };
+    Config::write_onion_services(&path, &[changed]).unwrap();
+
+    let text = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    assert!(text.contains("## web is rate limited upstream"), "{text}");
+    assert!(text.contains("80=127.0.0.1:8080"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_change_that_would_lose_comments_is_refused_not_rewritten() {
+    let dir = tmp_dir("refuse");
+    let path = dir.join("tor-socks5.ktav");
+    // A comment inside the `ports` list: no leaf edit can rebuild that
+    // list, so the update must fail instead of silently rewriting the
+    // file without it.
+    let hand = "services: [\n\
+\t{\n\
+\t\tnickname: web\n\
+\t\tports: [\n\
+\t\t\t80=127.0.0.1:8080\n\
+\t\t\t## a second target is planned\n\
+\t\t\t81=127.0.0.1:8081\n\
+\t\t]\n\
+\t}\n\
+]\n";
+    fs::write(Config::onion_path(&path), hand).unwrap();
+    let before = fs::read_to_string(Config::onion_path(&path)).unwrap();
+
+    let error = Config::write_onion_services(&path, &[entry("web", None, None)]).unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("comments"), "{error}");
+    assert_eq!(
+        fs::read_to_string(Config::onion_path(&path)).unwrap(),
+        before
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -36,6 +36,11 @@ pub enum RegistryError {
     /// The account does not exist.
     #[error("user \"{0}\" does not exist")]
     NotFound(String),
+    /// The user name failed validation (empty, over 255 bytes, or
+    /// containing a colon or control character). Deliberately payload-free:
+    /// the rejected name is never echoed back.
+    #[error("invalid user name: must be 1-255 UTF-8 bytes with no colon or control characters")]
+    InvalidName,
     /// An empty password was given.
     #[error("password must not be empty")]
     EmptyPassword,
@@ -48,6 +53,12 @@ pub enum RegistryError {
     /// The endpoints do not form a valid pool.
     #[error("{0}")]
     InvalidPool(String),
+    /// The removal would leave the registry empty.
+    #[error("cannot remove the last user")]
+    LastAccount,
+    /// The prospective registry failed the caller's pre-commit check.
+    #[error(transparent)]
+    Prospective(anyhow::Error),
     /// The password exceeded the 255-byte limit.
     #[error("password too long ({} bytes, max 255)", .0)]
     PasswordTooLong(usize),
@@ -173,7 +184,7 @@ impl Registry {
 
     /// Fail with [`RegistryError::AlreadyExists`] when `name` is taken.
     pub fn ensure_absent(&self, name: &str) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         match self.load()?.find(name) {
             Some(_) => Err(RegistryError::AlreadyExists(name.to_string())),
             None => Ok(()),
@@ -182,7 +193,7 @@ impl Registry {
 
     /// Fail with [`RegistryError::NotFound`] when `name` is unknown.
     pub fn ensure_present(&self, name: &str) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         match self.load()?.find(name) {
             Some(_) => Ok(()),
             None => Err(RegistryError::NotFound(name.to_string())),
@@ -210,11 +221,16 @@ impl Registry {
     }
 
     /// One transaction on the named account.
+    ///
+    /// `name` is validated before the lock is taken so an invalid name
+    /// reports [`RegistryError::InvalidName`] instead of routing through
+    /// the lock, file I/O, or a misleading `NotFound`.
     fn with_user<T>(
         &self,
         name: &str,
         change: impl FnOnce(&mut User) -> T,
     ) -> Result<T, RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         self.transact(|users| {
             let user = users
                 .find_mut(name)
@@ -246,7 +262,7 @@ impl Registry {
     /// Create an account with the given password. The password is hashed
     /// (Argon2id) before the lock is taken.
     pub fn add(&self, new: NewUser, password: &str) -> Result<(), RegistryError> {
-        validate_name(&new.name)?;
+        validate_name(&new.name).map_err(|_| RegistryError::InvalidName)?;
         Self::password(password)?;
         let hash = compute_hash(password)?;
         self.insert(new.into_user(hash))
@@ -256,12 +272,30 @@ impl Registry {
     /// the first non-empty one presented at login is adopted and persisted
     /// as the real hash.
     pub fn add_init(&self, new: NewUser) -> Result<(), RegistryError> {
-        validate_name(&new.name)?;
+        validate_name(&new.name).map_err(|_| RegistryError::InvalidName)?;
         self.insert(new.into_user(INIT_SENTINEL.to_string()))
+    }
+
+    /// Remove an account unless doing so would leave the registry empty.
+    /// The count and removal are one locked transaction, preventing a remote
+    /// mutation from switching startup into anonymous mode.
+    pub fn remove_unless_last(&self, name: &str) -> Result<(), RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
+        self.transact(|users| {
+            if !users.users.iter().any(|user| user.name == name) {
+                return Err(RegistryError::NotFound(name.to_string()));
+            }
+            if users.users.len() <= 1 {
+                return Err(RegistryError::LastAccount);
+            }
+            users.users.retain(|user| user.name != name);
+            Ok(())
+        })
     }
 
     /// Remove an account.
     pub fn remove(&self, name: &str) -> Result<(), RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         self.transact(|users| {
             let before = users.users.len();
             users.users.retain(|user| user.name != name);
@@ -279,10 +313,36 @@ impl Registry {
     /// transaction just published, and would wrongly reject the
     /// legitimate case of rotating a password to the same value.
     pub fn set_password(&self, name: &str, password: &str) -> Result<(), RegistryError> {
-        validate_name(name)?;
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
         Self::password(password)?;
         let new_hash = compute_hash(password)?;
         self.with_user(name, |user| user.hash = new_hash)
+    }
+
+    /// Set the pool of one hop; `None` inherits the global pool.
+    ///
+    /// `check` runs on the edited registry after the attribute change and
+    /// before the save is published, still under the registry lock, so a
+    /// vetoed edit leaves the file untouched.
+    pub fn set_proxies_checked(
+        &self,
+        name: &str,
+        hop: Hop,
+        setting: Option<PoolOverride>,
+        check: impl FnOnce(&UsersConfig) -> anyhow::Result<()>,
+    ) -> Result<(), RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
+        self.transact(|users| {
+            let user = users
+                .find_mut(name)
+                .ok_or_else(|| RegistryError::NotFound(name.to_string()))?;
+            match hop {
+                Hop::Pre => user.pre_proxies = setting,
+                Hop::Post => user.post_proxies = setting,
+            }
+            check(users).map_err(RegistryError::Prospective)?;
+            Ok(())
+        })
     }
 
     /// Set the pool of one hop; `None` inherits the global pool.
@@ -292,15 +352,43 @@ impl Registry {
         hop: Hop,
         setting: Option<PoolOverride>,
     ) -> Result<(), RegistryError> {
-        self.with_user(name, |user| match hop {
-            Hop::Pre => user.pre_proxies = setting,
-            Hop::Post => user.post_proxies = setting,
+        self.set_proxies_checked(name, hop, setting, |_| Ok(()))
+    }
+
+    /// Set per-account client ACL; `None` inherits the unrestricted default.
+    pub fn set_allowed_clients(
+        &self,
+        name: &str,
+        setting: Option<client_acl::AllowedClients>,
+    ) -> Result<(), RegistryError> {
+        self.with_user(name, |user| user.allowed_clients = setting)
+    }
+
+    /// Enable or disable an account without removing it.
+    ///
+    /// `check` runs on the edited registry after the flag change and before
+    /// the save is published, still under the registry lock, so a vetoed
+    /// edit leaves the file untouched.
+    pub fn set_enabled_checked(
+        &self,
+        name: &str,
+        enabled: bool,
+        check: impl FnOnce(&UsersConfig) -> anyhow::Result<()>,
+    ) -> Result<(), RegistryError> {
+        validate_name(name).map_err(|_| RegistryError::InvalidName)?;
+        self.transact(|users| {
+            let user = users
+                .find_mut(name)
+                .ok_or_else(|| RegistryError::NotFound(name.to_string()))?;
+            user.is_enabled = enabled;
+            check(users).map_err(RegistryError::Prospective)?;
+            Ok(())
         })
     }
 
     /// Enable or disable an account without removing it.
     pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<(), RegistryError> {
-        self.with_user(name, |user| user.is_enabled = enabled)
+        self.set_enabled_checked(name, enabled, |_| Ok(()))
     }
 
     /// Allow or deny an account's `.onion` connections.

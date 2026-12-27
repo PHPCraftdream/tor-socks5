@@ -33,6 +33,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+/// Why a username failed validation. Carries no payload: the offending
+/// name is never echoed back (it may contain raw control bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("invalid user name: must be 1-255 UTF-8 bytes with no colon or control characters")]
+pub(crate) struct NameError;
+
 use super::user::User;
 use crate::compute_hash::validate_hash;
 use crate::state::INIT_SENTINEL;
@@ -44,18 +50,15 @@ const MAX_NAME_BYTES: usize = 255;
 /// Validate a username at load time: 1–255 UTF-8 bytes with no colon
 /// and no control characters (docs/guide/auth.md; a name must survive
 /// the SOCKS5 USER field and the Ktav file without ambiguity).
-pub(crate) fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<(), NameError> {
     if name.is_empty() {
-        anyhow::bail!("user name must not be empty");
+        return Err(NameError);
     }
     if name.len() > MAX_NAME_BYTES {
-        anyhow::bail!(
-            "user name too long ({} bytes, max {MAX_NAME_BYTES})",
-            name.len()
-        );
+        return Err(NameError);
     }
     if name.chars().any(|c| c == ':' || c.is_control()) {
-        anyhow::bail!("user name {name:?} must not contain a colon or control characters");
+        return Err(NameError);
     }
     Ok(())
 }
