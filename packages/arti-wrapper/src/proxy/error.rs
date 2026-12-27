@@ -154,3 +154,15 @@ pub enum TorError {
     #[error("bridge reachability check: live probe timed out after {0:?}")]
     BridgeCheckProbeTimeout(Duration),
 }
+
+impl TorError {
+    /// Arti's error kind for a failed [`crate::TorTunnel::connect`]. Unlike
+    /// `Display`, it names no destination.
+    pub fn connect_kind(&self) -> String {
+        use arti_client::HasKind as _;
+        match self {
+            Self::Connect { source, .. } => format!("{:?}", source.kind()),
+            _ => "other".to_owned(),
+        }
+    }
+}

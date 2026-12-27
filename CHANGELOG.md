@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Android: the connection recovers after the phone slept or changed network. New JNI calls `nativeNotifyNetworkEvent` and `nativeGetHealth` (see docs/android/embedding.md); the engine also detects its own sleep. A failed probe is retried within seconds instead of 45 s later, bridge warm-up no longer delays probing, and a channel reset that does not help is reported as `failed` so the app can restart the engine. Verification scratch directories left by older builds are removed at engine start.
+
 - Persistence hardening for guarded data files. Default creation (first run) and
   `service install` preserve an existing bridges file instead of overwriting it with
   defaults. When a sparse existing bridges file is saved, omitted keys that equal the
@@ -96,6 +98,9 @@ one at a time; where a lossless edit does not exist, that part is replaced as a 
 
 ### Fixed
 
+- Android engine: a failed connection is logged by its error kind only; the destination host and port no longer reach the system log.
+- Android engine: a connection closed by either side is no longer reported as `data relay failed: Stream not connected`, and bytes sent by the client after the remote ended the stream no longer cut off the rest of the answer.
+- Android engine: arti's own directory upkeep no longer reports the running engine as blocked.
 - Android: the engine saves its files again. Every save of the bridge health history and the DNS fallback cache failed with `lock() not supported`, because `std::fs::File::lock` is not implemented for Android; the bridges were ranked by whatever history the last working build had left, and the background circuit check kept picking the same bridges. File locks now go through `persist_lock::file_lock`, which calls `flock(2)` on Android, and a lint rejects the `std` methods elsewhere.
 
 ## [0.2.0] - 2026-10-12
