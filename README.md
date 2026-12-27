@@ -425,7 +425,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://check.torproject.org/
 > A working bridge is required to bootstrap. Once Tor is up, `tor-socks5 bridges fetch` can
 > discover more bridges for you.
 
-For optional authenticated monitoring, see [MCP setup](docs/mcp.md). The MCP admin interface exposes mutation tools that make persisted configuration changes; see the [admin mutation overview](docs/mcp.md#admin-mutations) for the tool list and the security and recovery boundaries.
+For optional authenticated monitoring, see [MCP setup](docs/mcp.md). The MCP admin interface exposes mutation tools that make persisted configuration changes; see the [admin mutation overview](docs/mcp.md#admin-mutations) for the tool list and the security and recovery boundaries. Admin `log_tail`/`log_search` read the configured log file and its rotation slots, refusing symlinks and special files (the log directory must be trusted); see [what clients can read](docs/mcp.md#what-clients-can-read).
 
 ## Configuration
 
