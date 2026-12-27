@@ -31,6 +31,9 @@ pub(super) const SETUP_DEADLINE: Duration = Duration::from_secs(120);
 /// start at most `START_CONCURRENCY` clients.
 const START_CONCURRENCY: usize = 3;
 
+/// How long a retry of a failed background start waits between attempts.
+const START_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
 struct Entry {
     pre: Option<Socks5PreEndpoint>,
     state: Mutex<EntryState>,
@@ -73,12 +76,13 @@ struct EntryState {
 struct State {
     closed: bool,
     entries: Vec<Arc<Entry>>,
-    /// Revive retries are owned here until close joins them. At most one
-    /// unfinished retry is retained per owner endpoint.
-    revivals: Vec<(Socks5PreEndpoint, Option<JoinHandle<()>>)>,
-    /// Background start tasks; each slot keeps its handle stored until a
-    /// close joins it (slots survive a cancelled close for a later attempt).
-    backgrounds: Vec<Arc<tokio::sync::Mutex<Option<JoinHandle<()>>>>>,
+    /// Endpoints with a revival retry in flight; one per endpoint at a time.
+    /// Unfinished revival tasks are stored and joined via the unified `joins`
+    /// storage, not here.
+    revivals: Vec<Socks5PreEndpoint>,
+    /// Endpoints with a retry loop for a failed background start in flight;
+    /// one loop per endpoint at a time. Cleared by close.
+    start_retries: Vec<Socks5PreEndpoint>,
 }
 
 #[cfg(test)]
@@ -97,10 +101,23 @@ pub(super) struct OwnerRegistry {
     global: TorHandle,
     settings: Option<Settings>,
     state: Mutex<State>,
+    /// Dedicated close storage for background task handles (revival retries
+    /// and background starts), separate from `state`. The state lock guard is
+    /// never held across an await; the `joins` guard is (close joins by
+    /// awaiting `&mut` handles in place), which is deadlock-free because
+    /// close sets `state.closed` before acquiring `joins`, so every
+    /// registration that reaches `joins` observes `closed` and returns
+    /// without it. Handles stay stored while awaited, so a cancelled join is
+    /// retried by a later close attempt. Lock order: `state` before `joins`,
+    /// never the reverse.
+    joins: Mutex<Vec<JoinHandle<()>>>,
     cancel: CancellationToken,
     close_failed: std::sync::atomic::AtomicBool,
     /// Rotation state of the pre pools in use; owners are its members' clients.
-    pre_scopes: route_pool::ScopeMap,
+    /// Shared with the server's publication validator via
+    /// [`Self::with_shared_pre_scopes`] so late-bound validation sees the
+    /// retained scopes.
+    pre_scopes: Arc<route_pool::ScopeMap>,
     /// Shared limit of concurrent alternate-client constructor starts across
     /// batches and first-use traffic (not the main client or revivals).
     start_permits: Arc<tokio::sync::Semaphore>,
@@ -118,6 +135,9 @@ pub(super) struct OwnerRegistry {
     /// wiring deterministically (no network, no timing).
     #[cfg(test)]
     test_panic_in_batch: std::sync::atomic::AtomicBool,
+    /// Test-only interval override for the background start retry loop.
+    #[cfg(test)]
+    retry_interval: Duration,
 }
 
 pub(super) struct Owner {
@@ -146,12 +166,15 @@ impl OwnerRegistry {
                 closed: false,
                 entries: Vec::new(),
                 revivals: Vec::new(),
-                backgrounds: Vec::new(),
+                start_retries: Vec::new(),
             }),
+            joins: Mutex::new(Vec::new()),
             cancel: CancellationToken::new(),
             start_permits: Arc::new(tokio::sync::Semaphore::new(START_CONCURRENCY)),
             close_failed: std::sync::atomic::AtomicBool::new(false),
-            pre_scopes: route_pool::ScopeMap::new(),
+            pre_scopes: Arc::new(route_pool::ScopeMap::new()),
+            #[cfg(test)]
+            retry_interval: START_RETRY_INTERVAL,
             #[cfg(test)]
             storage_quarantine: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
@@ -180,6 +203,15 @@ impl OwnerRegistry {
 
     pub(super) fn pre_scopes(&self) -> &route_pool::ScopeMap {
         &self.pre_scopes
+    }
+
+    /// Builder: replace the registry's pre-scope map with a shared one so
+    /// the server's publication validator can late-bind to the same retained
+    /// scopes. Preserves the existing constructors; call right after
+    /// `new_with_template` (or `new`).
+    pub(super) fn with_shared_pre_scopes(mut self, pre_scopes: Arc<route_pool::ScopeMap>) -> Self {
+        self.pre_scopes = pre_scopes;
+        self
     }
 
     pub(super) fn is_closing(&self) -> bool {
@@ -217,98 +249,197 @@ impl OwnerRegistry {
         self: &Arc<Self>,
         pres: Vec<Socks5PreEndpoint>,
     ) -> Option<JoinHandle<()>> {
+        // Keep repeated pool scans from accumulating finished handles. This
+        // runs before any cancelled check: reaping only awaits handles whose
+        // futures already completed, so it cannot block on a closing
+        // registry, and it keeps `joins` from growing without bound.
+        self.reap_finished_joins().await;
         let mut reserved = Vec::new();
         for pre in pres {
             if let Ok(Some(entry)) = self.reserve(Some(pre.clone())).await {
                 reserved.push(entry);
             }
         }
-        // One non-await region: schedule marks, task spawn and retention
-        // commit together, so cancelling the caller between them cannot
-        // strand scheduled-but-unstarted entries.
-        let mut state = self.state.lock().await;
-        if state.closed {
-            return None;
-        }
         let mut fresh = Vec::new();
-        for entry in reserved {
-            if let Ok(mut entry_state) = entry.state.try_lock() {
-                if !entry_state.attempted && !entry_state.scheduled {
-                    entry_state.scheduled = true;
-                    fresh.push(entry.pre.clone().expect("owner entry has an endpoint"));
+        let mut failed = Vec::new();
+        // Lexical block: both locks (`state` before `joins`) live and die
+        // inside it, so their guards end before any retry-scheduling await
+        // below and the lock order cannot cycle with the tasks it schedules.
+        let done_rx = {
+            // Pending and failed starts are told apart in a single pass over
+            // the reserved entries: only a finished, failed start is
+            // scheduled for a retry here; a client still starting keeps its
+            // in-flight construction.
+            let state = self.state.lock().await;
+            if state.closed {
+                return None;
+            }
+            // `joins` is acquired while the state lock is already held,
+            // BEFORE any scheduled mark is written. Waiting here is the only
+            // await under the state lock; no mark exists yet, so a cancelled
+            // caller or a caller future dropped at this await cannot strand a
+            // scheduled-but-unstarted entry.
+            let mut joins = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    // Retries cannot schedule on a cancelled registry.
+                    return None;
+                }
+                joins = self.joins.lock() => joins,
+            };
+            // Mark, spawn and retention commit happen with both locks already
+            // held and no intervening await (spawn and the marker writes are
+            // not awaits), so cancelling the caller between them cannot
+            // strand scheduled-but-unstarted entries. With both locks
+            // acquired, a close that observes `closed` under the state lock
+            // always finds this handle in `joins`.
+            for entry in reserved {
+                if let Ok(mut entry_state) = entry.state.try_lock() {
+                    if !entry_state.attempted && !entry_state.scheduled {
+                        entry_state.scheduled = true;
+                        fresh.push(entry.pre.clone().expect("owner entry has an endpoint"));
+                    } else if entry_state.failed && entry_state.constructing.is_none() {
+                        failed.push(entry.pre.clone().expect("owner entry has an endpoint"));
+                    }
                 }
             }
-        }
-        if fresh.is_empty() {
-            return None;
-        }
-        let registry = Arc::clone(self);
-        // The registry keeps the real task handle so close() can join it; the
-        // returned handle is a completion monitor (a JoinHandle cannot be
-        // stored and handed out at once). Callers only track completion.
-        // On a panic through the batch future: the original panic is resumed
-        // (kept on the stored handle for the shutdown join) and `done_tx` is
-        // dropped, so the monitor panics payload-free and the abnormal
-        // completion stays visible to `ProducerTasks` supervision
-        // (`pre-pool-start`) while serving; two distinct tasks, no duplicate
-        // failure record.
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            use futures::{FutureExt, StreamExt};
-            use std::panic::AssertUnwindSafe;
-            let batch = AssertUnwindSafe(async move {
-                futures::stream::iter(fresh)
-                    .for_each_concurrent(START_CONCURRENCY, |pre| {
-                        let registry = &registry;
-                        async move {
-                            let _ = registry.select_endpoint(Some(pre)).await;
+            if fresh.is_empty() {
+                None
+            } else {
+                let registry = Arc::clone(self);
+                // The registry keeps the real task handle so close() can join
+                // it; the returned handle is a completion monitor (a
+                // JoinHandle cannot be stored and handed out at once).
+                // Callers only track completion. On a panic through the batch
+                // future: the original panic is resumed (kept on the stored
+                // handle for the shutdown join) and `done_tx` is dropped, so
+                // the monitor panics payload-free and the abnormal completion
+                // stays visible to `ProducerTasks` supervision
+                // (`pre-pool-start`) while serving; two distinct tasks, no
+                // duplicate failure record.
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                let task = tokio::spawn(async move {
+                    use futures::{FutureExt, StreamExt};
+                    use std::panic::AssertUnwindSafe;
+                    let batch = AssertUnwindSafe(async move {
+                        futures::stream::iter(fresh)
+                            .for_each_concurrent(START_CONCURRENCY, |pre| {
+                                let registry = &registry;
+                                async move {
+                                    if registry.select_endpoint(Some(pre.clone())).await.is_err()
+                                        && !registry.is_closing()
+                                    {
+                                        // A failed start is retried in the
+                                        // background so the member does not
+                                        // wait for a request or probe to come
+                                        // back.
+                                        registry.schedule_start_retries(vec![pre]).await;
+                                    }
+                                }
+                            })
+                            .await;
+                        #[cfg(test)] // test seam: real unwind through the completed batch
+                        if registry
+                            .test_panic_in_batch
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                        {
+                            panic!("injected background batch panic");
                         }
-                    })
-                    .await;
-                #[cfg(test)] // test seam: real unwind through the completed batch
-                if registry
-                    .test_panic_in_batch
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
-                    panic!("injected background batch panic");
-                }
-            });
-            if let Err(payload) = batch.catch_unwind().await {
-                tracing::error!("background owner start batch aborted abnormally");
-                drop(done_tx); // abnormal indication: closed channel to the monitor
-                std::panic::resume_unwind(payload);
+                    });
+                    if let Err(payload) = batch.catch_unwind().await {
+                        tracing::error!("background owner start batch aborted abnormally");
+                        drop(done_tx); // abnormal indication: closed channel to the monitor
+                        std::panic::resume_unwind(payload);
+                    }
+                    let _ = done_tx.send(());
+                });
+                joins.push(task);
+                Some(done_rx)
             }
-            let _ = done_tx.send(());
-        });
-        let handle = tokio::spawn(async move {
+        };
+        // Both lock guards have ended above; the monitor is spawned only
+        // after retry scheduling.
+        self.schedule_start_retries(failed).await;
+        let done_rx = done_rx?;
+        Some(tokio::spawn(async move {
             if done_rx.await.is_err() {
                 // Payload-free abnormal completion, surfaced by supervision.
                 panic!("background owner start batch completed abnormally");
             }
-        });
-        let slot = Arc::new(tokio::sync::Mutex::new(Some(task)));
-        state.backgrounds.push(slot);
-        Some(handle)
+        }))
     }
 
-    pub(crate) async fn revive(self: &Arc<Self>, pre: Socks5PreEndpoint) {
-        let mut state = self.state.lock().await;
-        if state.closed || self.cancel.is_cancelled() {
-            return;
+    /// Schedules an indefinite, deduplicated retry loop for owners whose
+    /// background start failed, independent of request scoring: a failed
+    /// member is not quarantined by a skip, so without this it would stay out
+    /// of rotation until a probe happened to run.
+    ///
+    /// The loop retries through the regular revival path (at most one revival
+    /// per endpoint at a time), stops once the member is ready, and observes
+    /// the registry shutdown. The dedup marker is registered under the state
+    /// mutex and the spawned handle is stored in `joins` while it is still
+    /// held, so close() always joins the loop.
+    async fn schedule_start_retries(self: &Arc<Self>, pres: Vec<Socks5PreEndpoint>) {
+        for pre in pres {
+            let mut state = self.state.lock().await;
+            if !state.entries.iter().any(|entry| {
+                entry.pre.as_ref() == Some(&pre)
+                    && entry
+                        .state
+                        .try_lock()
+                        .is_ok_and(|s| s.failed && s.tunnel.is_some())
+            }) {
+                continue;
+            }
+            if state.closed || self.cancel.is_cancelled() || state.start_retries.contains(&pre) {
+                continue;
+            }
+            let mut joins = self.joins.lock().await;
+            state.start_retries.push(pre.clone());
+            let registry = Arc::clone(self);
+            #[cfg(test)]
+            let interval = registry.retry_interval;
+            #[cfg(not(test))]
+            let interval = START_RETRY_INTERVAL;
+            let task = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = registry.cancel.cancelled() => break,
+                        _ = tokio::time::sleep(interval) => {
+                            if registry.is_ready(&Some(pre.clone())).await {
+                                break;
+                            }
+                            // Revive dedups per endpoint; the marker above
+                            // keeps a second loop from being scheduled.
+                            registry.revive(pre.clone()).await;
+                        }
+                    }
+                }
+                if registry.is_ready(&Some(pre.clone())).await {
+                    let mut state = registry.state.lock().await;
+                    state.start_retries.retain(|kept| kept != &pre);
+                }
+            });
+            joins.push(task);
+            drop(joins);
         }
+    }
+
+    /// Reaps already finished background handles: joins them through `&mut`
+    /// and removes them from `joins`. Called on registration so repeated
+    /// revivals (and repeated background starts) of the same owners cannot
+    /// grow `joins` without bound. Only finished handles are awaited and
+    /// their futures (including any state-lock tail) have already completed,
+    /// so this is safe to call while holding the state lock.
+    async fn reap_finished_joins(&self) {
+        let mut joins = self.joins.lock().await;
         let mut index = 0;
-        while index < state.revivals.len() {
-            if state.revivals[index]
-                .1
-                .as_ref()
-                .is_some_and(JoinHandle::is_finished)
-            {
-                let (_, task) = state.revivals.swap_remove(index);
-                if task
-                    .expect("finished retry handle remains stored")
-                    .await
-                    .is_err()
-                {
+        while index < joins.len() {
+            if joins[index].is_finished() {
+                let result = (&mut joins[index]).await;
+                joins.swap_remove(index);
+                if result.is_err() {
                     self.close_failed
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -316,9 +447,27 @@ impl OwnerRegistry {
                 index += 1;
             }
         }
-        if state.revivals.iter().any(|(endpoint, task)| {
-            endpoint == &pre && task.as_ref().is_some_and(|task| !task.is_finished())
-        }) {
+    }
+
+    /// Joins every stored background handle (revival retries and background
+    /// starts) from the dedicated `joins` storage. The state lock is not held
+    /// here, and each handle stays in `joins` while it is awaited: a
+    /// cancelled join leaves it stored for a later close attempt.
+    async fn join_backgrounds(&self) {
+        let mut joins = self.joins.lock().await;
+        while !joins.is_empty() {
+            let result = joins.last_mut().expect("joins is not empty").await;
+            joins.pop();
+            if result.is_err() {
+                self.close_failed
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) async fn revive(self: &Arc<Self>, pre: Socks5PreEndpoint) {
+        let mut state = self.state.lock().await;
+        if state.closed || self.cancel.is_cancelled() || state.revivals.contains(&pre) {
             return;
         }
         let Some(entry) = state
@@ -329,9 +478,22 @@ impl OwnerRegistry {
         else {
             return;
         };
+        // The reap, the marker and the registration all happen while the
+        // state lock is held: close sets `closed` under the same lock before
+        // it acquires `joins`, so a registration can never race a close that
+        // would miss the handle. The reap keeps repeated revivals of the same
+        // owner from growing `joins` without bound.
+        self.reap_finished_joins().await;
+        let mut joins = self.joins.lock().await;
+        state.revivals.push(pre.clone());
         let registry = Arc::clone(self);
-        let task = tokio::spawn(async move { registry.revive_entry_inner(entry).await });
-        state.revivals.push((pre, Some(task)));
+        let task = tokio::spawn(async move {
+            registry.revive_entry_inner(entry).await;
+            let mut state = registry.state.lock().await;
+            state.revivals.retain(|kept| kept != &pre);
+        });
+        joins.push(task);
+        drop(joins);
     }
 
     /// cancel-safe: YES — the entry keeps its tunnel; a cancelled retry leaves it failed.
@@ -481,6 +643,10 @@ impl OwnerRegistry {
                 bail!("registry is closed");
             }
             state.attempted = true;
+            // The background batch's scheduled mark is consumed here, where
+            // the constructor actually starts, so a later failed attempt can
+            // be re-marked and retried by a future batch.
+            state.scheduled = false;
             #[cfg(test)]
             if let Some(counter) = &self.test_spawn_counter {
                 counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -629,41 +795,20 @@ impl OwnerRegistry {
     // Блокирующий вызов ОС может не завершиться: конечный срок закрытия не гарантируется.
     pub(super) async fn close(&self) -> Result<()> {
         self.begin_close();
-        let (entries, slots) = {
+        let entries = {
             let mut state = self.state.lock().await;
             state.closed = true;
-            // Keep handles in the registry while awaiting them: cancellation
-            // of close leaves them available for a later close attempt.
-            for (_, task) in &mut state.revivals {
-                if let Some(handle) = task.as_mut() {
-                    let result = handle.await;
-                    *task = None;
-                    if result.is_err() {
-                        self.close_failed
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-            state.revivals.clear();
-            // Slots are cloned (handles stay stored in the registry) and
-            // joined after this lock is released: cancelled batches may still
-            // need the registry lock to finish their in-flight selection. A
-            // close cancelled mid-await drops only the guard — the handle
-            // stays in its slot for a later close attempt.
-            let slots = state.backgrounds.clone();
-            (state.entries.clone(), slots)
+            state.start_retries.clear();
+            state.entries.clone()
         };
-        for slot in &slots {
-            let mut slot = slot.lock().await;
-            if let Some(task) = slot.as_mut() {
-                let result = task.await;
-                *slot = None;
-                if result.is_err() {
-                    self.close_failed
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-        }
+        // Join the stored revival and background-start handles without
+        // holding the state lock, and before tearing the entries down. Close
+        // has cancelled and marked `closed` under the state lock first, so
+        // no new task can register, while the joined task tails may still
+        // take the state lock (retry loops and revivals only touch retries
+        // and revivals, never `start_background`, so holding `joins` here
+        // cannot cycle with them).
+        self.join_backgrounds().await;
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut pending = FuturesUnordered::new();
         for entry in entries {

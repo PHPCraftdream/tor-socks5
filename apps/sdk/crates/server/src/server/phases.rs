@@ -45,6 +45,14 @@ pub(super) struct RunContext<'a> {
     pub(super) owner_template: Option<anyhow::Result<arti_wrapper::Settings>>,
     pub(super) pre_socks: Option<Arc<proxy_config::ProxyPool>>,
     pub(super) post_socks: Option<Arc<proxy_config::ProxyPool>>,
+    /// Shared pre-scope map handed to the owner registry in `phase_bootstrap`
+    /// and cloned into the publication validator, so candidate registries are
+    /// checked against the retained live scopes. Empty until the owner
+    /// registry starts accumulating scopes.
+    pub(super) pre_scopes_live: Arc<route_pool::ScopeMap>,
+    /// Shared post pools for the Tor egress; cloned into the publication
+    /// validator and the `TorEgress` at bootstrap.
+    pub(super) post_pools_live: Arc<PostPools>,
     pub(super) obs_sink: ObservationSink,
     pub(super) upstream_addr: Option<String>,
     pub(super) upstream_user: Option<String>,
@@ -186,35 +194,37 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     // ("client DNS leaves the machine only inside Tor") cannot be honoured,
     // and refusing to start beats silently leaking plaintext queries.
     // Checked here so it fires before any listener is bound.
-    if upstream.is_some() && cfg.dns_server.enabled {
-        bail!(
-            "dns_server.enabled requires Tor egress, not an upstream SOCKS5 proxy — \
-             disable dns_server or remove the upstream"
-        );
-    }
+    crate::route::validate_route_configuration(&cfg, &users, upstream.is_some())?;
     let egress = match upstream {
         Some(up) => {
-            validate_pre_compatibility(pre_socks.is_some(), false, false, true)?;
-            validate_post_compatibility(post_socks.is_some(), false, true)?;
-            validate_account_routes(
-                &users,
-                cfg.pre_proxies.as_ref(),
-                cfg.post_proxies.as_ref(),
-                false,
-                true,
-            )?;
             (ctx.set_stage)(crate::api::ServerStage::Startup);
+            if !cfg.security.block_onion {
+                warn!(
+                    "upstream SOCKS5 egress is enabled while security.block_onion is false; the upstream may resolve .onion names through DNS"
+                );
+            }
             warn_enabled_onion_services_with_upstream(&cfg);
             info!(
                 upstream = %up.address(),
                 auth = up.has_auth(),
                 "egress via upstream SOCKS5 proxy — Tor is disabled"
             );
+            // Live policy validation for later reloads/TOFU is carried by the
+            // publication validator below; upstream egress has no Tor scope
+            // maps, so only the config-only route checks apply to candidate
+            // snapshots.
             Some(super::Egress::Upstream(Arc::new(up)))
         }
         None => None,
     };
     let upstream_egress = egress.is_some();
+
+    // The shared live route maps are allocated once when the `RunContext` is
+    // built. The validator installed below is immutable, so it holds clones of
+    // the same `Arc`s; before `phase_bootstrap` the maps are empty, so the
+    // retained-scope check sees nothing retained (nothing is retained).
+    let validator_pre_scopes = ctx.pre_scopes_live.clone();
+    let validator_post_pools = ctx.post_pools_live.clone();
 
     let auth_state = if users.users.is_empty() {
         None
@@ -242,7 +252,17 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
                 validator_cfg.post_proxies.as_ref(),
                 dns_enabled,
                 upstream_egress,
-            )
+            )?;
+            // Live retained-scope check: clones of the same maps the owner
+            // registry and the Tor egress share (not the owners).
+            crate::route::validate_retained_route_pools(
+                users,
+                validator_cfg.pre_proxies.as_ref(),
+                validator_cfg.post_proxies.as_ref(),
+                &validator_pre_scopes,
+                validator_post_pools.scope_map(),
+            )?;
+            Ok(())
         });
         let state = AuthState::build_persistent(&users, users_path.clone())
             .context("building auth state")?;
@@ -265,7 +285,11 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     Ok(())
 }
 
-fn validate_auth_exposure(cfg: &Config, required: bool, registry_empty: bool) -> Result<()> {
+pub(crate) fn validate_auth_exposure(
+    cfg: &Config,
+    required: bool,
+    registry_empty: bool,
+) -> Result<()> {
     if cfg.auth.enabled && !cfg.auth.users_file.is_empty() && registry_empty {
         bail!("configured auth.users_file is missing or empty; provision at least one user or clear auth.users_file");
     }
@@ -397,14 +421,28 @@ pub(super) async fn phase_bootstrap(
             .take()
             .expect("owner template set by phase_validate")
     };
-    let owners = Arc::new(super::owners::OwnerRegistry::new_with_template(
-        handle.clone(),
-        settings.pre_endpoint.clone(),
-        template,
-    )?);
+    let pre_scopes = ctx.pre_scopes_live.clone();
+    let owners = Arc::new(
+        super::owners::OwnerRegistry::new_with_template(
+            handle.clone(),
+            settings.pre_endpoint.clone(),
+            template,
+        )?
+        // Share the validator-visible pre-scope map with the registry: the
+        // retained scopes it accumulates are exactly what the publication
+        // validator late-binds to.
+        .with_shared_pre_scopes(pre_scopes.clone()),
+    );
     owners.retain_for_shutdown()?;
     ctx.registry_guard = Some(super::RegistryRunGuard(owners.clone()));
     init.complete_handoff()?;
+
+    // The publication validator holds clones of the same live maps, so it
+    // sees the retained scope keys of the pre registry and the post pools:
+    // they count toward the 64-scope limit, so a candidate registry that fits
+    // a fresh map can still be refused here.
+    let pools = ctx.post_pools_live.clone();
+
     if super::global_init::launch_background(ctx.hooks.as_deref()) {
         let mut launch = super::producers::LaunchGuard::new(producer_owner.clone());
         #[cfg(feature = "onion-service")]
@@ -457,7 +495,7 @@ pub(super) async fn phase_bootstrap(
         global_post: ctx.post_socks.take(),
         dns_enabled: cfg.dns_server.enabled,
         registry: Some(owners),
-        pools: Arc::new(PostPools::new()),
+        pools,
     }));
     Ok(())
 }
@@ -906,6 +944,8 @@ mod producer_registration_tests {
             owner_template: None,
             pre_socks: None,
             post_socks: None,
+            pre_scopes_live: Arc::new(route_pool::ScopeMap::new()),
+            post_pools_live: Arc::new(PostPools::new()),
             obs_sink: tor_socks5_runtime::arti_observability::ObservationSink::new(),
             upstream_addr: None,
             upstream_user: None,
