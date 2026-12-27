@@ -705,7 +705,7 @@ where
                 }
                 Err(e) => {
                     // Classify and log at appropriate level
-                    let error_str = format!("{:#}", e);
+                    let error_str = super::relay::log_text(&e);
                     if error_str.contains("handshake")
                         || error_str.contains("reset")
                         || error_str.contains("broken pipe")
@@ -795,7 +795,7 @@ where
     };
     let target = HostPort::parse(req.target()).context("invalid SDK target authority")?;
     if !onion_destination_allowed(target.host, block_onion) {
-        info!(host = ?target.host, port = target.port, "rejecting onion destination by local policy");
+        info!("rejecting onion destination by local policy");
         req.reply(&mut client, Reply::Forbidden)
             .await
             .context("failed to send onion policy reply")?;
@@ -836,7 +836,7 @@ where
         .write_all(&pipeline)
         .await
         .context("pipeline relay failed")?;
-    tokio::io::copy_bidirectional(&mut client, &mut upstream)
+    super::relay::relay(&mut client, &mut upstream)
         .await
         .context("data relay failed")?;
     Ok(())

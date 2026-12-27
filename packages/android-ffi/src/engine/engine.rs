@@ -479,12 +479,12 @@ async fn engine_async(
         let last_progress = Arc::new(AtomicU8::new(0));
         let reached_ready = Arc::clone(&reached_ready);
         move |event| {
+            if bootstrap::is_upkeep(&event, reached_ready.load(Ordering::SeqCst)) {
+                return;
+            }
             // Update status based on event
             match &event {
                 BootstrapEvent::Progress(fraction, _status_text) => {
-                    if reached_ready.load(Ordering::SeqCst) {
-                        return;
-                    }
                     let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
                     // Arti reports progress from several concurrent directory/guard tasks.
                     // Their callbacks can arrive out of order (for example 80% handshake,
@@ -874,6 +874,8 @@ mod bridges;
 mod egress;
 #[path = "handoff.rs"]
 mod handoff;
+#[path = "relay/mod.rs"]
+mod relay;
 #[path = "engine_source_filter.rs"]
 mod source_filter;
 

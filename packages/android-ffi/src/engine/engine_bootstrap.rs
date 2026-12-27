@@ -1,5 +1,12 @@
 use super::*;
 
+/// Once the engine is on, arti's own directory upkeep is no news: it keeps reporting progress and
+/// "blocked" while connections work.
+pub(super) fn is_upkeep(event: &arti_wrapper::BootstrapEvent, ready: bool) -> bool {
+    use arti_wrapper::BootstrapEvent::{Blocked, Progress};
+    ready && matches!(event, Progress(..) | Blocked(_))
+}
+
 /// Bootstrap one bridge set while retaining a handle for the stall watchdog.
 ///
 /// Returns `Ok(None)` when Android requested stop. The returned tunnel is
@@ -832,5 +839,25 @@ mod tests {
             !dir.exists(),
             "scratch dir removed with the unstarted closure"
         );
+    }
+}
+
+#[cfg(test)]
+mod upkeep_tests {
+    use arti_wrapper::BootstrapEvent;
+
+    use super::is_upkeep;
+
+    #[test]
+    fn blocked_and_progress_are_not_reported_once_ready() {
+        for event in [
+            BootstrapEvent::Blocked("no directory".to_owned()),
+            BootstrapEvent::Progress(0.5, "fetching".to_owned()),
+        ] {
+            assert!(!is_upkeep(&event, false), "{event:?}");
+            assert!(is_upkeep(&event, true), "{event:?}");
+        }
+        let failed = BootstrapEvent::Failed("gone".to_owned());
+        assert!(!is_upkeep(&failed, true));
     }
 }
