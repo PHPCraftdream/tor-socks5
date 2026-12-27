@@ -320,6 +320,9 @@ impl Tools {
         let audit = Arc::clone(&self.audit);
         let actor = identity.kid().to_owned();
         let launch = self.launch.clone();
+        // Startup config snapshot: the same value handed to `Server::builder`,
+        // so user CRUD resolves the registry the live server loaded.
+        let startup = Arc::clone(&self.cfg);
         let mut jobs = JoinSet::new();
         jobs.spawn_blocking(move || {
             let _permit = permit;
@@ -329,7 +332,7 @@ impl Tools {
                     .record(&actor, tool.name(), "intent", "pending")
                     .map_err(|_| "Audit unavailable; configuration was not changed")?;
             }
-            let result = manage::run(&path, action, args, active_mcp, &launch);
+            let result = manage::run(&path, &startup, action, args, active_mcp, &launch);
             if mutation {
                 audit
                     .record(

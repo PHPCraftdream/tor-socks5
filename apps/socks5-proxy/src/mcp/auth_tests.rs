@@ -10,9 +10,13 @@ use mcp_jack::server::state::{MemoryState, RegistryEntry, StateStore};
 use mcp_jack::server::verify::VerifierBuilder;
 use mcp_jack::user_key::ServerSigningKey;
 
+mod encrypted;
+mod transport;
+
 const NOW: i64 = 1_800_000_000;
 const AUD: &str = "https://proxy.example.test";
 const HOST: &str = "127.0.0.1:8181";
+static MANAGEMENT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
     let (signed, signer) = signed_fixture(admin);
@@ -28,10 +32,11 @@ fn signed_fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
     (signed, signer)
 }
 
-fn signed_fixture_with(
+fn signed_fixture_with_encryption(
     admin: bool,
     config_path: std::path::PathBuf,
     audit: Arc<manage::Audit>,
+    encryption: mcp_jack::encryption::Encryption,
 ) -> (Service<Body>, InMemorySigner) {
     let signer = InMemorySigner::from_seed(&[1; 32]).unwrap();
     let registry = MemoryState::new();
@@ -56,6 +61,7 @@ fn signed_fixture_with(
         Arc::new(verifier),
         ServerSigningKey::from_seed(&[2; 32]).unwrap(),
     )
+    .encryption(encryption)
     .build();
     let (_, status) = watch::channel(ServerStatus::Starting);
     let tools = tools::Tools::new(
@@ -66,6 +72,19 @@ fn signed_fixture_with(
         audit,
     );
     (signed_service(layer, tools), signer)
+}
+
+fn signed_fixture_with(
+    admin: bool,
+    config_path: std::path::PathBuf,
+    audit: Arc<manage::Audit>,
+) -> (Service<Body>, InMemorySigner) {
+    signed_fixture_with_encryption(
+        admin,
+        config_path,
+        audit,
+        mcp_jack::encryption::Encryption::Off,
+    )
 }
 
 fn request(message: Value, signer: &InMemorySigner, nonce: u8) -> Request<Body> {
@@ -187,6 +206,7 @@ async fn non_admin_is_denied_every_management_tool() {
 /// unchanged.
 #[tokio::test]
 async fn signed_offline_refusals_leave_configuration_byte_identical() {
+    let _serial = MANAGEMENT_TEST.lock().await;
     use tor_socks5::auth::{compute_hash, User, UsersConfig};
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.ktav");
@@ -372,7 +392,7 @@ async fn unencrypted_transport_rejects_credential_tools_without_touching_files()
         ),
         (
             "bridge_add",
-            json!({"line": "obfs4 192.0.2.1:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=DOC iat-mode=0"}),
+            json!({"line": "obfs4 1.2.3.4:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0"}),
         ),
         ("bridge_remove", json!({"id": "deadbeef"})),
     ];
@@ -404,6 +424,7 @@ async fn unencrypted_transport_rejects_credential_tools_without_touching_files()
 
 #[tokio::test]
 async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
+    let _serial = MANAGEMENT_TEST.lock().await;
     let config_dir = tempfile::tempdir().unwrap();
     let config_path = config_dir.path().join("config.ktav");
     std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();

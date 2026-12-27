@@ -16,6 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use launch::startup_users_path;
 pub(crate) use launch::LaunchOverrides;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,8 +111,13 @@ impl AuditSink for Audit {
     }
 }
 
+/// Shared manage entry point. `startup` is the config snapshot the server
+/// started with (captured in `Tools` from the same value handed to
+/// `Server::builder`), so user CRUD resolves the registry the live process
+/// actually loaded. No production fallback for an unreadable main config.
 pub(super) fn run(
     path: &std::path::Path,
+    startup: &crate::config::Config,
     action: Action,
     args: serde_json::Value,
     active_mcp: std::net::SocketAddr,
@@ -125,7 +131,7 @@ pub(super) fn run(
         | Action::UserSetEnabled
         | Action::UserSetOnion
         | Action::UserSetClients
-        | Action::UserSetPool => users::run(path, launch, action, args),
+        | Action::UserSetPool => users::run(path, startup, launch, action, args),
         Action::OnionList | Action::OnionAdd | Action::OnionRemove | Action::OnionChange => {
             onion::run_with_launch(path, action, args, active_mcp, launch)
         }

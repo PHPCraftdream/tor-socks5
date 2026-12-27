@@ -6,6 +6,17 @@ pub(crate) struct LaunchOverrides {
     no_upstream: bool,
 }
 
+/// Resolve the users-registry path exactly as server startup does (SDK
+/// `phase_validate`): the configured `auth.users_file` anchored at the main
+/// config when set, else the sibling `<stem>.users.ktav` default. Shared so
+/// MCP CRUD and prospective checks target the same file.
+pub(super) fn startup_users_path(
+    config_path: &std::path::Path,
+    cfg: &crate::config::Config,
+) -> std::path::PathBuf {
+    tor_socks5::auth::UsersConfig::resolve_configured_path(config_path, &cfg.auth.users_file)
+}
+
 impl LaunchOverrides {
     pub(crate) fn new(
         addr: Option<String>,
@@ -97,6 +108,7 @@ mod tests {
         assert!(matches!(
             super::super::run(
                 &path,
+                &crate::config::Config::default(),
                 super::super::Action::UserSetPool,
                 args.clone(),
                 "127.0.0.1:8181".parse().expect("socket addr"),
@@ -109,6 +121,7 @@ mod tests {
 
         super::super::run(
             &path,
+            &crate::config::Config::default(),
             super::super::Action::UserSetPool,
             args,
             "127.0.0.1:8181".parse().expect("socket addr"),

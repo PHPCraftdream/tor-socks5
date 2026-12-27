@@ -14,12 +14,26 @@ const MAX_POOL_ITEM_BYTES: usize = 1024;
 
 pub(super) fn run(
     path: &Path,
+    startup: &Config,
     launch: &LaunchOverrides,
     action: super::Action,
     args: Value,
 ) -> Result<Value, &'static str> {
     let object = args.as_object().ok_or("Invalid arguments")?;
-    let registry = Registry::new(UsersConfig::resolve_path(path));
+    // With auth disabled the live server has no registry in use: listing
+    // returns an empty set (never exposing an unused users file) and
+    // mutations are refused so nothing is created or mutated.
+    if !startup.auth.enabled {
+        if matches!(action, super::Action::UserList) {
+            exact_fields(object, &[])?;
+            return Ok(json!({"users": []}));
+        }
+        return Err("Auth is disabled; enable it and restart before managing users");
+    }
+    // CRUD targets the registry the live server loaded at startup
+    // (`auth.users_file` anchored at the main config, else the sibling
+    // default), resolved via the startup snapshot in `manage::run`.
+    let registry = Registry::new(super::startup_users_path(path, startup));
     match action {
         super::Action::UserList => {
             exact_fields(object, &[])?;
@@ -77,7 +91,7 @@ pub(super) fn run(
                 // startup validation (e.g. disabling the last account of a
                 // required route is refused).
                 super::Action::UserSetEnabled => {
-                    registry.set_enabled_checked(name, value, startup_check(path, launch))
+                    registry.set_enabled_checked(name, value, startup_check(path, launch, startup))
                 }
                 super::Action::UserSetOnion => registry.set_onion(name, value),
                 _ => unreachable!(),
@@ -121,7 +135,7 @@ pub(super) fn run(
             let values = string_array(object, "values")?;
             let setting = parse_pool_override(&values).map_err(|_| "Invalid arguments")?;
             registry
-                .set_proxies_checked(name, hop, setting, startup_check(path, launch))
+                .set_proxies_checked(name, hop, setting, startup_check(path, launch, startup))
                 .map_err(user_error)?;
             Ok(done())
         }
@@ -135,10 +149,14 @@ pub(super) fn run(
 /// lock inversion is possible). In production a missing or unreadable
 /// main config is a hard error; under `cfg(test)` a missing file falls
 /// back to defaults so the redaction tests can exercise standalone users
-/// registries.
+/// registries. The on-disk auth selection (`enabled`, `users_file`) must
+/// still match the startup snapshot: otherwise the checked write would
+/// disagree with the live server about which registry and auth mode are
+/// authoritative, and the write is refused until restart.
 fn startup_check<'a>(
     config_path: &'a Path,
     launch: &'a LaunchOverrides,
+    startup: &'a Config,
 ) -> impl Fn(&UsersConfig) -> anyhow::Result<()> + 'a {
     move |users| {
         let cfg = if config_path.exists() {
@@ -153,6 +171,13 @@ fn startup_check<'a>(
                 config_path.display()
             ));
         };
+        if cfg.auth.enabled != startup.auth.enabled
+            || cfg.auth.users_file != startup.auth.users_file
+        {
+            return Err(anyhow::anyhow!(
+                "auth selection changed on disk; restart before editing users"
+            ));
+        }
         launch.validate(&cfg, users, config_path)
     }
 }
@@ -251,9 +276,15 @@ mod tests {
     use serde_json::{json, Value};
     use tempfile::tempdir;
 
-    /// Test helper: run with default launch overrides.
+    /// Test helper: run with the default startup snapshot and launch overrides.
     fn run(path: &std::path::Path, action: Action, args: Value) -> Result<Value, &'static str> {
-        super::run(path, &LaunchOverrides::default(), action, args)
+        super::run(
+            path,
+            &tor_socks5::config::Config::default(),
+            &LaunchOverrides::default(),
+            action,
+            args,
+        )
     }
 
     fn registry(path: &std::path::Path) -> tor_socks5::auth::Registry {
@@ -503,6 +534,118 @@ mod tests {
         assert!(matches!(
             call(Action::UserAdd, json!({"name":"a"})),
             Err("Invalid arguments")
+        ));
+    }
+
+    /// Regression (#763 follow-up 1): with a configured `auth.users_file`,
+    /// CRUD must edit that file — the registry startup loads — and leave the
+    /// default sibling registry untouched.
+    #[test]
+    fn crud_targets_configured_users_file_and_leaves_default_untouched() {
+        let dir = tempdir().expect("tempdir");
+        let config = dir.path().join("node.ktav");
+        std::fs::write(
+            &config,
+            "listen: 127.0.0.1:1080\nauth.users_file: operator-users.ktav\n",
+        )
+        .expect("write config");
+        let configured = dir.path().join("operator-users.ktav");
+        let default = dir.path().join("node.users.ktav");
+        let startup = tor_socks5::config::Config::load_with_override(Some(&config))
+            .expect("load config")
+            .into_config();
+        // The helper `run` pins the default snapshot; this regression needs
+        // the startup snapshot loaded from the actual file.
+        let run = |action: Action, args: Value| -> Result<Value, &'static str> {
+            super::run(&config, &startup, &LaunchOverrides::default(), action, args)
+        };
+
+        run(Action::UserAdd, json!({"name":"alice","password":"s3cret"}))
+            .expect("add writes the configured registry");
+        assert!(configured.exists(), "configured registry must be created");
+        assert!(!default.exists(), "default registry must stay untouched");
+
+        let list = run(Action::UserList, json!({})).expect("list");
+        assert_eq!(list["users"][0]["name"], "alice");
+
+        run(
+            Action::UserSetPassword,
+            json!({"name":"alice","password":"n3wpass"}),
+        )
+        .expect("password change lands in the configured registry");
+        let users = tor_socks5::auth::UsersConfig::load(&configured)
+            .expect("load")
+            .users;
+        assert_eq!(users.len(), 1);
+        assert!(
+            tor_socks5::auth::verify_hash(&users[0].hash, "n3wpass").expect("verify hash"),
+            "stored hash must verify against the new password"
+        );
+        assert!(!default.exists());
+    }
+
+    /// With auth disabled in the startup snapshot no registry is live:
+    /// listing is empty, mutations are refused, and the unused default
+    /// registry is never created.
+    #[test]
+    fn disabled_auth_lists_empty_and_refuses_mutations() {
+        let dir = tempdir().expect("tempdir");
+        let config = dir.path().join("node.ktav");
+        std::fs::write(&config, "listen: 127.0.0.1:1080\n").expect("write config");
+        let default = dir.path().join("node.users.ktav");
+        let mut startup = tor_socks5::config::Config::default();
+        startup.auth.enabled = false;
+
+        let list = super::run(
+            &config,
+            &startup,
+            &LaunchOverrides::default(),
+            Action::UserList,
+            json!({}),
+        )
+        .expect("list with auth disabled");
+        assert_eq!(list, json!({"users": []}));
+
+        let err = super::run(
+            &config,
+            &startup,
+            &LaunchOverrides::default(),
+            Action::UserAdd,
+            json!({"name":"alice","password":"pw"}),
+        )
+        .expect_err("mutations are refused while auth is disabled");
+        assert!(err.contains("Auth is disabled"), "unexpected: {err}");
+        assert!(!default.exists(), "unused registry must not be created");
+    }
+
+    /// A checked write must not validate the startup-snapshot registry when
+    /// the on-disk auth selection has drifted; it is refused until restart.
+    #[test]
+    fn checked_write_refuses_on_disk_auth_drift_from_startup_snapshot() {
+        let dir = tempdir().expect("tempdir");
+        let config = dir.path().join("node.ktav");
+        std::fs::write(&config, "listen: 127.0.0.1:1080\n").expect("write config");
+        run(
+            &config,
+            Action::UserAdd,
+            json!({"name":"alice","password":"pw"}),
+        )
+        .expect("seed user");
+
+        // On-disk config now selects a different registry than the snapshot.
+        std::fs::write(
+            &config,
+            "listen: 127.0.0.1:1080\nauth.users_file: other.ktav\n",
+        )
+        .expect("rewrite config");
+
+        assert!(matches!(
+            run(
+                &config,
+                Action::UserSetEnabled,
+                json!({"name":"alice","enabled":false}),
+            ),
+            Err("Change would make the startup configuration invalid")
         ));
     }
 }

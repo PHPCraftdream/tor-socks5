@@ -220,9 +220,16 @@ fn validate_prospective(
     path: &Path,
     launch: &LaunchOverrides,
 ) -> Result<(), anyhow::Error> {
-    let users = UsersConfig::load(&UsersConfig::resolve_path(path)).map_err(|_| {
-        anyhow::Error::msg("Unable to read the users file; refusing to change onion services")
-    })?;
+    // The registry the next startup would actually load: default and empty
+    // when auth is disabled, so the configured file is never read or created
+    // for a server that will not use it.
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&super::startup_users_path(path, cfg)).map_err(|_| {
+            anyhow::Error::msg("Unable to read the users file; refusing to change onion services")
+        })?
+    } else {
+        UsersConfig::default()
+    };
     launch
         .validate(cfg, &users, path)
         .map_err(|_| anyhow::Error::new(ProspectiveStartupError))
