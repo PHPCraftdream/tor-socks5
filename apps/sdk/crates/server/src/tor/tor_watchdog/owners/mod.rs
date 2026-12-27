@@ -26,6 +26,9 @@ const CAPACITY: usize = MAX_OWNERS + 1;
 pub(super) const SETUP_DEADLINE: Duration = Duration::from_secs(120);
 
 /// Clients started at the same time when a pool is brought up in the background.
+/// The permits of one semaphore are shared by every background batch of the
+/// registry, so overlapping batches (per-connection and startup) together
+/// start at most `START_CONCURRENCY` clients.
 const START_CONCURRENCY: usize = 3;
 
 /// How long a retry of a failed background start waits between attempts.
@@ -62,6 +65,11 @@ struct EntryState {
     slot: Option<usize>,
     tunnel: Option<TorTunnel>,
     attempted: bool,
+    /// Set when a background start batch has scheduled this endpoint, so a
+    /// concurrent batch does not schedule it twice. Checked and set under the
+    /// entry lock, unlike `attempted` (which is set only when the constructor
+    /// actually starts).
+    scheduled: bool,
     failed: bool,
 }
 
@@ -69,9 +77,11 @@ struct State {
     closed: bool,
     entries: Vec<Arc<Entry>>,
     /// Endpoints with a revival retry in flight; one per endpoint at a time.
+    /// Unfinished revival tasks are stored and joined via the unified `joins`
+    /// storage, not here.
     revivals: Vec<Socks5PreEndpoint>,
     /// Endpoints with a retry loop for a failed background start in flight;
-    /// one loop per endpoint at a time.
+    /// one loop per endpoint at a time. Cleared by close.
     start_retries: Vec<Socks5PreEndpoint>,
 }
 
@@ -108,12 +118,23 @@ pub(super) struct OwnerRegistry {
     /// [`Self::with_shared_pre_scopes`] so late-bound validation sees the
     /// retained scopes.
     pre_scopes: Arc<route_pool::ScopeMap>,
+    /// Shared limit of concurrent alternate-client constructor starts across
+    /// batches and first-use traffic (not the main client or revivals).
+    start_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
     storage_quarantine: Arc<std::sync::Mutex<Vec<std::fs::File>>>,
+    /// Test seam: incremented exactly at alternate constructor spawn.
+    #[cfg(test)]
+    test_spawn_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
     #[cfg(test)]
     bootstrap_hook: Option<BootstrapHook>,
     #[cfg(test)]
     revive_hook: Option<ReviveHook>,
+    /// Test seam: when set, the background batch task itself panics after
+    /// its constructors complete, to exercise the abnormal-completion
+    /// wiring deterministically (no network, no timing).
+    #[cfg(test)]
+    test_panic_in_batch: std::sync::atomic::AtomicBool,
     /// Test-only interval override for the background start retry loop.
     #[cfg(test)]
     retry_interval: Duration,
@@ -149,6 +170,7 @@ impl OwnerRegistry {
             }),
             joins: Mutex::new(Vec::new()),
             cancel: CancellationToken::new(),
+            start_permits: Arc::new(tokio::sync::Semaphore::new(START_CONCURRENCY)),
             close_failed: std::sync::atomic::AtomicBool::new(false),
             pre_scopes: Arc::new(route_pool::ScopeMap::new()),
             #[cfg(test)]
@@ -156,9 +178,13 @@ impl OwnerRegistry {
             #[cfg(test)]
             storage_quarantine: Arc::new(std::sync::Mutex::new(Vec::new())),
             #[cfg(test)]
+            test_spawn_counter: None,
+            #[cfg(test)]
             bootstrap_hook: None,
             #[cfg(test)]
             revive_hook: None,
+            #[cfg(test)]
+            test_panic_in_batch: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -210,74 +236,136 @@ impl OwnerRegistry {
     }
 
     /// Starts the clients of `pres` in the background, a few at a time, and
-    /// returns the task doing it. Endpoints whose client was already started,
-    /// or that no client is needed for, are skipped; if nothing is left there
-    /// is no task. Endpoints beyond the capacity stay unavailable.
+    /// Returns the task doing it. Scheduling is atomic: endpoints already
+    /// started or scheduled by a concurrent batch are skipped, so each
+    /// endpoint is built once even when two callers overlap. The shared
+    /// permit limit spans every alternate constructor of the registry —
+    /// background batches and first-use (`select_endpoint`) traffic alike;
+    /// it is taken where the constructor actually spawns and lives until the
+    /// constructor finishes. The main client and revivals are not limited by
+    /// it. If nothing is left to start there is no task. Endpoints beyond
+    /// the capacity stay unavailable.
     pub(super) async fn start_background(
         self: &Arc<Self>,
         pres: Vec<Socks5PreEndpoint>,
     ) -> Option<JoinHandle<()>> {
-        // Keep repeated pool scans from accumulating finished handles.
+        // Keep repeated pool scans from accumulating finished handles. This
+        // runs before any cancelled check: reaping only awaits handles whose
+        // futures already completed, so it cannot block on a closing
+        // registry, and it keeps `joins` from growing without bound.
         self.reap_finished_joins().await;
-        let mut fresh = Vec::new();
-        let mut failed = Vec::new();
+        let mut reserved = Vec::new();
         for pre in pres {
             if let Ok(Some(entry)) = self.reserve(Some(pre.clone())).await {
-                // Pending and failed starts are told apart: only a finished,
-                // failed start is scheduled for a retry here. A client still
-                // starting keeps its in-flight construction.
-                if let Ok(state) = entry.state.try_lock() {
-                    if !state.attempted {
-                        fresh.push(pre);
-                    } else if state.failed && state.constructing.is_none() {
-                        failed.push(pre);
+                reserved.push(entry);
+            }
+        }
+        let mut fresh = Vec::new();
+        let mut failed = Vec::new();
+        // Lexical block: both locks (`state` before `joins`) live and die
+        // inside it, so their guards end before any retry-scheduling await
+        // below and the lock order cannot cycle with the tasks it schedules.
+        let done_rx = {
+            // Pending and failed starts are told apart in a single pass over
+            // the reserved entries: only a finished, failed start is
+            // scheduled for a retry here; a client still starting keeps its
+            // in-flight construction.
+            let state = self.state.lock().await;
+            if state.closed {
+                return None;
+            }
+            // `joins` is acquired while the state lock is already held,
+            // BEFORE any scheduled mark is written. Waiting here is the only
+            // await under the state lock; no mark exists yet, so a cancelled
+            // caller or a caller future dropped at this await cannot strand a
+            // scheduled-but-unstarted entry.
+            let mut joins = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => {
+                    // Retries cannot schedule on a cancelled registry.
+                    return None;
+                }
+                joins = self.joins.lock() => joins,
+            };
+            // Mark, spawn and retention commit happen with both locks already
+            // held and no intervening await (spawn and the marker writes are
+            // not awaits), so cancelling the caller between them cannot
+            // strand scheduled-but-unstarted entries. With both locks
+            // acquired, a close that observes `closed` under the state lock
+            // always finds this handle in `joins`.
+            for entry in reserved {
+                if let Ok(mut entry_state) = entry.state.try_lock() {
+                    if !entry_state.attempted && !entry_state.scheduled {
+                        entry_state.scheduled = true;
+                        fresh.push(entry.pre.clone().expect("owner entry has an endpoint"));
+                    } else if entry_state.failed && entry_state.constructing.is_none() {
+                        failed.push(entry.pre.clone().expect("owner entry has an endpoint"));
                     }
                 }
             }
-        }
-        if fresh.is_empty() {
-            self.schedule_start_retries(failed).await;
-            return None;
-        }
-        let registry = Arc::clone(self);
-        // The registry keeps the real task handle so close() can join it; the
-        // returned handle is a completion monitor (a JoinHandle cannot be
-        // stored and handed out at once). Callers only track completion.
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        // Both locks are acquired before any spawn and the handle is pushed
-        // into `joins` with no intervening await, so a close that observes
-        // `closed` under the state lock always finds this handle in `joins`.
-        let state = self.state.lock().await;
-        if state.closed {
-            drop(state);
-            return None;
-        }
-        let mut joins = self.joins.lock().await;
-        let task = tokio::spawn(async move {
-            use futures::StreamExt;
-            futures::stream::iter(fresh)
-                .for_each_concurrent(START_CONCURRENCY, |pre| {
-                    let registry = &registry;
-                    async move {
-                        if registry.select_endpoint(Some(pre.clone())).await.is_err()
-                            && !registry.is_closing()
+            if fresh.is_empty() {
+                None
+            } else {
+                let registry = Arc::clone(self);
+                // The registry keeps the real task handle so close() can join
+                // it; the returned handle is a completion monitor (a
+                // JoinHandle cannot be stored and handed out at once).
+                // Callers only track completion. On a panic through the batch
+                // future: the original panic is resumed (kept on the stored
+                // handle for the shutdown join) and `done_tx` is dropped, so
+                // the monitor panics payload-free and the abnormal completion
+                // stays visible to `ProducerTasks` supervision
+                // (`pre-pool-start`) while serving; two distinct tasks, no
+                // duplicate failure record.
+                let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+                let task = tokio::spawn(async move {
+                    use futures::{FutureExt, StreamExt};
+                    use std::panic::AssertUnwindSafe;
+                    let batch = AssertUnwindSafe(async move {
+                        futures::stream::iter(fresh)
+                            .for_each_concurrent(START_CONCURRENCY, |pre| {
+                                let registry = &registry;
+                                async move {
+                                    if registry.select_endpoint(Some(pre.clone())).await.is_err()
+                                        && !registry.is_closing()
+                                    {
+                                        // A failed start is retried in the
+                                        // background so the member does not
+                                        // wait for a request or probe to come
+                                        // back.
+                                        registry.schedule_start_retries(vec![pre]).await;
+                                    }
+                                }
+                            })
+                            .await;
+                        #[cfg(test)] // test seam: real unwind through the completed batch
+                        if registry
+                            .test_panic_in_batch
+                            .load(std::sync::atomic::Ordering::SeqCst)
                         {
-                            // A failed start is retried in the background so
-                            // the member does not wait for a request or probe
-                            // to come back.
-                            registry.schedule_start_retries(vec![pre]).await;
+                            panic!("injected background batch panic");
                         }
+                    });
+                    if let Err(payload) = batch.catch_unwind().await {
+                        tracing::error!("background owner start batch aborted abnormally");
+                        drop(done_tx); // abnormal indication: closed channel to the monitor
+                        std::panic::resume_unwind(payload);
                     }
-                })
-                .await;
-            let _ = done_tx.send(());
-        });
-        joins.push(task);
-        drop(joins);
-        drop(state);
+                    let _ = done_tx.send(());
+                });
+                joins.push(task);
+                Some(done_rx)
+            }
+        };
+        // Both lock guards have ended above; the monitor is spawned only
+        // after retry scheduling.
         self.schedule_start_retries(failed).await;
+        let done_rx = done_rx?;
         Some(tokio::spawn(async move {
-            let _ = done_rx.await;
+            if done_rx.await.is_err() {
+                // Payload-free abnormal completion, surfaced by supervision.
+                panic!("background owner start batch completed abnormally");
+            }
         }))
     }
 
@@ -494,6 +582,7 @@ impl OwnerRegistry {
                         teardown: None,
                         tunnel: None,
                         attempted: false,
+                        scheduled: false,
                         failed: false,
                     }),
                 });
@@ -537,8 +626,35 @@ impl OwnerRegistry {
             let bootstrap_hook = self.bootstrap_hook.clone();
             #[cfg(test)]
             let quarantine = Arc::clone(&self.storage_quarantine);
+            // The registry-wide start limit is taken at the actual constructor
+            // spawn, so lazy first-use starts share the same cap as background
+            // batches; the permit moves into the blocking closure and is
+            // released only when the constructor finishes, so a cancelled
+            // caller cannot free capacity early. The main client and revivals
+            // do not consume permits. Waiting here holds this entry's lock,
+            // which merely serializes selections of the same endpoint.
+            let permit = self
+                .start_permits
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| anyhow!("start limit semaphore closed"))?;
+            if self.cancel.is_cancelled() {
+                bail!("registry is closed");
+            }
             state.attempted = true;
+            // The background batch's scheduled mark is consumed here, where
+            // the constructor actually starts, so a later failed attempt can
+            // be re-marked and retried by a future batch.
+            state.scheduled = false;
+            #[cfg(test)]
+            if let Some(counter) = &self.test_spawn_counter {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             state.constructing = Some(tokio::task::spawn_blocking(move || {
+                // Held until the constructor completes (success, failure or
+                // cancellation); released when this closure returns.
+                let _permit = permit;
                 // Системный вызов нельзя прервать, пока он выполняется.
                 let _guard = runtime.enter();
                 let deadline = Instant::now() + SETUP_DEADLINE;
@@ -686,7 +802,12 @@ impl OwnerRegistry {
             state.entries.clone()
         };
         // Join the stored revival and background-start handles without
-        // holding the state lock, and before tearing the entries down.
+        // holding the state lock, and before tearing the entries down. Close
+        // has cancelled and marked `closed` under the state lock first, so
+        // no new task can register, while the joined task tails may still
+        // take the state lock (retry loops and revivals only touch retries
+        // and revivals, never `start_background`, so holding `joins` here
+        // cannot cycle with them).
         self.join_backgrounds().await;
         use futures::stream::{FuturesUnordered, StreamExt};
         let mut pending = FuturesUnordered::new();

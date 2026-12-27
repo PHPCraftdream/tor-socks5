@@ -104,7 +104,10 @@ log.output: file
 log.file: /var/log/tor-socks5.log
 ```
 
-See [logging](ops/logging.md).
+See [logging](ops/logging.md). The file sink rotates by size (10 MiB soft threshold, 6 archives
+`tor-socks5.log.1` … `.6`, most recent first, plus the active file) with no extra configuration;
+the active path never changes, so service log collection and the MCP `log_tail`/`log_search`
+tools keep working unchanged.
 
 ## Angel mode (Unix only)
 
