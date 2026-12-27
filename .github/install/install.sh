@@ -1,34 +1,29 @@
 #!/bin/sh
-# Установщик готовых бинарников tor-socks5. POSIX sh. Без sudo, без изменений PATH и конфигов. Источники (плоская раскладка: <base>/<имя-ассета>): по умолчанию — GitHub releases (latest или --version); --base-url — свой URL (https://, http://), file:// или локальный каталог, для удалённого источника без --version тег latest берётся из официальных GitHub releases этого проекта; --from-dir — локальный каталог с ассетами релиза. Контроль целостности: SHA256SUMS; при верифицированном отсутствии (HTTP 404 или отсутствующий локальный файл) — строгий парсинг <archive>.sha256. Сетевой сбой, malformed или mismatch checksum — БЕЗ fallback, установка прерывается.
+# Установщик готовых бинарников tor-socks5. POSIX sh. Без sudo. Источники (плоская раскладка: <base>/<имя-ассета>): по умолчанию — GitHub releases (latest или --version); --base-url — свой URL (https://, http://), file:// или локальный каталог, для удалённого источника без --version тег latest берётся из официальных GitHub releases этого проекта; --from-dir — локальный каталог с ассетами релиза. Контроль целостности: SHA256SUMS; при верифицированном отсутствии (HTTP 404 или отсутствующий локальный файл) — строгий парсинг <archive>.sha256. Сетевой сбой, malformed или mismatch checksum — БЕЗ fallback, установка прерывается. По умолчанию каталог установки добавляется одной помеченной строкой в $HOME/.profile и $HOME/.bashrc, а на macOS также в $HOME/.zshrc (оболочка по умолчанию там zsh), чтобы PATH был постоянным для bash и zsh (opt-out: --no-path / TOR_SOCKS5_NO_PATH); при uninstall убираются только строки, записанные этим установщиком (записи path-profile в маркере владения); конфигурация приложения не изменяется.
 set -eu
-
 REPO_OWNER=PHPCraftdream
 REPO_NAME=tor-socks5
 BIN_NAME=tor-socks5
 DEFAULT_BASE_URL="https://github.com/$REPO_OWNER/$REPO_NAME"
-
 # Лицензии плоского архива (опциональные члены) и каталог установки лицензий
 LICENSE_DIR_NAME=tor-socks5-licenses
 LICENSE_NAMES="LICENSE-MIT LICENSE-APACHE"
-# Маркер владения: файл состояния ВНЕ каталога лицензий. Если он есть и его содержимое распознано — установка в этом каталоге сделана этим установщиком. Он отслеживает бинарник даже если лицензий нет. Без маркера чужие/legacy пути и файлы НЕ трогаются: uninstall ничего не удаляет, install отвергается при существующем чужом каталоге лицензий.
+# Маркер-токен строки PATH: единственная детерминированная строка; uninstall убирает только побайтовые совпадения.
+PATH_TOKEN=tor-socks5-installer
+# Маркер владения: файл состояния ВНЕ каталога лицензий; без него чужие/legacy пути НЕ трогаются.
 STATE_NAME=.tor-socks5-installer-state
 STATE_HEADER=tor-socks5-installer-state
-
 # Код "верифицированное отсутствие" (HTTP 404 / локальный файл отсутствует)
 NOT_FOUND=97
-
 QUIET=0
-
 err() {
     printf 'Ошибка: %s\n' "$1" >&2
     exit 1
 }
-
 # Обычный вывод: подавляется --quiet. Ошибки (err) выводятся всегда.
 say() {
     [ "$QUIET" = 1 ] || printf '%s\n' "$1"
 }
-
 usage() {
     cat <<EOF
 Установка tor-socks5 (готовые бинарники из GitHub releases)
@@ -50,18 +45,24 @@ usage() {
                       версия выводится из имён файлов, если она однозначна;
                       взаимоисключимо с --base-url
   --quiet             подавить обычный вывод (ошибки выводятся всегда)
+  --no-path           не добавлять каталог установки в $HOME/.profile (см. ниже)
   --uninstall         удалить бинарник и лицензии, отслеживаемые маркером
-                      установки (чужие пути не затрагиваются)
+                      установки (чужие пути не затрагиваются); также убирается
+                      добавленная установщиком строка PATH и вызывается
+                      'disable --now' установленного бинарника
   --help, -h          эта справка
 
 Переменные окружения (аргументы командной строки имеют приоритет):
   TOR_SOCKS5_VERSION, TOR_SOCKS5_INSTALL_DIR, TOR_SOCKS5_BASE_URL,
-  TOR_SOCKS5_FROM_DIR, а также краткие INSTALL_DIR, BASE_URL, FROM_DIR.
+  TOR_SOCKS5_FROM_DIR, TOR_SOCKS5_NO_PATH, краткие INSTALL_DIR/BASE_URL/FROM_DIR.
 
-PATH и конфигурационные файлы не изменяются.
+PATH: по умолчанию каталог установки добавляется одной помеченной строкой в
+$HOME/.profile и $HOME/.bashrc (на macOS ещё и в $HOME/.zshrc — там zsh,
+оболочка по умолчанию), чтобы PATH был постоянным для bash и zsh. Если правка
+профиля невозможна, установка НЕ прерывается — печатается точная команда для
+текущей оболочки. Конфиги не изменяются.
 EOF
 }
-
 # Точка входа: проверка платформы ДО любого скачивания
 detect_target() {
     uname_s=$(uname -s)
@@ -75,9 +76,7 @@ detect_target() {
 
     case "$uname_m" in
         x86_64|amd64) arch=x86_64 ;;
-        arm64|aarch64)
-            arch=aarch64
-            ;;
+        arm64|aarch64) arch=aarch64 ;;
         *)
             err "неподдерживаемая архитектура: $uname_m"
             ;;
@@ -95,11 +94,7 @@ detect_target() {
             target="$arch-unknown-linux-musl"
             ;;
         macos)
-            if [ "$arch" = aarch64 ]; then
-                target=aarch64-apple-darwin
-            else
-                target=x86_64-apple-darwin
-            fi
+            if [ "$arch" = aarch64 ]; then target=aarch64-apple-darwin; else target=x86_64-apple-darwin; fi
             ;;
     esac
 }
@@ -111,9 +106,7 @@ normalize_version() {
         v*) ver=${ver#v} ;;
     esac
     case $ver in
-        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
-            err "некорректная версия: $1"
-            ;;
+        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) err "некорректная версия: $1" ;;
     esac
     tag="v$ver"
 }
@@ -128,12 +121,9 @@ latest_tag() {
         "$tag_prefix"*) tag=${final_url#"$tag_prefix"} ;;
         *) err "неожидаемый URL latest release: $final_url" ;;
     esac
-    # safe-tag: первый символ ASCII alnum, далее alnum/./_/-;
-    # /, %, ?, # (query/fragment/percent-encoding) не входят в набор — reject
+    # safe-tag: ASCII alnum/./_/-; /, %, ?, # не входят в набор — reject
     case $tag in
-        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
-            err "некорректный тег релиза: $tag"
-            ;;
+        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) err "некорректный тег релиза: $tag" ;;
     esac
 }
 
@@ -157,15 +147,9 @@ fetch_local() {
     src=$1
     out=$2
     pdir=${src%/*}
-    if [ "$pdir" != "$src" ] && [ ! -d "$pdir" ]; then
-        err "родительский каталог недоступен: $pdir"
-    fi
-    if [ -L "$src" ]; then
-        err "путь является символической ссылкой: $src"
-    fi
-    if [ -d "$src" ]; then
-        err "путь является каталогом: $src"
-    fi
+    if [ "$pdir" != "$src" ] && [ ! -d "$pdir" ]; then err "родительский каталог недоступен: $pdir"; fi
+    if [ -L "$src" ]; then err "путь является символической ссылкой: $src"; fi
+    if [ -d "$src" ]; then err "путь является каталогом: $src"; fi
     if [ -f "$src" ]; then
         cat "$src" > "$out" || err "не удалось скопировать: $src"
         return 0
@@ -178,21 +162,11 @@ get_asset() {
     name=$1
     out=$2
     case $src_mode in
-        dir)
-            fetch_local "$src_root/$name" "$out"
-            ;;
-        url-github)
-            fetch_remote "$src_root/releases/download/$tag/$name" "$out" '=https'
-            ;;
-        url-https)
-            fetch_remote "$src_root/$name" "$out" '=https'
-            ;;
-        url-http)
-            fetch_remote "$src_root/$name" "$out" '=http,https'
-            ;;
-        *)
-            err "внутренняя ошибка: неизвестный источник: $src_mode"
-            ;;
+        dir) fetch_local "$src_root/$name" "$out" ;;
+        url-github) fetch_remote "$src_root/releases/download/$tag/$name" "$out" '=https' ;;
+        url-https) fetch_remote "$src_root/$name" "$out" '=https' ;;
+        url-http) fetch_remote "$src_root/$name" "$out" '=http,https' ;;
+        *) err "внутренняя ошибка: неизвестный источник: $src_mode" ;;
     esac
 }
 
@@ -204,9 +178,7 @@ expected_hash() {
     # od -An -tu1 по последнему байту (command substitution нельзя —
     # она съедает trailing LF)
     last_byte=$(tail -c 1 "$sumfile" | od -An -tu1 | tr -d ' \t\n') || err "не удалось прочитать checksum-файл"
-    if [ "$last_byte" = 13 ]; then
-        err "checksum-файл оканчивается голым CR (без LF)"
-    fi
+    if [ "$last_byte" = 13 ]; then err "checksum-файл оканчивается голым CR (без LF)"; fi
     rc=0
     EXPECTED_SUM=$(awk -v want="$want_name" '
         {
@@ -270,34 +242,27 @@ expected_hash_sums() {
     esac
 }
 
-# Контрольная сумма архива: предпочитаем SHA256SUMS; при ВЕРИФИЦИРОВАННОМ отсутствии (HTTP 404 / локального файла нет) — fallback на строгий <archive>.sha256. Transport-сбой, malformed, mismatch — без fallback.
+# Контрольная сумма архива: SHA256SUMS; при верифицированном отсутствии (404/нет файла) — fallback на <archive>.sha256.
 resolve_expected_hash() {
     sums_path=$1
     sha_path=$2
     want_name=$3
     rc=0
     get_asset SHA256SUMS "$sums_path" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-        expected_hash_sums "$sums_path" "$want_name"
-        return 0
-    fi
+    if [ "$rc" -eq 0 ]; then expected_hash_sums "$sums_path" "$want_name"; return 0; fi
     if [ "$rc" -ne "$NOT_FOUND" ]; then
-        exit 1   # transport/malformed: get_asset уже вывел ошибку и exit 1,
-                 # сюда не доходим; защита от логических ошибок
+        exit 1   # transport/malformed: get_asset уже вывел ошибку и exit 1
     fi
     rc=0
     get_asset "$want_name.sha256" "$sha_path" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-        expected_hash "$sha_path" "$want_name"
-        return 0
-    fi
+    if [ "$rc" -eq 0 ]; then expected_hash "$sha_path" "$want_name"; return 0; fi
     if [ "$rc" -eq "$NOT_FOUND" ]; then
         err "не найден checksum-файл ни SHA256SUMS, ни $want_name.sha256"
     fi
     exit 1
 }
 
-# SHA256 архива. stdin-редирект: имена файлов с пробелами не влияют на вывод. sha256sum/shasum: hash — ПЕРВОЕ поле; openssl dgst: hash — ПОСЛЕДНЕЕ. Exit code утилиты берётся до awk (POSIX pipeline без pipefail его маскирует).
+# SHA256 архива. stdin-редирект: имена с пробелами не влияют. sha256sum/shasum: hash — ПЕРВОЕ поле; openssl dgst — ПОСЛЕДНЕЕ.
 sha256_of() {
     f=$1
     if command -v sha256sum >/dev/null 2>&1; then
@@ -319,7 +284,7 @@ sha256_of() {
     printf '%s\n' "$sum"
 }
 
-# Список членов tar.gz: строго ограниченный набор имён. Обязателен ровно один regular-файл $BIN_NAME; опционально не более одного LICENSE-MIT и LICENSE-APACHE. Любое другое имя (включая пути с '/', '..', абсолютные имена) — reject: разрешены ТОЛЬКО точные плоские имена. Дубликаты имён — reject. Символьные/жёсткие ссылки и не-regular члены — reject (тип по tar -tv, первый символ должен быть '-').
+# Список членов tar.gz: только точные плоские имена; ровно один regular $BIN_NAME, не более одного LICENSE-MIT/APACHE; дубликаты, ссылки, не-regular (первый символ tar -tv не '-') — reject.
 check_archive_members() {
     archive=$1
     members=$(tar -tzf "$archive") || err "не удалось прочитать архив"
@@ -345,8 +310,8 @@ check_archive_members() {
     done
 
     long_list=$(tar -tvzf "$archive") || err "не удалось прочитать архив (список)"
-    n_long=$(printf '%s\n' "$long_list" | wc -l)
-    n_members=$(printf '%s\n' "$members" | wc -l)
+    n_long=$(printf '%s\n' "$long_list" | wc -l | tr -d ' ')
+    n_members=$(printf '%s\n' "$members" | wc -l | tr -d ' ')
     [ "$n_long" -eq "$n_members" ] || err "неожидаемый список членов архива"
     printf '%s\n' "$long_list" | while IFS= read -r line; do
         type_flag=${line%"${line#?}"}
@@ -363,7 +328,7 @@ extract_member() {
     [ -s "$out" ] || { rm -f "$out"; err "извлечённый файл пуст: $member"; }
 }
 
-# Версия из имён файлов каталога локального источника: tor-socks5-<ver>-<target>.tar.gz. Для legacy v0.2.0 на подходящей платформе (Linux x86_64 с подтверждённой glibc) принимается и GNU-имя. Допустима только ОДНОЗНАЧНАЯ (после sort -u) версия; иначе ошибка.
+# Версия из имён файлов локального источника: tor-socks5-<ver>-<target>.tar.gz; legacy v0.2.0 (Linux x86_64, glibc) — GNU-имя. Только однозначная версия.
 infer_version() {
     dir=$1
     found=""
@@ -392,43 +357,39 @@ infer_version() {
     done
     [ -n "$found" ] || err "в $dir не найдено архивов вида $BIN_NAME-<версия>-$target.tar.gz; укажите --version"
     unique=$(printf '%s\n' $found | sort -u)
-    n_unique=$(printf '%s\n' "$unique" | wc -l)
+    n_unique=$(printf '%s\n' "$unique" | wc -l | tr -d ' ')
     [ "$n_unique" -eq 1 ] || err "в $dir несколько версий без --version; укажите --version явно. Найдены: $(printf '%s' "$unique" | tr '\n' ' ')"
     tag="v$(printf '%s' "$unique" | tr -d '\n')"
 }
 
 # Удаляем ТОЛЬКО пути, сохранённые в переменные после нашего собственного создания
+# cleanup (EXIT): откат выполняется ЗДЕСЬ, ровно один раз (tx_active=1 и staging ещё не закоммичен).
 cleanup() {
-    if [ -n "${staging:-}" ]; then
-        rm -f "$staging"
-    fi
-    if [ -n "${lic_stage:-}" ] && [ -d "$lic_stage" ]; then
-        rm -rf "$lic_stage"
-    fi
-    if [ -n "${backup_dir:-}" ] && [ "${rb_keep:-0}" != 1 ] && [ -d "$backup_dir" ]; then
-        rm -rf "$backup_dir"
-    fi
-    if [ -n "${tmp_dir:-}" ] && [ -d "$tmp_dir" ]; then
-        rm -rf "$tmp_dir"
-    fi
-}
-
-# HUP/INT/TERM: откат транзакции (если начата), cleanup и ненулевой выход
-on_signal() {
-    # once the staged binary is gone it has been committed: keep the new metadata
-    if [ "${tx_active:-0}" = 1 ] && [ -e "${staging:-}" ]; then
+    if [ "${tx_active:-0}" = 1 ] && [ -n "${staging:-}" ] && [ -e "$staging" ]; then
         install_rollback || true
     fi
-    exit 130
+    if [ -n "${staging:-}" ]; then rm -f "$staging"; fi
+    if [ -n "${state_tmp:-}" ]; then rm -f "$state_tmp"; fi
+    if [ -n "${lic_stage:-}" ] && [ -d "$lic_stage" ]; then rm -rf "$lic_stage"; fi
+    if [ -n "${backup_dir:-}" ] && [ "${rb_keep:-0}" != 1 ] && [ -d "$backup_dir" ]; then rm -rf "$backup_dir"; fi
+    if [ -n "${tmp_dir:-}" ] && [ -d "$tmp_dir" ]; then rm -rf "$tmp_dir"; fi
 }
 
+# HUP/INT/TERM: exit 130; EXIT-trap (cleanup) выполнит откат и уборку.
+on_signal() {
+    exit 130
+}
 # Разбор аргументов и env. Приоритет: CLI > TOR_SOCKS5_* > краткие env.
 parse_args() {
     opt_version=${TOR_SOCKS5_VERSION:-}
     opt_install_dir=${TOR_SOCKS5_INSTALL_DIR:-${INSTALL_DIR:-}}
     opt_base_url=${TOR_SOCKS5_BASE_URL:-${BASE_URL:-}}
     opt_from_dir=${TOR_SOCKS5_FROM_DIR:-${FROM_DIR:-}}
-    do_uninstall=0
+    opt_no_path=0
+    case ${TOR_SOCKS5_NO_PATH:-} in
+        1|true|TRUE|yes|YES) opt_no_path=1 ;;
+    esac
+    do_uninstall=0; path_profiles=   # set -u: пусто до первого разбора маркера
 
     while [ $# -gt 0 ]; do
         case $1 in
@@ -460,6 +421,10 @@ parse_args() {
                 QUIET=1
                 shift
                 ;;
+            --no-path)
+                opt_no_path=1
+                shift
+                ;;
             --uninstall)
                 do_uninstall=1
                 shift
@@ -478,7 +443,6 @@ parse_args() {
         err "--from-dir и --base-url взаимоисключающие"
     fi
 }
-
 # Разрешить каталог установки к абсолютному пути; проверки до сети
 resolve_install_dir() {
     install_dir=$opt_install_dir
@@ -494,13 +458,7 @@ resolve_install_dir() {
 }
 
 strip_trailing_slashes() {
-    while :; do
-        case $1 in
-            /) break ;;
-            */) set -- "${1%/}" ;;
-            *) break ;;
-        esac
-    done
+    while [ "$1" != / ] && [ "${1%/}" != "$1" ]; do set -- "${1%/}"; done
     printf '%s' "$1"
 }
 
@@ -557,35 +515,145 @@ resolve_source() {
     src_root=$DEFAULT_BASE_URL
 }
 
-# Разбор маркера установки: строгое содержимое, ТОЛЬКО известные имена. При успехе TRACKED — буквы: b (бинарник), m (LICENSE-MIT), a (LICENSE-APACHE).
+# Разбор маркера установки: строгое содержимое, только известные имена. TRACKED: b=бинарник, m/a=лицензии, P=записи path-profile=.
 parse_state() {
     f=$1
-    rc=0
-    TRACKED=$(awk '
-        NR == 1 {
-            if ($0 != header " v1") exit 10
-            next
-        }
-        {
-            if ($0 == bin) { printf "b"; next }
-            if ($0 == lic "/LICENSE-MIT") { printf "m"; next }
-            if ($0 == lic "/LICENSE-APACHE") { printf "a"; next }
-            exit 11
-        }
-        END { if (NR < 1) exit 10 }
-    ' header="$STATE_HEADER" bin="$BIN_NAME" lic="$LICENSE_DIR_NAME" "$f") || rc=$?
-    case $rc in
-        0) ;;
-        10) err "маркер установки повреждён (пуст или неверный заголовок): $f" ;;
-        *) err "маркер установки содержит неизвестную запись: $f" ;;
-    esac
+    TRACKED=
+    path_profiles=
+    n=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        n=$((n + 1))
+        if [ "$n" = 1 ]; then
+            [ "$line" = "$STATE_HEADER v1" ] \
+                || err "маркер установки повреждён (неверный заголовок): $f"
+            continue
+        fi
+        case $line in
+            "$BIN_NAME") TRACKED="${TRACKED}b" ;;
+            "$LICENSE_DIR_NAME/LICENSE-MIT") TRACKED="${TRACKED}m" ;;
+            "$LICENSE_DIR_NAME/LICENSE-APACHE") TRACKED="${TRACKED}a" ;;
+            path-profile=*)
+                pp=${line#path-profile=}
+                [ -n "$pp" ] || err "маркер установки содержит пустую запись path-profile: $f"
+                path_profiles="${path_profiles:+$path_profiles
+}$pp"
+                TRACKED="${TRACKED}P" ;;
+            '') err "маркер установки содержит пустую строку: $f" ;;
+            *) err "маркер установки содержит неизвестную запись: $f" ;;
+        esac
+    done < "$f"
+    [ "$n" -ge 1 ] || err "маркер установки повреждён (пуст или неверный заголовок): $f"
     case $TRACKED in
         *b*) ;;
         *) err "маркер установки не отслеживает бинарник: $f" ;;
     esac
 }
 
-# Удаление ТОЛЬКО отслеживаемых маркером путей. Без маркера — ничего не удаляется (в том числе неотслеживаемый бинарник), операция завершается ошибкой без каких-либо изменений.
+# Точная строка PATH в профиле: детерминирована от каталога; uninstall убирает только побайтовое совпадение целой строки.
+path_line_for() {
+    printf 'PATH="%s:$PATH"; export PATH  # %s\n' "$1" "$PATH_TOKEN"
+}
+
+# Символы, небезопасные в двойных кавычках строки профиля: правка не выполняется.
+path_quote_unsafe() {
+    case $1 in
+        *'"'*|*'\'*|*'$'*|*'`'*) return 0 ;;
+    esac
+    return 1
+}
+
+# POSIX-цитирование одиночными кавычками: безопасно для $, ", `, ' (' -> '\'').
+sh_quote() {
+    printf "'%s'" "$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+# PATH: одной помеченной строкой в .profile и .bashrc (macOS: ещё и .zshrc); opt-out — --no-path; правка нефатальна.
+path_setup() {
+    path_added=0; path_modified_list=; path_owned_prior_list=; path_created_list=
+    [ "$opt_no_path" = 1 ] && return 0
+    [ -n "${HOME:-}" ] || { say "HOME не задан — PATH не изменялся"; return 0; }
+    if path_quote_unsafe "$install_dir"; then
+        say "каталог установки содержит символы, небезопасные для строки профиля — PATH не изменялся"; return 0
+    fi
+    path_add_one "$HOME/.profile"
+    [ "$os" = macos ] && path_add_one "$HOME/.zshrc"
+    path_add_one "$HOME/.bashrc"
+    path_own_list="$path_modified_list$path_owned_prior_list$path_created_list"
+}
+
+# Один профиль ($1). Строгие категории: modified — дописали строку (копия в
+# backup_dir); owned_prior — УЖЕ наша по прежнему маркеру: не трогаем при
+# откате; created — создали мы. Профиль попадает в список ДО правки.
+path_add_one() {
+    path_profile=$1
+    if { [ -e "$path_profile" ] || [ -L "$path_profile" ]; } && \
+        { [ ! -f "$path_profile" ] || [ -L "$path_profile" ]; }; then
+        say "профиль не является обычным файлом — PATH не изменялся: $path_profile"; return 0
+    fi
+    pline=$(path_line_for "$install_dir")
+    if [ -f "$path_profile" ] && grep -qxF "$pline" "$path_profile"; then
+        case "
+${path_profiles:-}
+" in *"
+$path_profile
+"*) path_added=1; path_owned_prior_list="$path_owned_prior_list$path_profile
+" ;;
+        esac
+        return 0
+    fi
+    if [ -f "$path_profile" ]; then
+        cat "$path_profile" > "$backup_dir/path-${path_profile##*/}" \
+            || { say "не удалось сохранить копию профиля — PATH не изменялся"; return 0; }
+        path_modified_list="$path_modified_list$path_profile
+"
+    else
+        path_created_list="$path_created_list$path_profile
+"
+    fi
+    path_added=1
+    if [ -f "$path_profile" ] && [ -s "$path_profile" ]; then
+        # без финального LF — дописать перевод строки, иначе строки склеятся
+        last_byte=$(tail -c 1 "$path_profile" | od -An -tu1 | tr -d ' \t\n') \
+            || { say "не удалось прочитать профиль — PATH не изменялся: $path_profile"; return 0; }
+        [ "$last_byte" = 10 ] || printf '\n' >> "$path_profile"
+    fi
+    if printf '%s\n' "$pline" >> "$path_profile"; then :;
+    else
+        say "не удалось добавить строку PATH в профиль — PATH не изменялся: $path_profile"
+    fi
+}
+
+# Откат строк PATH: только записи path-profile маркера, побайтно; отсутствующий профиль — не нужен.
+path_unreverse() {
+    uline=$(path_line_for "$install_dir")
+    while IFS= read -r pf; do
+        [ -n "$pf" ] || continue
+        if [ ! -e "$pf" ] && [ ! -L "$pf" ]; then
+            say "профиль $pf отсутствует — строка PATH не требуется"; continue
+        fi
+        [ -f "$pf" ] && [ ! -L "$pf" ] || err "профиль PATH не является обычным файлом: $pf"
+        n_lines=$(grep -cxF "$uline" "$pf") || n_lines=0
+        [ "$n_lines" -le 1 ] || err "в профиле несколько строк PATH этого установщика: $pf"
+        if [ "$n_lines" -eq 0 ]; then
+            say "строка PATH этого установщика не найдена в $pf (возможно, удалена вручную)"; continue
+        fi
+        tmpf=$(mktemp "${pf}.tor-socks5.XXXXXX") \
+            || err "не удалось создать временный файл для правки профиля"
+        awk -v want="$uline" '$0 == want { next } { print }' "$pf" > "$tmpf" \
+            || { rm -f "$tmpf"; err "не удалось отфильтровать профиль: $pf"; }
+        # Пустой после удаления нашей строки — удалить профиль целиком; иначе перезапись cat вместо mv.
+        if [ ! -s "$tmpf" ]; then
+            rm -f "$tmpf"
+            rm -f "$pf" || err "не удалось удалить профиль: $pf"
+            path_removed=1
+        elif cat "$tmpf" > "$pf"; then rm -f "$tmpf"; path_removed=1
+        else rm -f "$tmpf"; err "не удалось записать профиль: $pf"; fi
+    done <<UREOF
+$path_profiles
+UREOF
+}
+
+# Удаление только отслеживаемых маркером путей; без маркера — ничего. Сначала 'disable --now' (сбой, включая старейший релиз без подкоманды, прерывает удаление ДО любых изменений — с инструкцией по ручной остановке).
 do_uninstall_cmd() {
     state_file=$install_dir/$STATE_NAME
     if [ ! -e "$state_file" ] && [ ! -L "$state_file" ]; then
@@ -597,30 +665,41 @@ do_uninstall_cmd() {
 
     removed=0
 
+    # Остановка: ДО отката PATH и любых удалений (сбой — abort до изменений).
+    stopped=0
     case $TRACKED in
         *b*)
             dest=$install_dir/$BIN_NAME
             if [ -d "$dest" ] || [ -L "$dest" ]; then
                 err "путь бинарника не является обычным файлом: $dest"
             fi
-            if [ -f "$dest" ]; then
-                rm -f "$dest" || err "не удалось удалить: $dest"
-                say "Удалён бинарник: $dest"
-                removed=1
+            if [ -f "$dest" ] && [ -x "$dest" ]; then
+                "$dest" disable --now </dev/null >/dev/null 2>&1 \
+                    || err "не удалось остановить работающий экземпляр: $(sh_quote "$dest") disable --now завершился с ошибкой; удаление НЕ выполнено — остановите службу вручную ($(sh_quote "$dest") disable --now; для самого старого релиза, где подкоманды нет, — средствами ОС/диспетчера служб) и повторите --uninstall"
             fi
+            stopped=1
             ;;
+    esac
+
+    # Откат PATH после остановки: только записи path-profile маркера, побайтно.
+    path_removed=0
+    case $TRACKED in *P*) path_unreverse ;; esac
+
+    case $TRACKED in
+        *b*)
+            if [ "$stopped" = 1 ]; then
+                rm -f "$dest" || err "не удалось удалить: $dest"
+                say "Удалён бинарник: $dest"; removed=1
+            fi ;;
     esac
 
     lic_dir=$install_dir/$LICENSE_DIR_NAME
     if [ -L "$lic_dir" ]; then
         err "каталог лицензий является символической ссылкой: $lic_dir"
     fi
-    case $TRACKED in
-        *m*) un_names="${un_names:-} LICENSE-MIT" ;;
-    esac
-    case $TRACKED in
-        *a*) un_names="${un_names:-} LICENSE-APACHE" ;;
-    esac
+    un_names=
+    case $TRACKED in *m*) un_names="$un_names LICENSE-MIT" ;; esac
+    case $TRACKED in *a*) un_names="$un_names LICENSE-APACHE" ;; esac
     for n in ${un_names:-}; do
         p=$lic_dir/$n
         if [ -d "$p" ] && [ ! -L "$p" ]; then
@@ -642,36 +721,46 @@ do_uninstall_cmd() {
     if [ "$removed" -eq 0 ]; then
         err "в $install_dir нет файлов, отслеживаемых маркером; ничего не удалено"
     fi
+    if [ "$path_removed" = 1 ]; then
+        say "Строка PATH убрана из:"; say "$path_profiles"; fi
 }
 
-# Откат частично закоммиченной установки: восстанавливает заменённые файлы лицензий из резервных копий, удаляет только что созданные НАМИ файлы, восстанавливает/удаляет маркер. При сбое отката резервные копии СОХРАНЯЮТСЯ (rb_keep=1) и об этом сообщается.
+# Откат частичной установки: лицензии из копий, удаление созданного нами, маркер, PATH; при сбое копии сохраняются (rb_keep=1).
 install_rollback() {
+    tx_active=0   # одноразовость: cleanup/on_signal не откатят повторно
     rb_fail=0
+    if [ "${path_added:-}" = 1 ]; then
+        # modified — восстановить из $backup_dir/path-*; created — удалить,
+        # ТОЛЬКО если содержат ровно нашу строку; owned_prior — не трогаем.
+        while IFS= read -r pf; do
+            [ -n "$pf" ] || continue
+            if [ -f "$backup_dir/path-${pf##*/}" ]; then
+                if { [ -f "$pf" ] && [ ! -L "$pf" ]; } \
+                    && cat "$backup_dir/path-${pf##*/}" > "$pf"; then :; else rb_fail=1; fi
+            elif [ -f "$pf" ] && [ "$(cat "$pf")" = "$(path_line_for "$install_dir")" ]; then
+                rm -f "$pf"
+            fi
+        done <<RBL
+$path_modified_list$path_created_list
+RBL
+    fi
     for n in $lic_replaced; do
         if [ -f "$backup_dir/$n" ]; then
-            if [ -e "$lic_dir/$n" ] || [ -L "$lic_dir/$n" ]; then
-                rm -f "$lic_dir/$n" || rb_fail=1
-            fi
+            if [ -e "$lic_dir/$n" ] || [ -L "$lic_dir/$n" ]; then rm -f "$lic_dir/$n" || rb_fail=1; fi
             mv -f "$backup_dir/$n" "$lic_dir/$n" || rb_fail=1
         fi
     done
     for n in $lic_new; do
-        if [ -e "$lic_dir/$n" ] || [ -L "$lic_dir/$n" ]; then
-            rm -f "$lic_dir/$n" || rb_fail=1
-        fi
+        if [ -e "$lic_dir/$n" ] || [ -L "$lic_dir/$n" ]; then rm -f "$lic_dir/$n" || rb_fail=1; fi
     done
     if [ "$lic_dir_created" = 1 ] && [ -d "$lic_dir" ]; then
         rmdir "$lic_dir" 2>/dev/null || rb_fail=1
     fi
     if [ -f "$backup_dir/state" ]; then
-        if [ -e "$state_file" ] || [ -L "$state_file" ]; then
-            rm -f "$state_file" || rb_fail=1
-        fi
+        if [ -e "$state_file" ] || [ -L "$state_file" ]; then rm -f "$state_file" || rb_fail=1; fi
         mv -f "$backup_dir/state" "$state_file" || rb_fail=1
-    elif [ "$state_committed" = 1 ]; then
-        if [ -e "$state_file" ] || [ -L "$state_file" ]; then
-            rm -f "$state_file" || rb_fail=1
-        fi
+    elif [ "$state_committed" = 1 ] && { [ -e "$state_file" ] || [ -L "$state_file" ]; }; then
+        rm -f "$state_file" || rb_fail=1
     fi
     if [ "$rb_fail" = 1 ]; then
         rb_keep=1
@@ -682,7 +771,7 @@ install_rollback() {
     fi
 }
 
-# Коммит лицензий из staging в каталог лицензий (без бинарника). Заменяем только известные имена, каждый заменённый файл — в backup_dir.
+# Коммит лицензий из staging (без бинарника); заменённые — в backup_dir.
 commit_licenses() {
     if [ ! -d "$lic_dir" ]; then
         mkdir "$lic_dir" || { install_rollback; err "не удалось создать каталог лицензий: $lic_dir"; }
@@ -768,8 +857,7 @@ main() {
     mkdir -p "$install_dir" || err "не удалось создать каталог установки: $install_dir"
     [ -d "$install_dir" ] || err "каталог установки недоступен: $install_dir"
 
-    # Reject: назначение — существующий каталог (в т.ч. symlink-to-dir),
-    # иначе mv вложил бы candidate внутрь него
+    # Отказ: назначение — существующий каталог (в т.ч. symlink-to-dir), иначе mv вложит candidate внутрь.
     if [ -d "$install_dir/$BIN_NAME" ] || [ -L "$install_dir/$BIN_NAME" ]; then
         if [ -L "$install_dir/$BIN_NAME" ]; then
             err "путь назначения является символической ссылкой: $install_dir/$BIN_NAME"
@@ -786,12 +874,8 @@ main() {
         esac
     done
 
-    # Каталог лицензий: если существует — только как real-dir (не symlink),
-    # и только при наличии ВАЛИДНОГО маркера установки. Чужой каталог
-    # (без маркера) блокирует установку и не изменяется. Ранее установленные
-    # НАМИ лицензии запоминаются: при переустановке они сохраняются
-    # (в state попадает объединение старых и новых имён), чужой контент
-    # внутри каталога никогда не удаляется.
+    # Каталог лицензий: только real-dir (не symlink) и только с ВАЛИДНЫМ
+    # маркером; при переустановке наши лицензии сохраняются (state — объединение).
     prior_lic=
     if [ -e "$state_file" ] || [ -L "$state_file" ]; then
         [ -f "$state_file" ] && [ ! -L "$state_file" ] \
@@ -811,8 +895,7 @@ main() {
             || err "каталог лицензий создан не этим установщиком (нет маркера $STATE_NAME): $lic_dir"
     fi
 
-    # Извлечение бинарника в staging-файл рядом с destination (тот же каталог =
-    # та же ФС = атомарный mv). Бинарник ставится ПОСЛЕДНИМ.
+    # Извлечение бинарника в staging рядом с destination (та же ФС = атомарный mv); бинарник — ПОСЛЕДНИМ.
     staging=$(mktemp "$install_dir/.tor-socks5.XXXXXX") || err "не удалось создать staging-файл"
     extract_member "$tmp_dir/$archive_name" "$BIN_NAME" "$staging"
     chmod 755 "$staging"
@@ -829,14 +912,14 @@ main() {
     backup_dir=$(mktemp -d "$install_dir/.tor-socks5-bak.XXXXXX") \
         || err "не удалось создать каталог резервных копий"
 
-    lic_dir_created=0
-    state_committed=0
-    lic_new=
-    lic_replaced=
-    tx_active=0
+    lic_dir_created=0; state_committed=0; lic_new=; lic_replaced=
+    path_added=0; path_modified_list=; path_owned_prior_list=; path_created_list=
+    path_own_list=
+    # Откат активен ДО правок PATH и до конца транзакции (через staging маркера).
+    tx_active=1
+    path_setup   # PATH: внутри транзакции, до коммита маркера
 
-    # Маркер установки: staging и коммит ДО атомарной замены бинарника
-    # (бинарник ставится последним). Откат восстанавливает предыдущий маркер.
+    # Маркер: staging и коммит ДО атомарной замены бинарника; откат восстанавливает.
     state_tmp=$(mktemp "$install_dir/.tor-socks5.XXXXXX") || err "не удалось создать staging маркера"
     state_names=
     for n in $LICENSE_NAMES; do
@@ -844,15 +927,23 @@ main() {
             *" $n "*) state_names="$state_names $n" ;;
         esac
     done
+    # Владение строками в новом маркере: обычная установка — все записи этой
+    # установки (path_own_list); opt-out переустановка — правок PATH не было,
+    # ранее владевшие записи (path_profiles) переносятся без изменений.
+    if [ "$opt_no_path" = 1 ]; then own_list=$path_profiles; else own_list=$path_own_list; fi
     {
         printf '%s v1\n' "$STATE_HEADER"
         printf '%s\n' "$BIN_NAME"
-        for n in $state_names; do
-            printf '%s/%s\n' "$LICENSE_DIR_NAME" "$n"
-        done
+        for n in $state_names; do printf '%s/%s\n' "$LICENSE_DIR_NAME" "$n"; done
+        while IFS= read -r pf; do
+            [ -n "$pf" ] || continue   # пустой heredoc при opt-out — без записи
+            printf 'path-profile=%s\n' "$pf"
+        done <<PPEOF
+$own_list
+PPEOF
     } > "$state_tmp"
-    chmod 644 "$state_tmp"
-    tx_active=1
+    chmod 644 "$state_tmp" \
+        || { rm -f "$state_tmp"; install_rollback; err "не удалось назначить права маркеру: $state_tmp"; }
     if [ -e "$state_file" ] || [ -L "$state_file" ]; then
         [ -f "$state_file" ] && [ ! -L "$state_file" ] \
             || { rm -f "$state_tmp"; err "маркер установки не является обычным файлом: $state_file"; }
@@ -882,20 +973,27 @@ main() {
     fi
 
     # успех: временные пути больше не нужны
-    rm -rf "$backup_dir" 2>/dev/null || :
-    backup_dir=
-    if [ -n "$lic_stage" ] && [ -d "$lic_stage" ]; then
-        rm -rf "$lic_stage"
-    fi
+    rm -rf "$backup_dir" 2>/dev/null || :; backup_dir=
+    if [ -n "$lic_stage" ] && [ -d "$lic_stage" ]; then rm -rf "$lic_stage"; fi
     lic_stage=
     tx_active=0
     trap - EXIT HUP INT TERM
-    rm -rf "$tmp_dir"
-    tmp_dir=
+    rm -rf "$tmp_dir"; tmp_dir=
 
     say "Установлено: $install_dir/$BIN_NAME (релиз $tag)"
-    say "Запуск: $install_dir/$BIN_NAME"
-    say 'Если каталог не в PATH — запускайте по полному пути.'
+    say "Запуск: $(sh_quote "$install_dir/$BIN_NAME")"
+    if [ "$opt_no_path" = 1 ]; then
+        say 'PATH не изменялся (--no-path).'
+    elif [ "${path_added:-}" = 1 ]; then
+        say "Для новых оболочек каталог добавлен в:"; say "$path_own_list"
+    fi
+    case ":${PATH:-}:" in
+        *":$install_dir:"*) say 'Каталог установки уже есть в PATH текущей оболочки.' ;;
+        *) # точная команда для ТЕКУЩЕЙ оболочки; небезопасные символы ($, ",
+           # `, ', \) цитируются одиночными кавычками
+           say 'Чтобы команда была доступна в ТЕКУЩЕЙ оболочке, выполните:'
+           if path_quote_unsafe "$install_dir"; then say "    export PATH=$(sh_quote "$install_dir"):\$PATH"
+           else say "    export PATH=\"$install_dir:\$PATH\""; fi ;;
+    esac
 }
-
 main "$@"

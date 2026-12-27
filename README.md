@@ -362,16 +362,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\install.ps1'
 - Quiet/help: `--quiet` / `-Quiet` suppresses progress output; `--help` / `-Help`
   prints usage. On Windows, `-Proxy <url>` routes the download through a proxy.
 - Uninstall: `--uninstall` (POSIX) / `-Uninstall` (Windows) removes the installed
-  binary (and tracked licenses).
-- Profiles are **not** modified on POSIX. On Windows, `-AddToPath` optionally adds the
-  install directory to the **user** `PATH` as an entry tracked by the installer itself
-  (not registry-owned): existing entries and their kind are preserved, and on
-  uninstall only the entry added by the installer is removed and the previous
-  registry state is restored (the value kind is preserved; an originally empty value
-  stays empty, an originally absent value is removed again).
+  binary (and tracked licenses). The running instance is stopped first
+  (`<binary> disable --now`, which also removes the per-user autostart
+  registration; the stop has no opt-out). On POSIX a stop
+  failure — including an old binary without the `stop` subcommand — aborts the
+  removal (stop the instance manually, then retry). On Windows a legacy release
+  that runs but exits with code 2 (it predates the `stop` subcommand) is
+  treated as "not running" and removal proceeds, but a binary that cannot be
+  launched at all aborts the removal, and a genuine stop failure keeps the
+  binary. The PATH
+  line/entry the installer added is removed again; configuration, users, logs and
+  data are never deleted.
+- Profiles (POSIX shell startup files and the Windows user PATH): on both
+  platforms the install directory is added to the PATH **by default**. On POSIX
+  one marker-commented line is appended to the shell startup files `~/.profile`
+  and `~/.bashrc` (on macOS also to `~/.zshrc`) (`--no-path` or `TOR_SOCKS5_NO_PATH=1` opts out; the edit is skipped
+  non-fatally when the directory contains characters unsafe for a quoted line,
+  or the profile is unusable).
+  On Windows the directory is added to the **user** `PATH` (`-NoAddToPath` opts
+  out) as an entry tracked by the installer itself (not registry-owned):
+  existing entries and their kind are preserved, and on uninstall only the
+  entry the installer added is removed, restoring the previous registry state
+  (the value kind is preserved; an originally empty value stays empty, an
+  originally absent value is removed again). On POSIX the line is recorded in
+  the installer's ownership marker and only that exact line is removed on
+  uninstall from each managed profile; everything else in the profile is preserved byte-for-byte.
+  Whenever the directory is not on the current `PATH`, the installer prints
+  the exact `export PATH=...` command for the current shell.
 - Configuration files are **not** modified; sudo or administrator privileges are not
   required.
-- Automatic startup is not configured; the installer does not launch the application.
+- Automatic startup is not configured by the installer; use `tor-socks5 enable`
+  (per-user desktop autostart) or `tor-socks5 service install` afterwards if you
+  want it.
 - Updating a running application: no shutdown is required — the running binary is
   renamed and the new one takes its place. On Unix, the old file is replaced
   atomically (`rename`) and the running process continues using the old version; on
@@ -389,40 +411,95 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\install.ps1'
 - Legacy latest handling is limited to `v0.2.0`: other historical Linux assets are not assumed to exist, and installation fails if they are missing. The installer does not run the downloaded binary; SHA256 and the archive structure are checked before replacing the destination, and network/TLS/checksum failures do not cause a switch to another target.
 - Static musl binaries usually work on GNU and musl userspaces, but require a compatible Linux kernel and CPU; no minimum kernel version or support for older hardware is promised. GNU archives depend on the build runner's glibc baseline (no minimum version is pinned).
 
-### The binary and configuration directories are independent
+### Configuration resolution and first-run creation
 
 The installer only places the binary in the installation directory; it does **not** launch
-the application or create configuration files. At startup, the application looks for
-`tor-socks5.ktav` in the **current working directory** from which it was launched, not next
-to the binary: the binary and configuration directories are unrelated. If
-`tor-socks5.ktav` is missing from the current directory, the application creates it with default
-settings on first startup — `tor-socks5.bridges.ktav` is also created there.
+the application or create configuration files. The config file (`tor-socks5.ktav`) is
+resolved in one fixed order, identically everywhere (foreground run, lifecycle verbs and
+other CLI verbs):
 
-This allows several nodes on one machine to use different settings. Examples of
-independent launches from separate terminals; the binary directory does not need to be in PATH:
+1. `--config <path>`;
+2. else `$TOR_SOCKS5_CONFIG`;
+3. else an **existing** `tor-socks5.ktav` in the **current working directory**
+   (an existing CWD config keeps priority over the per-user default);
+4. else the per-user default: `$XDG_CONFIG_HOME/tor-socks5/tor-socks5.ktav`
+   (`$HOME/.config/tor-socks5/tor-socks5.ktav` when `XDG_CONFIG_HOME` is unset)
+   on Unix, `%APPDATA%\tor-socks5\tor-socks5.ktav` on Windows.
+
+When the resolution falls through to the per-user default and that file is missing, a
+default template — `tor-socks5.ktav` plus its `tor-socks5.bridges.ktav` bridge pool — is
+created there. This creation happens for a **bare foreground run** (`tor-socks5`), and for
+`start` and `enable`, but only under the default resolution: an explicit `--config` path or
+`$TOR_SOCKS5_CONFIG` is never created. `stop`, `status`, `restart` and `disable`
+(including `disable --now`) create nothing.
+
+An OS service installed by an earlier release must be installed again with
+`tor-socks5 service install`, so that these lifecycle commands leave its process alone.
+
+The binary and configuration directories are unrelated: the binary does not look for
+configs next to itself. This allows several nodes on one machine to use different
+settings via explicit paths. The examples below assume the configuration files
+already exist at those paths — they are **not** created by the commands shown
+(the binary directory does not need to be in PATH):
 
 ```bash
-mkdir -p "$HOME/node-a" "$HOME/node-b"
 # First terminal: settings in "$HOME/node-a/tor-socks5.ktav".
-cd "$HOME/node-a" && "$HOME/.local/bin/tor-socks5"
+tor-socks5 --config "$HOME/node-a/tor-socks5.ktav"
 # Second terminal: settings in "$HOME/node-b/tor-socks5.ktav".
-cd "$HOME/node-b" && "$HOME/.local/bin/tor-socks5" --angel
+tor-socks5 --config "$HOME/node-b/tor-socks5.ktav" --angel
 ```
 
 ```powershell
-New-Item -ItemType Directory -Force -Path "$HOME\node-a", "$HOME\node-b" -ErrorAction Stop
 # First terminal: settings in "$HOME\node-a\tor-socks5.ktav".
-Set-Location -LiteralPath "$HOME\node-a" -ErrorAction Stop
-& "$env:LOCALAPPDATA\Programs\tor-socks5\tor-socks5.exe"
+& "$env:LOCALAPPDATA\Programs\tor-socks5\tor-socks5.exe" --config "$HOME\node-a\tor-socks5.ktav"
 # Second terminal: settings in "$HOME\node-b\tor-socks5.ktav".
-Set-Location -LiteralPath "$HOME\node-b" -ErrorAction Stop
-& "$env:LOCALAPPDATA\Programs\tor-socks5\tor-socks5.exe"
+& "$env:LOCALAPPDATA\Programs\tor-socks5\tor-socks5.exe" --config "$HOME\node-b\tor-socks5.ktav"
 ```
 
-An explicit path always takes precedence: `--config <path>` overrides `$TOR_SOCKS5_CONFIG`,
-which in turn overrides the file in the current directory. The `--angel` mode (Unix) retains the launch directory:
-all relative paths (configuration, bridges, pid file, logs) remain relative to
-that directory, just as when running in the foreground.
+## Managing a running instance
+
+Top-level verbs manage one background instance per config file. The config is
+resolved exactly as at normal startup (see *Configuration resolution and first-run
+creation* above); `start` and `enable` — like a bare foreground run — create the
+per-user default template on first use, and only under the default resolution;
+`stop`, `status`, `restart` and `disable` (including `disable --now`) create
+nothing.
+
+```bash
+tor-socks5 start     # launch a detached instance for this config
+tor-socks5 stop      # gracefully stop it
+tor-socks5 restart   # graceful stop, then spawn a detached replacement
+tor-socks5 status    # is an instance running for this config?
+tor-socks5 enable    # register per-user desktop autostart for this config
+tor-socks5 disable   # remove that registration
+```
+
+- **`enable` / `disable` and `--now`:** the last two verbs only change the
+  registration. `--now` opts into immediate action: `enable --now` also starts
+  the instance, `disable --now` also stops it.
+- **Per-user desktop autostart vs a service install:** `enable` registers an
+  autostart entry for the current user (starts at login); it is not supervised.
+  For start-on-boot operation under the OS supervisor (systemd, launchd,
+  Windows SCM, rc.d) use `tor-socks5 service install` — the two mechanisms are
+  independent.
+- **Registrations contain no secrets.** `enable` records the executable path,
+  the canonical config path and an optional `--upstream HOST:PORT` (or
+  `--no-upstream`); it rejects `--upstream-user` and `--upstream-pass`.
+- **Foreground still works.** Plain `tor-socks5` (with or without `--config`)
+  runs the proxy in the foreground as before; the lifecycle verbs complement
+  it, they do not replace it.
+- **Matching config, per-instance ownership.** Instance state is keyed to the
+  canonicalised config path, so each verb acts only on the instance that uses
+  the same config. The verbs are local-only: when no lifecycle instance
+  exists they never fall back to an installed OS service — `status` reports
+  "not running" (exit nonzero), and the error paths of `start`/`stop`/`restart`
+  advise `tor-socks5 service status/start/stop` to manage the service
+  explicitly.
+- **Old binaries cannot be controlled.** `stop`/`restart` reach a running
+  instance through its own lifecycle command channel; an instance of an older
+  tor-socks5 that does not expose that channel cannot be signalled — stop it
+  with its own means. Liveness is proven by an OS file lock, never by the
+  recorded PID.
 
 ### Publishing a release by tag
 
@@ -524,7 +601,8 @@ Config is a [Ktav](https://github.com/ktav-lang/rust) file. Resolution order:
 
 1. `--config <path>` flag, then
 2. `$TOR_SOCKS5_CONFIG`, then
-3. `tor-socks5.ktav` in the current directory (copy from `tor-socks5.example.ktav`).
+3. an existing `tor-socks5.ktav` in the current directory (copy from `tor-socks5.example.ktav`), then
+4. the per-user default (see [Configuration resolution and first-run creation](#configuration-resolution-and-first-run-creation)).
 
 The configuration is **two files** next to each other:
 
@@ -1060,7 +1138,10 @@ tor-socks5 service uninstall
 tor-socks5 service install --user   # per-user service where supported
 ```
 
-See [docs/guide/service.md](docs/guide/service.md).
+See [docs/guide/service.md](docs/guide/service.md). For per-user desktop
+autostart and the per-config lifecycle verbs (`start`, `stop`, `restart`,
+`status`, `enable`, `disable`), see [Managing a running
+instance](#managing-a-running-instance).
 
 ## Development
 

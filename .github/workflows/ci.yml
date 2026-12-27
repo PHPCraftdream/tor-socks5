@@ -310,6 +310,9 @@ jobs:
       - name: install.sh offline suite (real POSIX sh as child process)
         run: python3 -I .github/install/tests/test_install_sh.py ShInstallTests
         shell: bash
+      - name: install.sh PATH/uninstall offline suite (real POSIX sh as child process)
+        run: python3 -I .github/install/tests/path/test_install_ShPath.py ShInstallPathTests
+        shell: bash
       # Live-update: реальная компиляция фикстур (cc/clang) + живой процесс
       # под заменой бинарника (см. running/test_live_update.py)
       - name: install.sh live-update suite (compiled fixtures)
@@ -332,7 +335,7 @@ jobs:
         run: |
           $errors = $null
           foreach ($f in @('.github\install\install.ps1',
-                           '.github\install\tests\powershell_mock.ps1',
+                           '.github\install\tests\powershell\powershell_mock.ps1',
                            '.github\install\tests\running\compile_windows.ps1',
                            '.github\install\tests\running\hold_mutex.ps1')) {
             $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f))
@@ -353,7 +356,7 @@ jobs:
         run: |
           $errors = $null
           foreach ($f in @('.github\install\install.ps1',
-                           '.github\install\tests\powershell_mock.ps1',
+                           '.github\install\tests\powershell\powershell_mock.ps1',
                            '.github\install\tests\running\compile_windows.ps1',
                            '.github\install\tests\running\hold_mutex.ps1')) {
             $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f))
@@ -372,6 +375,12 @@ jobs:
       # Сьют сам прогоняет установщик под ОБОИМИ движками (powershell + pwsh)
       - name: install.ps1 offline suite (both engines)
         run: python -I .github/install/tests/test_install_ps.py PowerShellInstallTests
+        shell: pwsh
+      # Срез Windows-установщика (отдельный гейт): Path по умолчанию с opt-out,
+      # ownership-aware откат Path при -Uninstall, ТОЧНЫЕ инструкции текущего
+      # терминала, безопасная mocked-остановка ("disable --now") при -Uninstall
+      - name: install.ps1 windows slice suite (both engines)
+        run: python -I .github/install/tests/test_install_ps_windows.py PowerShellWindowsSliceTests
         shell: pwsh
       # Live-update: compile_windows.ps1 (5.1, отдельный хост на компиляцию)
       # собирает .NET Framework PE; сьют проверяет 2 движка сам

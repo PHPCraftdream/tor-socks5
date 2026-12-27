@@ -114,13 +114,18 @@ fn install(mgr: &dyn ServiceManager, config_override: Option<&Path>) -> Result<(
         println!("created default config at {}", config_path.display());
     }
 
-    // `args` is only mutated on Windows (the SCM marker push below); on other
-    // platforms that branch is compiled out, leaving the binding unmutated.
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut args: Vec<OsString> = vec!["--config".into(), config_path.clone().into_os_string()];
 
+    // On Unix the service process must know it is service-managed (a
+    // supervisor owns the lifecycle), so an explicit marker is pinned
+    // alongside the config path; the process worker sees it and skips its
+    // own lifecycle ownership registration. Never rewritten after install.
+    #[cfg(not(windows))]
+    args.push("--service-managed".into());
+
     // On Windows the service process must enter the SCM dispatcher; the
-    // marker arg trips that path at startup.
+    // marker arg trips that path at startup (and marks the process as
+    // service-managed the same way).
     #[cfg(windows)]
     args.push(WINDOWS_SERVICE_RUN_ARG.into());
 
@@ -346,6 +351,8 @@ pub mod windows_runtime {
             None,
             None,
             false,
+            // The SCM owns this process's lifecycle: mark it managed.
+            true,
             shutdown,
         ))
     }

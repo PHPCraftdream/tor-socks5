@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unittest
 import zipfile
 
 _TRUSTED_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -54,6 +55,18 @@ SH_REAL_TOOLS = [
     "mktemp", "rm", "rmdir", "mkdir", "cp", "mv", "chmod", "cat", "sed",
     "sort",
 ]
+
+
+def require_ci_gate():
+    """CI-only guard для сьютов, которые РЕАЛЬНО меняют настройки машины
+    (HKCU\\Environment\\Path, профиль/PATH) или запускают настоящие
+    компиляторы/процессы. Гейт — стандартная переменная GitHub Actions
+    (GITHUB_ACTIONS == 'true'); локальный запуск пропускается, чтобы не
+    трогать машину."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        raise unittest.SkipTest(
+            "изменяющий настройки сьют запускается только в CI "
+            "(GITHUB_ACTIONS=true)")
 
 
 def sha256_hex(data):
@@ -163,10 +176,22 @@ def make_zip(path, entries):
 
 def write_executable(bin_dir, name, body, interpreter=None):
     """Stub-исполняемый файл: shebang подставляется на СИСТЕМНЫЙ интерпретатор,
-    чтобы работал урезанный PATH (env в нём недоступен)."""
+    чтобы работал урезанный PATH (env в нём недоступен).
+
+    Безопасность: fakebin-каталог содержит symlink'и на РЕАЛЬНЫЕ утилиты хоста
+    (link_real). Запись stub'а поверх такого symlink'а (open("w") следует
+    ссылке) ПЕРЕЗАПИСАЛА бы настоящую утилиту хоста. Поэтому существующий путь
+    (включая symlink) unlink'ается ДО записи; реальная утилита не модифицируется.
+    """
     p = os.path.join(bin_dir, name)
+    if os.path.lexists(p):
+        os.remove(p)   # удаляем symlink/старый файл, никогда не пишем сквозь ссылку
     if interpreter is None:
         interpreter = sys.executable
+    if not os.path.isabs(interpreter):
+        resolved = shutil.which(interpreter)
+        if resolved is not None:
+            interpreter = resolved
     with open(p, "w", encoding="utf-8", newline="\n") as f:
         f.write("#!" + interpreter + body)
     os.chmod(p, 0o755)

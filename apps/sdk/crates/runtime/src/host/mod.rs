@@ -39,6 +39,14 @@ pub fn install_crypto_provider() {
 ///
 /// Safe to call multiple times; failures are logged and tolerated (the
 /// proxy still runs, we just lose the safety net on hard termination).
+///
+/// The job also sets `JOB_OBJECT_LIMIT_BREAKAWAY_OK` explicitly: the CLI's
+/// restart flow spawns its replacement with `CREATE_BREAKAWAY_FROM_JOB` so
+/// the replacement can outlive the dying owner instead of being killed with
+/// it. Without `BREAKAWAY_OK` that spawn fails outright; allowing breakaway
+/// here is the deliberate, logged counterpart of that flag — it does not
+/// silently weaken the kill-on-close guarantee for children that do not ask
+/// to break away.
 #[cfg(windows)]
 pub fn bind_child_processes_to_self() {
     use std::mem::{size_of, zeroed};
@@ -48,7 +56,7 @@ pub fn bind_child_processes_to_self() {
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -73,7 +81,8 @@ pub fn bind_child_processes_to_self() {
         }
 
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
 
         let ok = SetInformationJobObject(
             job,
@@ -97,7 +106,10 @@ pub fn bind_child_processes_to_self() {
         // live until process exit, which is exactly what we want — that
         // is when `KILL_ON_JOB_CLOSE` fires.
         let _ = job;
-        tracing::debug!("bound process to Job Object with KILL_ON_JOB_CLOSE");
+        tracing::debug!(
+            "bound process to Job Object: KILL_ON_JOB_CLOSE + \
+             BREAKAWAY_OK (restart replacement may CREATE_BREAKAWAY_FROM_JOB)"
+        );
     }
 }
 

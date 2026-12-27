@@ -30,11 +30,15 @@ An optional local DNS server (`dns_server.*` config section, default off) answer
 DNS queries over DNS-over-HTTPS with every exchange tunnelled through the Tor network; per-host \
 `dns_server.overrides` masks can opt selected names out to the OS resolver or a plain DNS server \
 — see `tor-socks5 help dns-server`.\n\n\
-With no subcommand, the proxy server runs. Configuration is read from a Ktav file \
-(default `tor-socks5.ktav` in the current directory, or `$TOR_SOCKS5_CONFIG`); a template is \
-created on first run.",
+With no subcommand, the proxy server runs. Configuration is read from a Ktav file: `--config <path>` first, then \
+`$TOR_SOCKS5_CONFIG`, then an existing `tor-socks5.ktav` in the current \
+directory, then the per-user default path. When resolution falls through to
+the per-user default and that file is missing, a default template is created
+there — this applies to a bare foreground run as well, and to `start`/`enable`
+under the default resolution; explicit `--config` / `$TOR_SOCKS5_CONFIG`
+paths are never created.",
     after_help = "EXAMPLES:\n  \
-tor-socks5                              # run the proxy (creates tor-socks5.ktav on first run)\n  \
+tor-socks5                              # run the proxy (creates the per-user default config on first run)\n  \
 tor-socks5 --config /etc/tor-socks5.ktav\n  \
 tor-socks5 users add alice              # add a SOCKS5 user (prompts for a password)\n  \
 tor-socks5 users add --init alice       # add a user whose first login sets the password\n  \
@@ -45,6 +49,10 @@ tor-socks5 bridges fetch                # fetch & merge fresh bridges over Tor\n
 tor-socks5 config migrate               # convert a config written in the old layout\n  \
 tor-socks5 --upstream 127.0.0.1:9050    # egress via an upstream SOCKS5 instead of Tor\n  \
 tor-socks5 service install              # install as a system service\n  \
+tor-socks5 start                        # launch a detached background instance\n  \
+tor-socks5 status                       # is the instance for this config running?\n  \
+tor-socks5 restart                      # gracefully restart this config's instance\n  \
+tor-socks5 stop                         # gracefully stop this config's instance\n  \
 tor-socks5 --angel --pid-file /run/tor-socks5.pid   # run in the background (Unix only)\n  \
 tor-socks5 help --all                   # print the full bundled documentation\n\n\
 Run `tor-socks5 <command> --help` for command-specific options, or \
@@ -85,6 +93,14 @@ pub(crate) struct Cli {
     #[arg(long, value_name = "PATH")]
     pub(crate) pid_file: Option<PathBuf>,
 
+    #[cfg(not(target_os = "android"))]
+    /// Service-managed marker: present only in the args pinned by
+    /// `service install` (Unix; on Windows the SCM marker plays this role).
+    /// Tells the process worker that an OS supervisor owns the lifecycle, so
+    /// it must not register as a lifecycle owner. Hidden: never for users.
+    #[arg(long, hide = true)]
+    pub(crate) service_managed: bool,
+
     #[command(subcommand)]
     pub(crate) command: Option<Command>,
 }
@@ -124,6 +140,46 @@ pub(crate) enum Command {
     Config {
         #[command(subcommand)]
         action: ConfigAction,
+    },
+    /// Launch a detached background instance for this config (`start`),
+    /// becoming the single lifecycle owner. Own-process only: an installed
+    /// OS service is never started here — a start failure advises
+    /// `tor-socks5 service start` instead.
+    #[cfg(not(target_os = "android"))]
+    Start,
+    /// Gracefully stop the running instance for this config. Idempotent:
+    /// stopping a non-running instance is a no-op success (an installed OS
+    /// service is never touched; `tor-socks5 service stop` is advised).
+    #[cfg(not(target_os = "android"))]
+    Stop,
+    /// Gracefully restart the running instance for this config: stop the
+    /// current owner, then spawn a detached replacement carrying the same
+    /// launch overrides (secrets stay in memory, never on disk).
+    #[cfg(not(target_os = "android"))]
+    Restart,
+    /// Report whether an instance is running for this config. Own-process
+    /// only: reports the lifecycle owner when one exists, else "not
+    /// running" (an installed OS service is never queried;
+    /// `tor-socks5 service status` is advised).
+    #[cfg(not(target_os = "android"))]
+    Status,
+    /// Enable launch at login/boot for this config. Idempotent: enabling an
+    /// already-enabled config is a no-op. Does not start anything unless
+    /// `--now` is passed.
+    #[cfg(not(target_os = "android"))]
+    Enable {
+        /// Also start the instance now (after enabling autostart).
+        #[arg(long)]
+        now: bool,
+    },
+    /// Disable launch at login/boot for this config. Idempotent: disabling
+    /// a disabled config is a no-op. Does not stop the running instance
+    /// unless `--now` is passed.
+    #[cfg(not(target_os = "android"))]
+    Disable {
+        /// Also stop the running instance now (after disabling autostart).
+        #[arg(long)]
+        now: bool,
     },
     /// Install/manage tor-socks5 as an OS service (systemd, launchd,
     /// Windows SCM, rc.d).
@@ -243,6 +299,39 @@ mod tests {
             "migrate",
         ]);
         assert_eq!(cli.config, Some(PathBuf::from("etc/node.ktav")));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn lifecycle_verbs_parse_with_global_config() {
+        for verb in ["start", "stop", "restart", "status"] {
+            let cli = parse(&["tor-socks5", verb, "--config", "etc/node.ktav"]);
+            assert_eq!(cli.config, Some(PathBuf::from("etc/node.ktav")));
+            assert!(matches!(
+                cli.command,
+                Some(Command::Start)
+                    | Some(Command::Stop)
+                    | Some(Command::Restart)
+                    | Some(Command::Status)
+            ));
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn autostart_verbs_parse_with_now_and_global_config() {
+        let cli = parse(&["tor-socks5", "enable", "--config", "etc/node.ktav"]);
+        assert_eq!(cli.config, Some(PathBuf::from("etc/node.ktav")));
+        assert!(matches!(cli.command, Some(Command::Enable { now: false })));
+
+        let cli = parse(&["tor-socks5", "enable", "--now", "--config", "x.ktav"]);
+        assert!(matches!(cli.command, Some(Command::Enable { now: true })));
+
+        let cli = parse(&["tor-socks5", "disable", "--config", "etc/node.ktav"]);
+        assert!(matches!(cli.command, Some(Command::Disable { now: false })));
+
+        let cli = parse(&["tor-socks5", "disable", "--now", "--config", "x.ktav"]);
+        assert!(matches!(cli.command, Some(Command::Disable { now: true })));
     }
 
     #[cfg(not(target_os = "android"))]

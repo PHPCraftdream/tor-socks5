@@ -1,9 +1,17 @@
 //! Startup configuration loaded from a Ktav file.
 //!
 //! Resolution order:
-//! 1. Path from the `TOR_SOCKS5_CONFIG` env var, if set.
-//! 2. `tor-socks5.ktav` in the current working directory.
-//! 3. Built-in defaults (if no file is found).
+//! 1. Explicit CLI override (`--config`), if given.
+//! 2. Path from the `TOR_SOCKS5_CONFIG` env var, if set.
+//! 3. `tor-socks5.ktav` in the current working directory, if it exists.
+//! 4. The per-user default `<config-home>/tor-socks5/tor-socks5.ktav`
+//!    (`%APPDATA%` on Windows, `$XDG_CONFIG_HOME`/`$HOME/.config` on Unix);
+//!    if no per-user location exists, the CWD path is used and created as
+//!    a template when missing.
+//!
+//! A relative config path (explicit, from the env var, or the CWD default)
+//! keeps its relative anchor: auxiliary files are derived from the loaded
+//! file's own directory, not from any per-user directory.
 //!
 //! The bridge pool (`lines`, `sources`, thresholds) lives in its own file
 //! next to the main config, `<stem>.bridges.ktav` ([`Config::bridges_path`]),
@@ -16,9 +24,9 @@
 #![warn(missing_docs)]
 
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
-use std::{env, fs};
 
 use anyhow::{Context, Result};
 use bridge_line::BridgeLine;
@@ -57,6 +65,7 @@ mod bridge_source_debug;
 #[path = "layout/tor.rs"]
 mod tor;
 pub use tor::TorConfig;
+mod user_default;
 
 /// Реэкспорт, чтобы обвязке auth/dns-server/CLI/FFI хватало одного пути
 /// импорта (`proxy_config::...`) для типов клиентского ACL.
@@ -64,8 +73,6 @@ pub use client_acl::{
     resolve_pool, AllowedClients, AllowedClientsError, ClientAccessConfig, PoolOverride, ProxyPool,
     Socks5Endpoint,
 };
-const ENV_VAR: &str = "TOR_SOCKS5_CONFIG";
-const DEFAULT_FILE: &str = "tor-socks5.ktav";
 mod settings_write;
 pub(crate) static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -828,60 +835,8 @@ impl Loaded {
 }
 
 impl Config {
-    /// Load configuration following the resolution order described in the
-    /// module docs. Side-effect: when the default file (`tor-socks5.ktav`
-    /// in CWD) is missing, write out a fresh default and continue with
-    /// that path — so the user gets a template they can edit instead of
-    /// silently running on built-in defaults.
-    #[allow(dead_code)]
-    pub fn load() -> Result<Loaded> {
-        Self::load_with_override(None)
-    }
-
-    /// Like [`load`](Self::load), but a CLI `--config` path takes
-    /// precedence over both the env var and the default-file fallback.
-    pub fn load_with_override(cli_override: Option<&Path>) -> Result<Loaded> {
-        if let Some(path) = cli_override {
-            let config = Self::from_file(path)
-                .with_context(|| format!("loading config from {}", path.display()))?;
-            return Ok(Loaded::FromFile {
-                path: path.to_path_buf(),
-                config,
-            });
-        }
-        if let Some(path) = env::var_os(ENV_VAR) {
-            let path = PathBuf::from(path);
-            let config = Self::from_file(&path)
-                .with_context(|| format!("loading config from {}", path.display()))?;
-            return Ok(Loaded::FromFile { path, config });
-        }
-
-        let default_path = PathBuf::from(DEFAULT_FILE);
-        if !default_path.exists() {
-            Config::create_default(&default_path).with_context(|| {
-                format!("creating default config at {}", default_path.display())
-            })?;
-        }
-
-        let config = Self::from_file(&default_path)
-            .with_context(|| format!("loading config from {}", default_path.display()))?;
-        Ok(Loaded::FromFile {
-            path: default_path,
-            config,
-        })
-    }
-
-    /// The config file a load with this CLI override would read: the
-    /// override, else the `TOR_SOCKS5_CONFIG` env var, else `tor-socks5.ktav`
-    /// in the current directory. Does not touch the disk.
-    pub fn resolve_path(cli_override: Option<&Path>) -> PathBuf {
-        cli_override
-            .map(Path::to_path_buf)
-            .or_else(|| env::var_os(ENV_VAR).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_FILE))
-    }
-
-    fn from_file(path: &Path) -> Result<Self> {
+    /// Load the config and its sibling files from the given path.
+    pub fn from_file(path: &Path) -> Result<Self> {
         persist_lock::cleanup_temp_files(path);
         persist_lock::cleanup_temp_files(&Self::bridges_path(path));
         let src = fs::read_to_string(path).context("read config file")?;

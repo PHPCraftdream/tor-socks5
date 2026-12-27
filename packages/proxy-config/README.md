@@ -1,6 +1,6 @@
 # tor-socks5-config
 
-The Ktav startup configuration schema for the tor-socks5 proxy: a typed `Config` in which every section has defaults, loaded from a file — `TOR_SOCKS5_CONFIG` env var, then `tor-socks5.ktav` in the working directory, then built-in defaults — with an explicit override (a CLI flag) winning over all of that.
+The Ktav startup configuration schema for the tor-socks5 proxy: a typed `Config` in which every section has defaults, loaded from a file — an explicit CLI override first, then the `TOR_SOCKS5_CONFIG` env var, then an existing `tor-socks5.ktav` in the working directory, then the single per-user default (`<config-home>/tor-socks5/tor-socks5.ktav`, created as a template on first use) — with the explicit override winning over all of that.
 
 For hosts of the proxy — the CLI angel and the Android JNI engine share this crate — and for any tool that needs to read or rewrite the same configuration format: bridge lists, DNS policy, watchdog, warm pool, upstream chaining, SOCKS5 user accounts, security toggles.
 

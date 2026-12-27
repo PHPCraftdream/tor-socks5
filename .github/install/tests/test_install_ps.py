@@ -5,6 +5,9 @@
   python -I .github/install/tests/test_install_ps.py PowerShellInstallTests
 
 Тег latest в mock (v9.8.7) заведомо не совпадает с Cargo-тегами проекта.
+
+Windows-специфичный срез (Path/terminal-instructions/stop) выделен в
+test_install_ps_windows.py — общий harness _PowerShellHarness лежит там же.
 """
 
 import json
@@ -19,7 +22,10 @@ import fixtures as fx
 
 PS_ENGINES = [e for e in ("powershell", "pwsh") if shutil.which(e)]
 PS_WRAPPER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                          "powershell_mock.ps1")
+                          "powershell", "powershell_mock.ps1")
+
+
+from test_install_ps_windows import _PowerShellHarness
 
 
 def read_log(path):
@@ -29,84 +35,11 @@ def read_log(path):
         return [json.loads(line) for line in f if line.strip()]
 
 
-class PowerShellInstallTests(unittest.TestCase):
+
+class PowerShellInstallTests(_PowerShellHarness):
     """install.ps1: Windows PowerShell 5.1 (`powershell`) И PowerShell 7 (`pwsh`) — обе настоящие версии движка, одна не заменяет другую."""
 
     ARCHIVE_NAME = "tor-socks5-%s-x86_64-pc-windows-msvc.zip" % fx.MOCK_TAG
-
-    def setUp(self):
-        self.area = fx.TempArea(self)
-        self._build_n = 0   # уникальный лог-путь на каждый build (JSONL)
-
-    # --- helpers -------------------------------------------------------
-
-    def asset_urls(self):
-        base = "https://github.com/%s/%s/releases/download/%s" % (
-            fx.OWNER, fx.REPO, fx.MOCK_TAG)
-        a = "%s/%s" % (base, self.ARCHIVE_NAME)
-        return a, a + ".sha256"
-
-    def build(self, release=None, downloads=None, checksum=None,
-              joinpath_mode=None, joinpath_path=None, fail_api=False):
-        self._build_n += 1
-        archive_path = self.area.file("dl/" + self.ARCHIVE_NAME,
-                                      fx.MARKER)
-        fx.make_zip(archive_path, [{"name": "tor-socks5.exe"}])
-        # хеш от РЕАЛЬНЫХ байт файла (zip сжат); default — только когда checksum is None
-        archive_bytes = fx.file_bytes(archive_path)
-        if checksum is None:
-            checksum = fx.checksum_text(fx.sha256_hex(archive_bytes),
-                                        self.ARCHIVE_NAME).encode("ascii")
-        sum_path = self.area.file("dl/%s.sha256" % self.ARCHIVE_NAME,
-                                  checksum if isinstance(checksum, bytes)
-                                  else checksum.encode("utf-8"))
-        a_url, s_url = self.asset_urls()
-        if release is None:
-            release = {"tag_name": fx.MOCK_TAG, "draft": False,
-                       "prerelease": False,
-                       "assets": [
-                           {"name": self.ARCHIVE_NAME, "browser_download_url": a_url},
-                           {"name": self.ARCHIVE_NAME + ".sha256",
-                            "browser_download_url": s_url}]}
-        if downloads is None:
-            downloads = {a_url: {"file": archive_path, "redirects": []},
-                         s_url: {"file": sum_path, "redirects": []}}
-        scen = {"release": release, "downloads": downloads, "fail_api": fail_api,
-                "joinpath_mode": joinpath_mode or "none",
-                "joinpath_path": joinpath_path,
-                "log": os.path.join(self.area.path,
-                                    "ps-log-%d.jsonl" % self._build_n)}
-        scen_path = self.area.file("scenario.json",
-                                   json.dumps(scen, ensure_ascii=False).encode("utf-8"))
-        return {"scen": scen_path, "log": scen["log"], "a_url": a_url,
-                "s_url": s_url, "archive_path": archive_path}
-
-    def ps_run(self, ctx, install_dir, env_extra=None, engine="powershell",
-               extra_args=None):
-        # Каждая оболочка строит собственный PSModulePath, не наследует модули pwsh.
-        env = {key: value for key, value in os.environ.items()
-               if key.upper() != "PSMODULEPATH"}
-        env.pop("PROCESSOR_ARCHITEW6432", None)
-        env["LOCALAPPDATA"] = self.area.subdir("appdata")
-        if env_extra:
-            env.update(env_extra)
-        exe = shutil.which(engine)
-        return fx.run_cmd([exe, "-NoProfile", "-NonInteractive",
-                           "-ExecutionPolicy", "Bypass", "-File", PS_WRAPPER,
-                           "-ScenarioPath", ctx["scen"],
-                           "-ScriptPath", fx.INSTALL_PS1,
-                           "-InstallDir", install_dir] + (extra_args or []),
-                          env=env)
-
-    def ps_log(self, ctx):
-        return read_log(ctx["log"])
-
-    def for_each_engine(self):
-        # обе версии ОБЯЗАТЕЛЬНЫ: отсутствие любой — ошибка (не skip)
-        missing = [e for e in ("powershell", "pwsh") if shutil.which(e) is None]
-        self.assertFalse(
-            missing, "на windows-latest отсутствуют PS-движки: %s" % missing)
-        return list(PS_ENGINES)
 
     # --- happy path -----------------------------------------------------
 
@@ -569,39 +502,6 @@ class PowerShellInstallTests(unittest.TestCase):
 
     # --- -FromDir / fail-closed checksum ---------------------------------
 
-    def build_fromdir(self):
-        # Сценарий БЕЗ release/downloads, fail_api=true: FromDir сеть не трогает
-        self._build_n += 1
-        scen = {"fail_api": True,
-                "log": os.path.join(self.area.path,
-                                    "ps-log-%d.jsonl" % self._build_n)}
-        scen_path = self.area.file("scenario.json",
-                                   json.dumps(scen).encode("utf-8"))
-        return {"scen": scen_path, "log": scen["log"]}
-
-    def fromdir_zip_name(self):
-        return "tor-socks5-%s-x86_64-pc-windows-msvc.zip" % fx.MOCK_TAG
-
-    def make_fromdir(self, zip_entries, sums=None, sidecar=None):
-        """Каталог -FromDir: архив + SHA256SUMS + legacy sidecar (bytes/str/callable(digest)->str/None). Callable вызывается ПОСЛЕ подсчёта digest."""
-        src = self.area.subdir("fromdir")
-        archive = os.path.join(src, self.fromdir_zip_name())
-        fx.make_zip(archive, zip_entries)
-        digest = fx.sha256_hex(fx.file_bytes(archive))
-        if callable(sums):
-            sums = sums(digest)
-        if callable(sidecar):
-            sidecar = sidecar(digest)
-        if sums is not None:
-            self.area.file("fromdir/SHA256SUMS",
-                           sums if isinstance(sums, bytes)
-                           else sums.encode("utf-8"))
-        if sidecar is not None:
-            self.area.file("fromdir/%s.sha256" % self.fromdir_zip_name(),
-                           sidecar if isinstance(sidecar, bytes)
-                           else sidecar.encode("utf-8"))
-        return src, digest
-
     def test_fromdir_combined_manifest_success(self):
         # zip + SHA256SUMS + валидный sidecar; лицензии тоже ставятся; сеть не трогается
         for engine in self.for_each_engine():
@@ -749,6 +649,7 @@ class PowerShellInstallTests(unittest.TestCase):
                 "file": cp, "redirects": []}
         scen = {"fail_api": True, "downloads": downloads,
                 "status404": status404 or [],
+                "registry_store": self.reg_store,
                 "log": os.path.join(self.area.path,
                                     "ps-log-%d.jsonl" % self._build_n)}
         scen_path = self.area.file(
@@ -766,6 +667,12 @@ class PowerShellInstallTests(unittest.TestCase):
                 os.path.join(dest, "tor-socks5-licenses", lic)), body)
         self.assertTrue(os.path.exists(os.path.join(
             dest, ".tor-socks5-installer")))
+        # Path добавлен по умолчанию — запись зафиксирована в fake-хранилище;
+        # хранилище РАЗДЕЛЯЕТСЯ между движками (накапливает сегменты), поэтому
+        # сравнивается ЧЛЕНСТВО сегмента, а не вся строка
+        raw, kind = self._read_raw_path(self.reg_store)
+        self.assertEqual(kind, "ExpandString")
+        self.assertIn(dest, (raw or "").split(";"))
         log = self.ps_log(ctx)
         self.assertEqual([r for r in log if r["fn"] == "Invoke-RestMethod"], [])
         return log
@@ -926,70 +833,10 @@ class PowerShellInstallTests(unittest.TestCase):
                 self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
                 self.assertEqual(fx.file_bytes(conf), b"key=value\n")
 
-    # --- -AddToPath: реальный HKCU со снапшотом/восстановлением -------------
+    # --- -AddToPath: удалён (дубль Windows-среза). Реальный HKCU в тестах
+    # не используется: registry-обращения install.ps1 подменяются fake-
+    # хранилищем в temp-файле (см. powershell_mock.ps1 и test_install_ps_windows.py)
 
-    def test_add_to_path_raw_registry_lifecycle(self):
-        import winreg
-        env_key_path = "Environment"
-
-        def read_raw():
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, env_key_path,
-                                0, winreg.KEY_READ) as k:
-                try:
-                    value, kind = winreg.QueryValueEx(k, "Path")
-                    return value, kind
-                except OSError:
-                    return None, None
-
-        def write_raw(value, kind):
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, env_key_path,
-                                0, winreg.KEY_SET_VALUE) as k:
-                if value is None:
-                    try:
-                        winreg.DeleteValue(k, "Path")
-                    except OSError:
-                        pass
-                else:
-                    winreg.SetValueEx(k, "Path", 0, kind, value)
-
-        # РЕАЛЬНЫЙ HKCU: снапшот value+kind и безусловное восстановление
-        orig_value, orig_kind = read_raw()
-        self.addCleanup(write_raw, orig_value, orig_kind)
-
-        seeded = "%SystemRoot%\\system32"
-        write_raw(seeded, winreg.REG_EXPAND_SZ)
-
-        for engine in self.for_each_engine():
-            with self.subTest(engine=engine):
-                dest = self.area.subdir("dest-path-" + engine)
-                ctx = self.build()
-                p = self.ps_run(ctx, dest, engine=engine,
-                                extra_args=["-AddToPath"])
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                value, kind = read_raw()
-                self.assertEqual(kind, winreg.REG_EXPAND_SZ)
-                # чужой raw-сегмент сохранён ДОСЛОВНО (без раскрытия %...%)
-                self.assertEqual(value, seeded + ";" + dest)
-                self.assertEqual(
-                    value.lower().split(";").count(dest.lower()), 1)
-                # повторная установка: дубль НЕ создаётся
-                ctx2 = self.build()
-                p = self.ps_run(ctx2, dest, engine=engine,
-                                extra_args=["-AddToPath"])
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                value, kind = read_raw()
-                self.assertEqual(kind, winreg.REG_EXPAND_SZ)
-                self.assertEqual(value, seeded + ";" + dest)
-                # -Uninstall убирает ТОЛЬКО наш сегмент, kind сохранён
-                ctx3 = self.build_fromdir()
-                p = self.ps_run(ctx3, dest, engine=engine,
-                                extra_args=["-Uninstall"])
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                value, kind = read_raw()
-                self.assertEqual(kind, winreg.REG_EXPAND_SZ)
-                self.assertEqual(value, seeded)
-                self.assertFalse(os.path.exists(
-                    os.path.join(dest, "tor-socks5.exe")))
 
 
 if __name__ == "__main__":

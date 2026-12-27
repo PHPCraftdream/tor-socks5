@@ -49,7 +49,8 @@ BLOCKING_C = os.path.join(RUN_DIR, "blocking_app.c")
 BLOCKING_CS = os.path.join(RUN_DIR, "blocking_app.cs")
 COMPILE_PS1 = os.path.join(RUN_DIR, "compile_windows.ps1")
 HOLD_MUTEX_PS1 = os.path.join(RUN_DIR, "hold_mutex.ps1")
-PS_WRAPPER = os.path.join(os.path.dirname(RUN_DIR), "powershell_mock.ps1")
+PS_WRAPPER = os.path.join(os.path.dirname(RUN_DIR), "powershell",
+                          "powershell_mock.ps1")  # tests/powershell/powershell_mock.ps1
 
 # Маркеры версий фикстур: ASCII [A-Za-z0-9._-] (валидация compile_windows.ps1)
 VERSION_OLD = "0.9.8-old"
@@ -63,8 +64,12 @@ WINDOWS_ARCHIVE = "tor-socks5-%s-x86_64-pc-windows-msvc.zip" % fx.MOCK_TAG
 
 def strip_psmodulepath_env(extra=None):
     """Env для дочернего PS: БЕЗ унаследованного PSModulePath (case-insensitive),
-    иначе PS 5.1 не видит свои нативные модули. Как в базовом ps_run."""
-    env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    иначе PS 5.1 не видит свои нативные модули; TOR_SOCKS5_* вырезаются — это
+    дефолты параметров install.ps1 и утечка из окружения раннера ломает
+    герметичность теста. Как в базовом ps_run."""
+    env = {k: v for k, v in os.environ.items()
+           if k.upper() != "PSMODULEPATH"
+           and not k.upper().startswith("TOR_SOCKS5_")}
     env.pop("PROCESSOR_ARCHITEW6432", None)
     if extra:
         env.update(extra)
@@ -177,6 +182,7 @@ class ShLiveUpdateTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        fx.require_ci_gate()
         cls.fresh_dir = tempfile.mkdtemp(prefix="tors5-live-sh-")
         cls.addClassCleanup(shutil.rmtree, cls.fresh_dir, ignore_errors=True)
         cls.old_exe = cls._compile(VERSION_OLD, "old")
@@ -200,6 +206,7 @@ class ShLiveUpdateTests(unittest.TestCase):
         return out_path
 
     def setUp(self):
+        fx.require_ci_gate()
         self.area = fx.TempArea(self)
         self._build_n = 0
 
@@ -237,7 +244,9 @@ class ShLiveUpdateTests(unittest.TestCase):
         return {"env": env, "home": home, "new_bytes": new_bytes}
 
     def install(self, ctx, *args):
-        return fx.run_cmd([shutil.which("sh"), fx.INSTALL_SH] + list(args),
+        # --no-path: live-update не должен менять профиль/PATH
+        return fx.run_cmd([shutil.which("sh"), fx.INSTALL_SH, "--no-path"]
+                          + list(args),
                           env=ctx["env"], cwd=fx.REPO_ROOT, timeout=300)
 
     def prepare_install_dir(self, name):
@@ -301,6 +310,7 @@ class WindowsLiveUpdateTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        fx.require_ci_gate()
         cls.fresh_dir = tempfile.mkdtemp(prefix="tors5-live-ps-")
         cls.addClassCleanup(shutil.rmtree, cls.fresh_dir, ignore_errors=True)
         exe51 = shutil.which("powershell")
@@ -324,6 +334,7 @@ class WindowsLiveUpdateTests(unittest.TestCase):
         return out_path
 
     def setUp(self):
+        fx.require_ci_gate()  # установка идёт через powershell_mock.ps1: реестр подменён fake-хранилищем, Path не пишется (-NoAddToPath)
         self.area = fx.TempArea(self)
         self._build_n = 0
         # обе версии ОБЯЗАТЕЛЬНЫ: отсутствие любого движка — failure (не skip)
@@ -381,6 +392,7 @@ class WindowsLiveUpdateTests(unittest.TestCase):
         env = strip_psmodulepath_env({"LOCALAPPDATA": self.area.subdir("appdata")})
         return fx.run_cmd([shutil.which(engine), "-NoProfile", "-NonInteractive",
                            "-ExecutionPolicy", "Bypass", "-File", PS_WRAPPER,
+                           "-NoAddToPath",
                            "-ScenarioPath", ctx["scen"],
                            "-ScriptPath", fx.INSTALL_PS1,
                            "-InstallDir", install_dir], env=env, timeout=300)
