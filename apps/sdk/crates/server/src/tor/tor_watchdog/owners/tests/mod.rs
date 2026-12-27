@@ -222,6 +222,92 @@ async fn background_start_builds_only_clients_that_are_not_started() {
         .unwrap();
 }
 
+/// RT-01 regression: close joins the stored background handles from the
+/// dedicated `joins` storage and must never await one while holding the
+/// state lock. A background task that ignores cancellation parks close in
+/// the join; while it is parked there, the state lock has to stay free.
+#[tokio::test]
+async fn close_joins_backgrounds_without_holding_the_state_lock() {
+    use tokio::task::JoinHandle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let parked: JoinHandle<()> = tokio::spawn(async move {
+        // Ignores the registry cancellation on purpose: close has to join it
+        // without ever holding the state lock across the await.
+        let _ = release_rx.await;
+    });
+    registry.joins.lock().await.push(parked);
+
+    let closer = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.close().await }
+    });
+    // Wait until close has marked the registry closed and released the state
+    // lock, which is the point where it starts joining.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = registry.state.lock().await;
+            if state.closed {
+                break;
+            }
+            drop(state);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close never marked the registry closed");
+    // The parked handle is still unfinished while close is parked in the
+    // join; assert it directly before releasing it.
+    assert!(!closer.is_finished());
+    // Close is parked in the join, so it must not hold the state lock
+    // across the await.
+    let state = tokio::time::timeout(Duration::from_millis(100), registry.state.lock())
+        .await
+        .expect("close holds the state lock while joining backgrounds");
+    assert!(state.start_retries.is_empty());
+    drop(state);
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closer)
+        .await
+        .expect("close never finished after the background task ended")
+        .unwrap()
+        .unwrap();
+    assert!(registry.joins.lock().await.is_empty());
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_background_start_is_retried_until_the_member_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    registry.revive_hook = Some(Arc::new(|| Box::pin(async { Ok(()) })));
+    registry.retry_interval = Duration::ZERO;
+    let entry = failed_entry_with_tunnel(&registry, dir.path(), "retry-me").await;
+    let registry = Arc::new(registry);
+
+    let pre = Some(endpoint("retry-me"));
+    let _ = registry.start_background(vec![endpoint("retry-me")]).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !registry.is_ready(&pre).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the failed member never came back");
+    assert!(!entry.state.lock().await.failed);
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(registry.state.lock().await.start_retries.is_empty());
+}
+
 #[tokio::test]
 async fn reservation_distinguishes_credentials_and_global_from_direct() {
     let dir = tempfile::tempdir().unwrap();
@@ -607,6 +693,8 @@ fn assert_running_at(handle: &crate::ServerHandle, port: Option<u16>) {
                 );
             }
         }
-        status => panic!("expected Running with actual bound address, got {status:?}"),
+        status => {
+            panic!("expected Running with actual bound address, got {status:?}")
+        }
     }
 }

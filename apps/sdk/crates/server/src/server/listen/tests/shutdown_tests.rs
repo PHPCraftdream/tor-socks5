@@ -66,6 +66,8 @@ async fn run_phase_shutdown(
         owner_template: None,
         pre_socks: None,
         post_socks: None,
+        pre_scopes_live: Arc::new(route_pool::ScopeMap::new()),
+        post_pools_live: Arc::new(arti_wrapper::PostPools::new()),
         obs_sink: tor_socks5_runtime::arti_observability::ObservationSink::new(),
         upstream_addr: None,
         upstream_user: None,

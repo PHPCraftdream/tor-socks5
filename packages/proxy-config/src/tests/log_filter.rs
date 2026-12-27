@@ -16,19 +16,21 @@ fn log_to_filter_renders_default_then_targets_in_order() {
 
 #[test]
 fn log_to_filter_keeps_product_crates_out_of_the_broad_tor_target() {
-    // The default `tor_=warn` would silence `tor_socks5_runtime`,
-    // `tor_socks5_onion` and `tor_socks5_server`; they inherit the level of
-    // `socks5_proxy`.
+    // The default `tor_=warn` would silence `tor_socks5_runtime` and
+    // `tor_socks5_onion`; they inherit the level of `socks5_proxy`.
+    // `tor_socks5_server` has an explicit default target (`info`) so its
+    // debug output — which discloses client addresses — stays off unless
+    // deliberately enabled.
     let filter = LogConfig::default().to_filter();
     assert!(filter.contains(",tor_=warn"));
     assert!(filter.contains(",tor_socks5_runtime=debug"), "{filter}");
     assert!(filter.contains(",tor_socks5_onion=debug"), "{filter}");
-    assert!(filter.contains(",tor_socks5_server=debug"), "{filter}");
+    assert!(filter.contains(",tor_socks5_server=info"), "{filter}");
+    assert_eq!(filter.matches("tor_socks5_server=").count(), 1);
 
     // Without a `socks5_proxy` target they inherit the default level.
     let mut log = LogConfig::default();
     log.targets.shift_remove("socks5_proxy");
-    log.default = "info".to_string();
     assert!(log.to_filter().contains(",tor_socks5_runtime=info"));
     assert!(log.to_filter().contains(",tor_socks5_server=info"));
 
@@ -40,8 +42,10 @@ fn log_to_filter_keeps_product_crates_out_of_the_broad_tor_target() {
     assert!(filter.contains(",tor_socks5_runtime=trace"));
     assert_eq!(filter.matches("tor_socks5_runtime=").count(), 1);
 
-    // An explicit target of its own is not overridden (the server crate).
+    // An explicit target of its own is not overridden (the server crate;
+    // remove the default target to model a legacy explicit config).
     let mut log = LogConfig::default();
+    log.targets.shift_remove("tor_socks5_server");
     log.targets
         .insert("tor_socks5_server".to_string(), "trace".to_string());
     let filter = log.to_filter();

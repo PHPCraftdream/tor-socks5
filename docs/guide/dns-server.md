@@ -49,6 +49,11 @@ dns_server.client_access.allowed_clients: *
 ```
 
 По умолчанию — `*` (разрешить всем); явно пустая строка — ошибка загрузки.
+**Restrict exposure.** The DNS listener answers any client an IP allow-list admits,
+with no DNS-layer authentication. Keep `dns_server.listen` on loopback addresses
+unless the service is deliberately meant for other hosts; when binding a LAN or
+wildcard address, narrow `dns_server.client_access.allowed_clients` to the specific
+client IPs that need it (the default `*` admits everyone who can reach the port).
 Отклонённые UDP-запросы тихо отбрасываются до разбора, статистики, кэша,
 probe или backend — ответа REFUSED клиент не получает. Отклонённые
 TCP-соединения закрываются до чтения первого кадра. IP-allow-список — НЕ
@@ -235,7 +240,12 @@ is unchanged by expiry classification.
 
 History has no arbitrary top-N/popular-domain cap: disk usage grows with accepted
 `domain/type/class/second` cardinality within the rolling window. Expired-row
-`DELETE` permits SQLite free-page reuse; it does not physically compact the file.
+`DELETE` permits SQLite free-page reuse; it does not physically compact the file,
+and it is **not a secure erase**: deleted rows can persist in free pages, in the
+`-wal`/`-shm` sidecars, and in any file-level backup or copy made earlier. Treat
+old database files, sidecars and backups as containing query history even after
+the rows are gone; securely dispose of the whole set (or encrypt at the
+filesystem level) if that matters.
 A persistent SQL fault latches accounting degradation for that worker lifetime;
 restart the listener after correcting the storage fault. Publication-only errors
 can be retried by later evaluation. No silent top-N truncation is applied.
@@ -282,6 +292,14 @@ share the same TTL cache as ordinary answers.
 > name is visible to the local network and ISP — a conscious, operator-opted
 > exception to this document's security model. Do not add masks for hosts whose
 > names you do not want to reveal to the local network/ISP.
+>
+> **Match-all masks:** the bare mask `*` matches every hostname (and `foo*` matches
+> any host starting with `foo`, whole-host, not per-label) — a single `*` entry
+> routes ALL names that reach override resolution outside the tunnel. There is no dedicated startup warning
+> for this: startup only logs per-entry conversion notices (empty mask skipped,
+> unusable `server` skipped, non-empty `server` on a `system` entry treated as
+> system). An over-broad mask silently widens the tunnel bypass; review
+> `dns_server.overrides` deliberately.
 
 ```ktav
 dns_server.overrides: [
@@ -350,6 +368,23 @@ SOA-backed NXDOMAIN/NODATA results are cached with their remaining lifetimes;
 failures are not negative DNS answers. Legacy address-only cache data is not a
 source of synthesized mixed-family answers.
 
+**Cross-client cache sharing.** All admitted clients share the same answer
+cache, so one client's lookup can be answered from another client's earlier
+query — including the remaining TTL it returns — which can reveal to any
+admitted client that a name was recently looked up by another client, or how
+fresh that lookup is. Restrict DNS access to trusted clients via
+`dns_server.client_access.allowed_clients` (and consider separate processes
+or configs if this correlation must not be possible).
+
+**Cache contents.** The `.dns-cache` file is an unencrypted, versioned binary
+frame dump of packet-cache entries: each frame carries the normalized query,
+its original resolution stamp and remaining TTL metadata, and the full DNS
+answer packet. Because override answers share the same TTL cache as ordinary
+answers, names resolved via `dns_server.overrides` appear in this file too.
+File permissions (0600 on Unix, see below) protect it, but it is not
+encrypted — anyone who can read the file learns which hostnames (including
+override exceptions) were resolved and when.
+
 ## Local policy, deadlines and admission
 
 Before cache or any external resolver, `localhost` and its subdomains return
@@ -370,6 +405,15 @@ exact-bound-IP fast paths do
 not probe. A failed/expired probe retains normal routing; unrelated private and
 external reverse names are not suppressed. Policy uses actual bound UDP/TCP
 addresses, including ports chosen by port-zero binds.
+
+**Not a rebinding filter.** The local policy above (localhost answers, onion
+NXDOMAIN, own-address NODATA) is a routing/linkability policy, not a
+DNS-rebinding defense: the server does not inspect or filter answer IP
+addresses at all. A DoH answer or override answer may freely return private,
+loopback or link-local addresses (e.g. `192.168.x.x`, `127.x.x.x`) for any
+public-looking name, and the server passes them to the client unchanged. If a
+client behind this resolver must be protected from rebinding-style attacks,
+enforce that on the client or network side.
 
 Foreground UDP and TCP misses for the same normalized name/type/class share
 one in-flight lookup. Up to **16 additional requests** can join the first;
@@ -432,3 +476,9 @@ deliberate, operator-opted exception. The DoH provider still sees the queried na
 (it terminates TLS), but only at a Tor exit's IP address — not yours.
 `custom_doh_providers` (with `disable_builtin_providers`) shifts that trust to whichever
 operators you configure.
+
+Every DoH request carries a fixed, distinctive `User-Agent: tor-socks5/0.1` header
+(on the HTTP/1.1 POST built in `packages/dns-server/src/doh/doh_client.rs`,
+`build_post_request`). The DoH provider can therefore fingerprint this client as
+`tor-socks5` from the request headers alone — in addition to seeing the queried
+names, as noted above. This is not configurable.

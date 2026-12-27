@@ -1,8 +1,10 @@
 //! User record persisted on disk.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 /// One account record in the on-disk users registry — one entry of the
 /// `users` array in the `tor-socks5.users.ktav` file. Parsing is strict:
@@ -43,6 +45,53 @@ pub struct User {
     pub post_proxies: Option<client_acl::PoolOverride>,
 }
 
+impl fmt::Debug for User {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("User")
+            .field("name", &self.name)
+            .field("is_enabled", &self.is_enabled)
+            .field("allowed_onion", &self.allowed_onion)
+            .finish()
+    }
+}
+
 fn default_true() -> bool {
     true
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::User;
+    use crate::registry::users_config::UsersConfig;
+
+    fn user() -> User {
+        User {
+            name: "alice".into(),
+            hash: "distinct-fake-verifier-marker".into(),
+            is_enabled: false,
+            allowed_onion: true,
+            allowed_clients: None,
+            pre_proxies: None,
+            post_proxies: None,
+        }
+    }
+
+    #[test]
+    fn debug_omits_verifier_and_routes_for_user_and_config() {
+        let user = user();
+        let normal = format!("{user:?}");
+        let pretty = format!("{user:#?}");
+        let config = UsersConfig { users: vec![user] };
+        let config_normal = format!("{config:?}");
+        let config_pretty = format!("{config:#?}");
+
+        for rendered in [&normal, &pretty, &config_normal, &config_pretty] {
+            assert!(rendered.contains("alice"));
+            assert!(rendered.contains("false"));
+            assert!(rendered.contains("true"));
+            assert!(!rendered.contains("distinct-fake-verifier-marker"));
+            assert!(!rendered.contains("pre_proxies"));
+            assert!(!rendered.contains("post_proxies"));
+        }
+    }
 }

@@ -77,13 +77,20 @@
 //! client — the same one, with its channels reset — so "swap in on success"
 //! has no meaning any more. What still needs answering is the same question
 //! the old canary answered: did this actually help? We reuse the identical
-//! mechanism ([`verify_usable`], unchanged: retry the most recent
-//! successful `(host, port)` under a timeout) *after* calling
-//! `terminate_all_channels`, and feed its answer into the exact same
-//! `consecutive_failures`/cooldown machinery the rebuild path used — a
-//! successful reconnect resets the counter, a failure extends the cooldown.
-//! This keeps the operational behavior (backoff under a genuinely blocked
-//! network, quick recovery otherwise) identical to before, without a
+//! mechanism ([`verify_usable`]: retry the most recent successful
+//! `(host, port)` under a timeout) *after* calling `terminate_all_channels`,
+//! and feed its answer into the same `consecutive_failures`/cooldown
+//! machinery the rebuild path used — a verified reconnect resets the
+//! counter, a failed one extends the cooldown. In production, though, no
+//! last-success target is retained, so there is nothing to canary against:
+//! the verify stage runs no network I/O and reports **unverified**. The
+//! watchdog then arms its cooldown (no retry storm) but neither resets the
+//! backoff counter nor publishes `Healed` — recovery is claimed only on
+//! actual evidence, and the only production evidence is a fresh successful
+//! connect observed on the hot path between ticks, which is what clears the
+//! counter. Tests can arm a synthetic target to exercise the verified and
+//! failed paths. This keeps the operational behavior (backoff under a
+//! genuinely blocked network, quick recovery otherwise) truthful, without a
 //! parallel client to construct or dispose of.
 //!
 //! ## Why "attempts are failing" isn't enough on its own

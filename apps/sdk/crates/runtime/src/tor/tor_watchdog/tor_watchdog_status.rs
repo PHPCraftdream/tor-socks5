@@ -21,6 +21,13 @@ pub enum HealOutcome {
     /// Terminating channels failed before any channel was touched; the
     /// field carries the formatted error chain.
     TerminateFailed(String),
+    /// Channels were terminated, but recovery could not be verified: the
+    /// handle retains no last-success target in production (no canary), so
+    /// no connect was attempted after the reset and there is **no
+    /// evidence** the client actually reconnected. This is deliberately
+    /// distinct from [`HealOutcome::Healed`]: it must not clear failure
+    /// backoff or read as recovery to embedding hosts.
+    Unverified,
 }
 
 /// Snapshot of the stale-channel watchdog's own state, published after
@@ -31,7 +38,10 @@ pub struct WatchdogStatus {
     /// `check_interval_secs`; `0` until the first interval elapsed).
     pub checks_started: u64,
     /// Consecutive failed heal attempts; drives the extended cooldown and
-    /// resets on a successful heal.
+    /// resets only on actual evidence of recovery — either a verified
+    /// reconnect ([`HealOutcome::Healed`]) or a fresh successful connect
+    /// observed on the hot path between ticks. An
+    /// [`HealOutcome::Unverified`] heal leaves it untouched.
     pub consecutive_failures: u32,
     /// The most recent performed heal, `None` before the first one.
     pub last_heal: Option<HealOutcome>,
@@ -55,6 +65,7 @@ impl From<&super::runtime::HealResult> for HealOutcome {
             super::runtime::HealResult::TerminateFailed(e) => {
                 HealOutcome::TerminateFailed(format!("{e:#}"))
             }
+            super::runtime::HealResult::Unverified => HealOutcome::Unverified,
         }
     }
 }
@@ -87,6 +98,15 @@ mod tests {
             outcome,
             HealOutcome::TerminateFailed("inner: outer".to_owned())
         );
+    }
+
+    #[test]
+    fn heal_outcome_from_unverified_is_not_healed() {
+        assert_eq!(
+            HealOutcome::from(&super::super::runtime::HealResult::Unverified),
+            HealOutcome::Unverified
+        );
+        assert_ne!(HealOutcome::Unverified, HealOutcome::Healed);
     }
 
     #[test]
