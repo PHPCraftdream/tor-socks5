@@ -146,7 +146,13 @@ Scans consider each qualifying domain's observed type/class tuples,
 not an invented A/AAAA-only set. Startup evaluates stored observations before
 prefetch; evaluation repeats every two hours independently of a running cycle.
 One sequential cycle is active at a time, paging immutable generations in groups
-of at most 128 tuples rather than collecting the entire history in memory.
+of at most 128 tuples rather than collecting the entire history in memory. The scan
+enumerates qualifying domains from the summary, then probes the existing ledger index
+for their tuples, so no extra indexes, rolling writes, or changes to
+schema, configuration or publication output are involved. The final refresh at shutdown
+skips tuple generation entirely. The writer still scans all history for onion
+candidates and per-domain totals in both normal and final refresh; the final refresh
+runs only after accepted statistics are drained.
 
 Between scans, when prefetch is enabled, the worker revisits up to **4,096 targets** serially based on
 TTL, with at least **60 seconds** between revisits to a target. This limit
@@ -179,6 +185,10 @@ after the first event, whichever comes first. Later events do not reset the time
 An explicit Refresh or shutdown flushes pending events immediately without
 waiting for the batch deadline. Slow healthy maintenance or publication can
 also fill the queue; pressure drops do not necessarily mean a disk fault.
+The bounded queue holds 4,096 messages, or 16 full batches of 256 events: if the
+writer is not draining, at r events per second drops begin after about 4,096/r
+seconds. Refresh runs on the writer and its per-domain summary scans the whole
+retained ledger, so a large history under load can still fill the queue.
 Acceptance means queued, **not
 already durable**. Accounting failures are logged; foreground service continues
 in an explicitly degraded mode. Inspect loss/unsaved counters rather than treating

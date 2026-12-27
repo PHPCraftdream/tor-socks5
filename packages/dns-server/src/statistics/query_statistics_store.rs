@@ -29,6 +29,10 @@ use super::*;
 #[path = "query_statistics_restore_tests.rs"]
 mod restore_tests;
 
+#[cfg(test)]
+#[path = "query_statistics_scale_tests.rs"]
+mod scale_tests;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (
  id INTEGER PRIMARY KEY CHECK(id=1),
@@ -74,6 +78,25 @@ CREATE TABLE IF NOT EXISTS popular_targets (
 /// Subsequent restore pages: prepared once, keyset-seek per page.
 const RESTORE_NEXT_PAGE_SQL: &str =
     "SELECT rowid,domain FROM query_seconds WHERE rowid>?1 ORDER BY rowid LIMIT 128";
+
+/// Full-ledger aggregation: one ordered scan of the second ledger per refresh.
+const DOMAIN_SUMMARY_INSERT_SQL: &str = "
+INSERT INTO domain_summary(domain,count,refreshed_at,last_seen)
+SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds q
+WHERE NOT EXISTS (
+    SELECT 1 FROM onion_exclusions e WHERE e.domain=q.domain
+)
+GROUP BY domain";
+
+/// Popularity qualification: the optimizer materializes the qualifying
+/// domains from domain_summary, then probes the existing query_seconds
+/// primary-key index by domain instead of joining the summary into the scan.
+const POPULAR_TARGETS_SQL: &str = "
+INSERT INTO popular_targets
+SELECT ?1,q.domain,q.rr_type,q.class,SUM(q.count)
+FROM query_seconds q
+WHERE q.domain IN (SELECT domain FROM domain_summary WHERE count>100)
+GROUP BY q.domain,q.rr_type,q.class";
 
 #[derive(Default)]
 struct BatchClasses {
@@ -523,23 +546,9 @@ impl Store {
                 }
             }
         }
-        transaction.execute(
-            "INSERT INTO domain_summary(domain,count,refreshed_at,last_seen)
-            SELECT domain,SUM(count),?1,MAX(second) FROM query_seconds q
-            WHERE NOT EXISTS (
-                SELECT 1 FROM onion_exclusions e WHERE e.domain=q.domain
-            )
-            GROUP BY domain",
-            [self.highwater],
-        )?;
+        transaction.execute(DOMAIN_SUMMARY_INSERT_SQL, [self.highwater])?;
         if !final_refresh {
-            transaction.execute(
-                "INSERT INTO popular_targets
-                SELECT ?1,q.domain,q.rr_type,q.class,SUM(q.count)
-                FROM query_seconds q JOIN domain_summary d ON d.domain=q.domain
-                WHERE d.count>100 GROUP BY q.domain,q.rr_type,q.class",
-                [generation],
-            )?;
+            transaction.execute(POPULAR_TARGETS_SQL, [generation])?;
         }
         let status = health.status();
         let accepted = completed_floor(&transaction, &status)?;
