@@ -214,6 +214,11 @@ fn add_registers_key_and_writes_raw_seed_pair() -> Result<()> {
     let root = test_root()?;
     let cfg = config(root.path());
     init_with_clock(&cfg, || TS)?;
+    // Unix resolves symlinked parents (macOS `/var`): the client document
+    // carries the real path.
+    #[cfg(unix)]
+    let dir = cfg.mcp_jack_dir().canonicalize()?;
+    #[cfg(not(unix))]
     let dir = cfg.mcp_jack_dir();
     // Local credential adds must never touch the durable nonce history.
     let nonces_before = fs::read(dir.join(NONCES))?;
