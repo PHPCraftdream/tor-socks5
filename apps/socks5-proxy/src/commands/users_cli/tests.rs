@@ -27,7 +27,8 @@ fn run_uses_effective_config_path() {
     }
 
     for (case, expected) in [
-        ("default", "tor-socks5.users.ktav"),
+        // No config in the current directory: the per-user default applies.
+        ("default", "profile/tor-socks5/tor-socks5.users.ktav"),
         ("env", "env.users.ktav"),
         ("explicit", "explicit.users.ktav"),
     ] {
@@ -37,6 +38,10 @@ fn run_uses_effective_config_path() {
             .current_dir(dir.path())
             .env(CASE_ENV, case)
             .env("TOR_SOCKS5_CONFIG", "env.ktav")
+            // Never let a child reach the real user profile.
+            .env("APPDATA", dir.path().join("profile"))
+            .env("XDG_CONFIG_HOME", dir.path().join("profile"))
+            .env("HOME", dir.path().join("profile"))
             .args([
                 "--exact",
                 "users_cli::tests::run_uses_effective_config_path",
@@ -69,7 +74,12 @@ fn run_uses_effective_config_path() {
                 );
             }
         }
-        for name in ["tor-socks5.ktav", "env.ktav", "explicit.ktav"] {
+        for name in [
+            "tor-socks5.ktav",
+            "env.ktav",
+            "explicit.ktav",
+            "profile/tor-socks5/tor-socks5.ktav",
+        ] {
             assert!(
                 !dir.path().join(name).exists(),
                 "unexpected main config {name}"
