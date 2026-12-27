@@ -48,6 +48,11 @@ const TOPICS: &[(&str, &str, &str)] = &[
         include_str!("../../../../docs/guide/ops/onion-service.md"),
     ),
     (
+        "mcp-jack",
+        "Set up and use the mcp-jack management interface",
+        include_str!("../../../../docs/mcp-jack.md"),
+    ),
+    (
         "service",
         "Install/start/stop as an OS service",
         include_str!("../../../../docs/guide/service.md"),

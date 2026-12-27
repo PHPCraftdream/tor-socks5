@@ -621,7 +621,9 @@ async fn lease_blocks_reload_until_upstream_connect_is_cancelled() {
 // Проверяет общий resolver после настоящего handshake, без подмены Tor.
 #[tokio::test]
 async fn verified_handshakes_resolve_admitted_post_independently() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    // Только защита от зависания: шесть раундов хеширования пароля под
+    // параллельным прогоном не укладываются в 10 с.
+    tokio::time::timeout(Duration::from_secs(60), async {
         for http in [true, false] {
             for mode in 0..3 {
                 let global: proxy_config::ProxyPool = "127.0.0.1:1080".parse::<Socks5Endpoint>().unwrap().into();

@@ -148,7 +148,7 @@ const LOG_ROTATE_ARCHIVES: u32 = 6;
 
 /// Append-only log file with size-based rotation, the inner writer of the
 /// tracing `non_blocking` sink. The active file always keeps the configured
-/// `log.file` name, so tail/search tooling (and the MCP tools, which open
+/// `log.file` name, so tail/search tooling (and the mcp-jack tools, which open
 /// exactly this path) keep working. Assumed to have a **single writer** (one
 /// process, the non-blocking worker thread); no cross-process coordination,
 /// and records are not atomic to external readers.

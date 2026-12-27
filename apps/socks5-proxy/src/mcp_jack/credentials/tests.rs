@@ -1,0 +1,331 @@
+use super::*;
+use mcp_jack::server::state::StateStore;
+use mcp_jack::signing::invite_id;
+
+const TS: i64 = 1_800_000_000;
+
+#[cfg(not(target_os = "linux"))]
+fn test_root() -> Result<tempfile::TempDir> {
+    Ok(tempfile::tempdir()?)
+}
+
+// Linux rejects tmpfs and overlayfs. Probe a disposable sibling with the
+// SDK itself; never skip a test or retry a failed production init.
+#[cfg(target_os = "linux")]
+fn test_root() -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for base in [
+        std::env::temp_dir(),
+        PathBuf::from("/var/tmp"),
+        PathBuf::from("."),
+    ] {
+        let Ok(base) = base.canonicalize() else {
+            continue;
+        };
+        let Ok(root) = tempfile::tempdir_in(base) else {
+            continue;
+        };
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
+        let probe = root.path().join("probe.bin");
+        let opts = DurableStoreOptions::new("probe", DEFAULT_WINDOW_SECONDS);
+        if SharedDurableNonceStore::initialize_unused(&probe, &opts, Box::new(|| 1_800_000_000))
+            .is_ok()
+        {
+            return Ok(root);
+        }
+    }
+    anyhow::bail!(
+        "no usable mcp-jack test directory; set TMPDIR to a writable ext4, XFS or Btrfs directory"
+    )
+}
+
+fn config(root: &Path) -> Config {
+    let mut cfg = Config::default();
+    cfg.mcp_jack.directory = root.join("private");
+    cfg
+}
+
+// Non-system drives usually grant "Modify" only. Administrators keep full
+// control so that an elevated runner, which may own new directories as
+// that group, can still take ownership.
+#[cfg(windows)]
+#[test]
+fn init_succeeds_under_a_modify_only_parent() -> Result<()> {
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+$admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+foreach ($entry in @(@([Security.Principal.WindowsIdentity]::GetCurrent().User, 'Modify'), @($admins, 'FullControl'))) {
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($entry[0], $entry[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+}
+[IO.Directory]::SetAccessControl($env:MCP_JACK_TEST_PARENT, $acl)
+"#;
+    let root = test_root()?;
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("MCP_JACK_TEST_PARENT", root.path())
+        .status()?;
+    assert!(status.success());
+    let cfg = config(root.path());
+    init(&cfg)?;
+    check_file(&cfg.mcp_jack_dir().join(SEED))?;
+    Ok(())
+}
+
+#[test]
+fn bootstrap_invite_matches_persisted_admin_and_public_pin() -> Result<()> {
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init(&cfg)?;
+    let dir = cfg.mcp_jack_dir();
+    for name in [SEED, STATE, INVITE, NONCES] {
+        check_file(&dir.join(name))?;
+    }
+    let code = Zeroizing::new(fs::read_to_string(dir.join(INVITE))?);
+    let state = FileState::open(dir.join(STATE))?;
+    let record = state
+        .lookup_invite(&invite_id(&code)?)
+        .context("invite not stored")?;
+    assert!(record.admin && record.is_live(record.created_at));
+    assert_eq!(record.expires_at - record.created_at, 900);
+    assert!(!record.is_live(record.expires_at));
+    let key = read_key(&dir)?;
+    let mut output = Vec::new();
+    client_info(&cfg, &key, &mut output)?;
+    let text = String::from_utf8(output)?;
+    assert!(text.contains("POST http://127.0.0.1:8765/mcp-jack"));
+    assert!(text.contains(&encode_b64url(&key.public_key())));
+    assert!(text
+        .lines()
+        .any(|line| line == format!("server key id: {}", key.kid())));
+    assert!(!text.contains(code.as_str()));
+    assert!(init(&cfg).is_err());
+    assert_eq!(read_key(&dir)?.public_key(), key.public_key());
+    Ok(())
+}
+
+#[test]
+fn restart_requires_clean_epoch_and_existing_files() -> Result<()> {
+    let root = test_root()?;
+    let mut cfg = config(root.path());
+    cfg.mcp_jack.enabled = true;
+    cfg.mcp_jack.encryption = true;
+    init(&cfg)?;
+    let dir = cfg.mcp_jack_dir();
+    fs::remove_file(dir.join(INVITE))?;
+    let (first, _) = layer(&cfg)?;
+    let other = tower::Layer::layer(&first, ());
+    drop(first);
+    assert!(layer(&cfg).is_err());
+    drop(other);
+    drop(layer(&cfg)?);
+    check_file(&dir.join(AUDIT))?;
+    fs::rename(dir.join(STATE), dir.join("saved"))?;
+    assert!(layer(&cfg).is_err());
+    assert!(!dir.join(STATE).try_exists()?);
+    fs::rename(dir.join("saved"), dir.join(STATE))?;
+    fs::remove_file(dir.join(NONCES))?;
+    assert!(layer(&cfg).is_err());
+    assert!(init(&cfg).is_err());
+    assert!(!dir.join(NONCES).try_exists()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn actual_admin_enrollment_and_replay_after_restart() -> Result<()> {
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use mcp_jack::client::{sign_request, InMemorySigner, Signer};
+    use mcp_jack::signing::enroll_proof;
+    use serde_json::json;
+    use tower::{service_fn, Layer, ServiceExt};
+
+    const TS: i64 = 1_800_000_000;
+    let root = test_root()?;
+    let mut cfg = config(root.path());
+    cfg.mcp_jack.enabled = true;
+    init_with_clock(&cfg, || TS)?;
+    let dir = cfg.mcp_jack_dir();
+    let code = Zeroizing::new(fs::read_to_string(dir.join(INVITE))?);
+    let signer = InMemorySigner::from_seed(&[11; 32]).unwrap();
+    let aud = &cfg.mcp_jack.audience;
+    let proof = enroll_proof(&code, aud, signer.kid(), "operator", TS)?;
+    let body = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"jack.enroll", "arguments":{
+            "invite_key":proof.invite_key, "invite_proof":proof.invite_proof,
+            "public_key":encode_b64url(&signer.public_key()), "name":"operator"
+        }}
+    })
+    .to_string()
+    .into_bytes();
+    let signed = sign_request(&signer, aud, "POST", "/mcp-jack", &body, &[3; 16], TS).unwrap();
+    let req = Request::post("/mcp-jack")
+        .header("Content-Type", "application/json")
+        .header("Jack-Auth", signed.header_value)
+        .body(Full::new(Bytes::from(body)))?;
+    let service = || -> Result<_> {
+        Ok(layer_with_clock(&cfg, || TS)?
+            .0
+            .layer(service_fn(|_: Request<Full<Bytes>>| async {
+                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+            })))
+    };
+    let response = service()?.oneshot(req.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let state = FileState::open(dir.join(STATE))?;
+    assert!(state.lookup(signer.kid()).context("not enrolled")?.admin);
+    assert!(state
+        .lookup_invite(&invite_id(&code)?)
+        .context("no invite")?
+        .is_used());
+    assert!(!std::fs::read(dir.join(AUDIT))?.is_empty());
+    let replay = service()?.oneshot(req).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    let bytes = replay.into_body().collect().await.unwrap().to_bytes();
+    let error: serde_json::Value = serde_json::from_slice(&bytes)?;
+    assert_eq!(error["error"]["code"], "replayed_nonce");
+    Ok(())
+}
+
+#[test]
+fn remote_requires_both_opt_in_and_encryption() -> Result<()> {
+    let mut cfg = Config::default();
+    cfg.mcp_jack.listen = "0.0.0.0:8765".parse()?;
+    cfg.mcp_jack.enabled = true;
+    for allow in [false, true] {
+        for encrypted in [false, true] {
+            cfg.mcp_jack.allow_non_loopback = allow;
+            cfg.mcp_jack.encryption = encrypted;
+            assert_eq!(validate(&cfg).is_ok(), allow && encrypted);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn add_registers_key_and_writes_raw_seed_pair() -> Result<()> {
+    use mcp_jack::encoding::decode_b64url_fixed;
+    use mcp_jack::user_key::ClientSigningKey;
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let dir = cfg.mcp_jack_dir();
+    // Local credential adds must never touch the durable nonce history.
+    let nonces_before = fs::read(dir.join(NONCES))?;
+    let out = dir.join("ci");
+    add(&cfg, "ci", &out, false)?;
+    let seed_path = dir.join("ci.seed");
+    let client: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out)?)?;
+    let key = read_key(&dir)?;
+    assert_eq!(client["version"], 1);
+    assert_eq!(
+        client["endpoint"].as_str(),
+        Some(format!("http://{}{MCP_JACK_HTTP_PATH}", cfg.mcp_jack.listen).as_str())
+    );
+    assert_eq!(client["aud"], cfg.mcp_jack.audience);
+    assert_eq!(
+        client["server_public_key"],
+        encode_b64url(&key.public_key())
+    );
+    assert_eq!(client["server_kid"], key.kid());
+    assert_eq!(client["key_format"], "raw-seed");
+    assert_eq!(
+        client["key_file"].as_str(),
+        Some(seed_path.display().to_string().as_str())
+    );
+    assert_eq!(client["call_timeout_ms"], CALL_TIMEOUT_MS);
+    assert_eq!(client["encryption"], "off");
+    let seed = fs::read(&seed_path)?;
+    assert_eq!(seed.len(), 32);
+    let state = FileState::open(dir.join(STATE))?;
+    let entry = state
+        .view()
+        .keys
+        .iter()
+        .find(|entry| entry.name == "ci")
+        .context("credential not registered")?
+        .clone();
+    // The emitted raw seed must derive exactly the registered key.
+    let derived = ClientSigningKey::from_seed(&seed).map_err(|e| anyhow!("{e:?}"))?;
+    assert_eq!(entry.kid, derived.kid());
+    assert_eq!(
+        decode_b64url_fixed(&entry.public_key, 32).map_err(|e| anyhow!("{e:?}"))?,
+        derived.public_key()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&seed_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(!entry.admin);
+    // A second add for the same name refuses and changes nothing.
+    assert!(add(&cfg, "ci", &out, false).is_err());
+    let state = FileState::open(dir.join(STATE))?;
+    assert_eq!(state.view().keys.len(), 1);
+    assert_eq!(fs::read(&seed_path)?.len(), 32);
+    // A second distinct admin credential registers alongside the first,
+    // which is preserved unchanged; neither add touches the nonces.
+    add(&cfg, "admin2", &dir.join("admin2"), true)?;
+    let state = FileState::open(dir.join(STATE))?;
+    let keys = state.view().keys;
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().any(|k| k.name == "ci"
+        && k.kid == entry.kid
+        && k.public_key == entry.public_key
+        && !k.admin));
+    assert!(keys.iter().any(|k| k.name == "admin2" && k.admin));
+    assert_eq!(fs::read(dir.join(NONCES))?, nonces_before);
+    Ok(())
+}
+
+#[test]
+fn add_refuses_live_server_and_owner_markers() -> Result<()> {
+    // A serving epoch holds the deployment lock; local writes fail fast.
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let out = cfg.mcp_jack_dir().join("held");
+    // Same clock as at init: the store refuses a clock behind its own.
+    let (layer, _) = layer_with_clock(&cfg, || TS)?;
+    assert!(add(&cfg, "held", &out, false).is_err());
+    drop(layer);
+    add(&cfg, "held", &out, false)?;
+
+    // A crash leaves the nonce owner marker; while the store handle is
+    // alive the marker is pinned and the deployment refuses the add.
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let store = SharedDurableNonceStore::open(
+        &cfg.mcp_jack_dir().join(NONCES),
+        &options(&cfg),
+        Box::new(|| TS),
+    )
+    .map_err(|e| anyhow!("{e:?}"))?;
+    assert!(fs::symlink_metadata(cfg.mcp_jack_dir().join(format!("{NONCES}.owner")))?.is_file());
+    assert!(add(&cfg, "m", &cfg.mcp_jack_dir().join("m"), false).is_err());
+    assert_eq!(
+        fs::read(cfg.mcp_jack_dir().join(format!("{NONCES}.owner")))?[0],
+        b'm'
+    );
+    // A clean close releases the marker without leaking the handle.
+    store.close().map_err(|e| anyhow!("{e:?}"))?;
+
+    // A state bootstrap owner marker refuses the same way.
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    drop(create_private(
+        &cfg.mcp_jack_dir().join(format!("{STATE}.owner")),
+    )?);
+    assert!(add(&cfg, "m", &cfg.mcp_jack_dir().join("m"), false).is_err());
+    Ok(())
+}

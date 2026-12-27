@@ -1,4 +1,4 @@
-//! MCP management wiring and the shared redacted action audit writer.
+//! mcp-jack management wiring and the shared redacted action audit writer.
 
 mod bridge_settings;
 mod bridges;
@@ -38,7 +38,7 @@ pub(super) enum Action {
     BridgeRemove,
     ConfigSet,
     DnsOverridesSet,
-    McpSettingsSet,
+    McpJackSettingsSet,
     BridgeSettingsSet,
 }
 
@@ -120,7 +120,7 @@ pub(super) fn run(
     startup: &crate::config::Config,
     action: Action,
     args: serde_json::Value,
-    active_mcp: std::net::SocketAddr,
+    active_mcp_jack: std::net::SocketAddr,
     launch: &LaunchOverrides,
 ) -> Result<serde_json::Value, &'static str> {
     match action {
@@ -133,12 +133,12 @@ pub(super) fn run(
         | Action::UserSetClients
         | Action::UserSetPool => users::run(path, startup, launch, action, args),
         Action::OnionList | Action::OnionAdd | Action::OnionRemove | Action::OnionChange => {
-            onion::run_with_launch(path, action, args, active_mcp, launch)
+            onion::run_with_launch(path, action, args, active_mcp_jack, launch)
         }
         Action::BridgeList | Action::BridgeAdd | Action::BridgeRemove => {
             bridges::run(path, action, args)
         }
-        Action::ConfigSet | Action::DnsOverridesSet | Action::McpSettingsSet => {
+        Action::ConfigSet | Action::DnsOverridesSet | Action::McpJackSettingsSet => {
             settings::run(path, action, args)
         }
         Action::BridgeSettingsSet => bridge_settings::run(path, args, launch),

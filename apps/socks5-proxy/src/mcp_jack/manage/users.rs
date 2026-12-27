@@ -1,4 +1,4 @@
-//! MCP user-registry backend. Responses deliberately omit credential, ACL and
+//! mcp-jack user-registry backend. Responses deliberately omit credential, ACL and
 //! proxy-pool material; storage/parser errors are collapsed at this boundary.
 use std::path::Path;
 
@@ -182,7 +182,7 @@ fn startup_check<'a>(
     }
 }
 
-/// Collapse a registry error into the coarse MCP error vocabulary.
+/// Collapse a registry error into the coarse mcp-jack error vocabulary.
 fn user_error(error: RegistryError) -> &'static str {
     match error {
         RegistryError::AlreadyExists(_) => "User already exists",

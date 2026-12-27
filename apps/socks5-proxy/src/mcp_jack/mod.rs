@@ -1,4 +1,4 @@
-//! Stateless legacy MCP. Only the HTTP routing checks run outside Jack.
+//! Stateless legacy mcp-jack endpoint. Only the HTTP routing checks run outside Jack.
 
 #[cfg(test)]
 mod auth_tests;
@@ -53,10 +53,10 @@ pub(crate) async fn bind(
     metrics: watch::Receiver<Option<ServerMetrics>>,
     launch: LaunchOverrides,
 ) -> anyhow::Result<Endpoint> {
-    anyhow::ensure!(cfg.mcp.enabled, "MCP listener is disabled");
-    cfg.mcp.validate()?;
+    anyhow::ensure!(cfg.mcp_jack.enabled, "mcp-jack listener is disabled");
+    cfg.mcp_jack.validate()?;
     let (layer, audit) = credentials::layer(&cfg)?;
-    let listener = TcpListener::bind(cfg.mcp.listen).await?;
+    let listener = TcpListener::bind(cfg.mcp_jack.listen).await?;
     let config_path = std::path::absolute(config_path)?;
     let service = signed_service(
         layer,
@@ -75,14 +75,14 @@ impl Endpoint {
                 biased;
                 done = connections.join_next(), if !connections.is_empty() => {
                     if let Some(Err(_)) = done {
-                        tracing::warn!("MCP connection task failed");
+                        tracing::warn!("mcp-jack connection task failed");
                     }
                 }
                 accepted = self.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                     let (stream, _) = match accepted {
                         Ok(pair) => pair,
                         Err(error) => {
-                            tracing::warn!(%error, "MCP accept failed; retrying");
+                            tracing::warn!(%error, "mcp-jack accept failed; retrying");
                             tokio::time::sleep(ACCEPT_BACKOFF).await;
                             continue;
                         }
@@ -142,7 +142,7 @@ fn routed<B: Send + 'static>(signed: Service<B>, local: SocketAddr) -> Service<B
 }
 
 fn guard<B>(req: &Request<B>, host: &str) -> Option<StatusCode> {
-    if req.uri() != "/mcp" || req.uri().authority().is_some() {
+    if req.uri() != "/mcp-jack" || req.uri().authority().is_some() {
         return Some(StatusCode::NOT_FOUND);
     }
     if req.method() != Method::POST {

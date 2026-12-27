@@ -89,8 +89,8 @@ fn signed_fixture_with(
 
 fn request(message: Value, signer: &InMemorySigner, nonce: u8) -> Request<Body> {
     let bytes = message.to_string().into_bytes();
-    let signed = sign_request(signer, AUD, "POST", "/mcp", &bytes, &[nonce; 16], NOW).unwrap();
-    Request::post("/mcp")
+    let signed = sign_request(signer, AUD, "POST", "/mcp-jack", &bytes, &[nonce; 16], NOW).unwrap();
+    Request::post("/mcp-jack")
         .header(header::HOST, HOST)
         .header(header::CONTENT_TYPE, "application/json")
         .header("Jack-Auth", signed.header_value)
@@ -185,7 +185,7 @@ async fn non_admin_is_denied_every_management_tool() {
         "bridge_settings_set",
         "config_set",
         "dns_overrides_set",
-        "mcp_settings_set",
+        "mcp_jack_settings_set",
     ];
     for (nonce, name) in management.iter().enumerate() {
         let denied = send(
@@ -210,7 +210,7 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
     use tor_socks5::auth::{compute_hash, User, UsersConfig};
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.ktav");
-    std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();
+    std::fs::write(&config_path, "mcp-jack.enabled: true\n").unwrap();
     let users_path = UsersConfig::resolve_path(&config_path);
     let bridges_path = Config::bridges_path(&config_path);
     let onion_path = Config::onion_path(&config_path);
@@ -308,9 +308,9 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
             "Invalid DNS override patterns",
         ),
         (
-            "mcp_settings_set",
+            "mcp_jack_settings_set",
             json!({"enabled": true}),
-            "MCP enable requires local config edit and restart",
+            "mcp-jack enable requires local config edit and restart",
         ),
     ];
     for (nonce, (name, arguments, reason)) in refusals.iter().enumerate() {
@@ -347,7 +347,7 @@ async fn unencrypted_transport_rejects_credential_tools_without_touching_files()
     use tor_socks5::auth::{compute_hash, User, UsersConfig};
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.ktav");
-    std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();
+    std::fs::write(&config_path, "mcp-jack.enabled: true\n").unwrap();
     let users_path = UsersConfig::resolve_path(&config_path);
     let bridges_path = Config::bridges_path(&config_path);
     let onion_path = Config::onion_path(&config_path);
@@ -423,11 +423,11 @@ async fn unencrypted_transport_rejects_credential_tools_without_touching_files()
 }
 
 #[tokio::test]
-async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
+async fn mcp_jack_disable_persists_audits_and_hides_secret_arguments() {
     let _serial = MANAGEMENT_TEST.lock().await;
     let config_dir = tempfile::tempdir().unwrap();
     let config_path = config_dir.path().join("config.ktav");
-    std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();
+    std::fs::write(&config_path, "mcp-jack.enabled: true\n").unwrap();
     let audit_dir = tempfile::tempdir().unwrap();
     let audit_path = audit_dir.path().join("audit.jsonl");
     let audit = Arc::new(manage::Audit::new(
@@ -443,7 +443,7 @@ async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
     let disabled = send(
         &service,
         request(
-            call_with("mcp_settings_set", json!({"enabled": false})),
+            call_with("mcp_jack_settings_set", json!({"enabled": false})),
             &signer,
             1,
         ),
@@ -459,7 +459,7 @@ async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
     let stored = Config::load_with_override(Some(&config_path))
         .unwrap()
         .into_config();
-    assert!(!stored.mcp.enabled);
+    assert!(!stored.mcp_jack.enabled);
 
     let lines = std::fs::read_to_string(&audit_path).unwrap();
     let events: Vec<Value> = lines
@@ -468,7 +468,7 @@ async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
         .collect();
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["actor_kid"], signer.kid());
-    assert_eq!(events[0]["tool"], "mcp_settings_set");
+    assert_eq!(events[0]["tool"], "mcp_jack_settings_set");
     assert_eq!(events[0]["phase"], "intent");
     assert_eq!(events[0]["status"], "pending");
     assert_eq!(events[1]["phase"], "outcome");
@@ -541,7 +541,7 @@ async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
     // must be refused and the configuration file left byte-for-byte intact.
     let second_dir = tempfile::tempdir().unwrap();
     let second_config = second_dir.path().join("config.ktav");
-    let original_bytes = b"mcp.enabled: true\n".to_vec();
+    let original_bytes = b"mcp-jack.enabled: true\n".to_vec();
     std::fs::write(&second_config, &original_bytes).unwrap();
     let read_only = std::fs::File::open(&audit_path).unwrap();
     let (second, signer) = signed_fixture_with(
@@ -552,7 +552,7 @@ async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
     let refused = send(
         &second,
         request(
-            call_with("mcp_settings_set", json!({"enabled": false})),
+            call_with("mcp_jack_settings_set", json!({"enabled": false})),
             &signer,
             1,
         ),
@@ -661,7 +661,7 @@ async fn routing_refusals_precede_nonce_consumption() {
     let mut get = valid.clone();
     *get.method_mut() = Method::GET;
     let mut query = valid.clone();
-    *query.uri_mut() = "/mcp?x=1".parse().unwrap();
+    *query.uri_mut() = "/mcp-jack?x=1".parse().unwrap();
     for (req, status) in [
         (origin, StatusCode::FORBIDDEN),
         (duplicate, StatusCode::FORBIDDEN),

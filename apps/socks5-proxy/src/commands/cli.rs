@@ -109,12 +109,12 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: crate::onion::commands::OnionAction,
     },
-    /// Manage MCP credentials (`init`, `info`) or run `mcp help` for management commands.
+    /// Manage mcp-jack credentials (`init`, `info`) or run `mcp-jack help` for management commands.
     #[cfg(not(target_os = "android"))]
     #[command(disable_help_flag = true, disable_help_subcommand = true)]
-    Mcp {
+    McpJack {
         #[command(subcommand)]
-        local: Option<McpLocal>,
+        local: Option<McpJackLocal>,
         /// Forward the management command and its options verbatim to mcp-jack.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -150,12 +150,45 @@ pub(crate) enum Command {
 
 #[cfg(not(target_os = "android"))]
 #[derive(Subcommand)]
-pub(crate) enum McpLocal {
-    /// Initialize the MCP server credentials.
+pub(crate) enum McpJackLocal {
+    /// Initialize the mcp-jack server credentials.
     Init,
-    /// Show the MCP server's public connection information.
+    /// Show the mcp-jack server's public connection information.
     Info,
+    /// Add a client credential for the mcp-jack server, writing its ready
+    /// client config (JSON) and the sibling `.seed` file to disk (offline;
+    /// keep both private).
+    Add {
+        /// Name recorded for the new client credential.
+        name: String,
+        /// Invitation file to write (JSON; keep it private).
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Grant the new client the admin role (default: false).
+        #[arg(long)]
+        admin: bool,
+    },
+    /// Re-issue the mcp-jack server's admin credential (offline), appending
+    /// a fresh admin config and sibling `.seed` file without replacing the
+    /// existing admin identities.
+    RecoverAdmin {
+        /// Name recorded for the recovered admin credential.
+        name: String,
+        /// Invitation file to write (JSON; keep it private).
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
 }
+
+/// One-line summaries of the subcommands parsed locally by tor-socks5,
+/// printed above the forwarded SDK help for `tor-socks5 mcp-jack help`.
+#[cfg(not(target_os = "android"))]
+pub(crate) const MCP_JACK_LOCAL_HELP: &str = "Local commands handled by tor-socks5 itself \
+(use the global --config for the server config):\n  \
+init                              initialize the server credentials\n  \
+info                              show the server's public connection info\n  \
+add <name> --out <file> [--admin] add a client config + .seed file (offline)\n  \
+recover-admin <name> --out <file> append a fresh admin config + .seed (offline)\n";
 
 #[derive(Subcommand)]
 pub(crate) enum BridgesAction {
@@ -190,33 +223,165 @@ mod tests {
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn mcp_local_accepts_global_config_and_rejects_extra_args() {
-        let cli = parse(&["tor-socks5", "mcp", "init", "--config", "node.ktav"]);
+    fn mcp_jack_local_accepts_global_config_and_rejects_extra_args() {
+        let cli = parse(&["tor-socks5", "mcp-jack", "init", "--config", "node.ktav"]);
         assert_eq!(cli.config, Some(PathBuf::from("node.ktav")));
         assert!(matches!(
             cli.command,
-            Some(Command::Mcp {
-                local: Some(McpLocal::Init),
+            Some(Command::McpJack {
+                local: Some(McpJackLocal::Init),
                 ..
             })
         ));
-        assert!(Cli::try_parse_from(["tor-socks5", "mcp", "info", "extra"]).is_err());
+        assert!(Cli::try_parse_from(["tor-socks5", "mcp-jack", "info", "extra"]).is_err());
     }
 
     #[cfg(not(target_os = "android"))]
     #[test]
-    fn mcp_forwards_help_and_management_flags() {
-        for args in [&["help"][..], &["--help"], &["keygen", "--out", "init"]] {
-            let cli = parse(&[&["tor-socks5", "mcp"][..], args].concat());
-            let Some(Command::Mcp {
+    fn mcp_jack_add_defaults_admin_off_and_parses_flags() {
+        let cli = parse(&[
+            "tor-socks5",
+            "mcp-jack",
+            "add",
+            "alice",
+            "--out",
+            "alice.invite",
+        ]);
+        let Some(Command::McpJack {
+            local: Some(McpJackLocal::Add { name, out, admin }),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected `add`");
+        };
+        assert_eq!(name, "alice");
+        assert_eq!(out, PathBuf::from("alice.invite"));
+        assert!(!admin);
+
+        let cli = parse(&[
+            "tor-socks5",
+            "mcp-jack",
+            "add",
+            "bob",
+            "--out",
+            "b",
+            "--admin",
+        ]);
+        let Some(Command::McpJack {
+            local: Some(McpJackLocal::Add { admin, .. }),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected `add --admin`");
+        };
+        assert!(admin);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_jack_recover_admin_has_no_admin_flag_and_requires_out() {
+        let cli = parse(&[
+            "tor-socks5",
+            "mcp-jack",
+            "recover-admin",
+            "op",
+            "--out",
+            "op.invite",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::McpJack {
+                local: Some(McpJackLocal::RecoverAdmin { .. }),
+                ..
+            })
+        ));
+        // `--admin` is not an option of `recover-admin` (it is always admin).
+        assert!(Cli::try_parse_from([
+            "tor-socks5",
+            "mcp-jack",
+            "recover-admin",
+            "op",
+            "--out",
+            "o",
+            "--admin"
+        ])
+        .is_err());
+        // `--out` is mandatory for both credential-writing commands.
+        for args in [&["add", "alice"][..], &["recover-admin", "op"][..]] {
+            assert!(Cli::try_parse_from([&["tor-socks5", "mcp-jack"][..], args].concat()).is_err());
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_jack_subcommand_list_documents_the_local_commands() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("mcp-jack")
+            .expect("mcp-jack is a subcommand")
+            .render_help()
+            .to_string();
+        for command in ["init", "info", "add", "recover-admin"] {
+            assert!(help.contains(command), "{help}");
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_jack_local_help_lists_all_local_commands() {
+        let help = MCP_JACK_LOCAL_HELP;
+        for command in [
+            "init",
+            "info",
+            "add <name> --out <file> [--admin]",
+            "recover-admin",
+        ] {
+            assert!(help.contains(command), "{help}");
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_jack_forwards_help_and_management_flags() {
+        for args in [
+            &["help"][..],
+            &["--help"][..],
+            &["keygen", "--out", "init"][..],
+        ] {
+            let cli = parse(&[&["tor-socks5", "mcp-jack"][..], args].concat());
+            let Some(Command::McpJack {
                 local: None,
                 args: forwarded,
             }) = cli.command
             else {
-                panic!("expected an MCP management command");
+                panic!("expected an mcp-jack management command");
             };
-            assert_eq!(forwarded, args);
+            assert_eq!(
+                forwarded.iter().map(String::as_str).collect::<Vec<_>>(),
+                args
+            );
         }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_jack_forwards_client_config_flag() {
+        // The forwarded client `--config` (an mcp-jack credential file) stays
+        // in the forwarded args; only the *leading* global --config is
+        // consumed by tor-socks5 itself.
+        let cli = parse(&["tor-socks5", "mcp-jack", "user-list", "--config", "op.json"]);
+        let Some(Command::McpJack {
+            local: None,
+            args: forwarded,
+        }) = cli.command
+        else {
+            panic!("expected an mcp-jack management command");
+        };
+        assert_eq!(
+            forwarded,
+            ["user-list", "--config", "op.json"].map(String::from)
+        );
     }
 
     #[test]

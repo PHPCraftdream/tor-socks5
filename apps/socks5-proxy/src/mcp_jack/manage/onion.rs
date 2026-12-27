@@ -1,6 +1,6 @@
-//! Local MCP management of onion-service configuration. Changes are persisted
+//! Local mcp-jack management of onion-service configuration. Changes are persisted
 //! for the next startup; this module deliberately does not reload a live Tor.
-//! Administrators with access to this local MCP may publish services reachable
+//! Administrators with access to this local mcp-jack server may publish services reachable
 //! on loopback; only literal loopback targets are accepted for remote edits.
 
 use std::net::SocketAddr;
@@ -17,7 +17,7 @@ pub(super) fn run_with_launch(
     path: &Path,
     action: Action,
     args: Value,
-    active_mcp: SocketAddr,
+    active_mcp_jack: SocketAddr,
     launch: &LaunchOverrides,
 ) -> Result<Value, &'static str> {
     let fields = args.as_object().ok_or("Expected object arguments")?;
@@ -39,7 +39,7 @@ pub(super) fn run_with_launch(
         }
         Action::OnionRemove => {
             exact(fields, &["nickname"])?;
-            // MCP-initiated deletion is refused: a live runtime can recreate
+            // mcp-jack-initiated deletion is refused: a live runtime can recreate
             // the identity key, so removal must be performed by the local CLI
             // (`onion remove <nickname> --yes`) while the service is stopped,
             // which is the authoritative cleanup path.
@@ -59,7 +59,7 @@ pub(super) fn run_with_launch(
             )?;
             let nickname = nickname(fields)?;
             let enabled = optional_bool(fields, "enabled")?.unwrap_or(true);
-            let forbidden = forbidden_ports(path, active_mcp)?;
+            let forbidden = forbidden_ports(path, active_mcp_jack)?;
             let ports = parse_ports(fields.get("ports"), &forbidden)?.unwrap_or_default();
             let circuit_hops = optional_hops(fields)?.unwrap_or(4);
             let (bridge_group, bridges) = parse_group(fields)?;
@@ -108,7 +108,7 @@ pub(super) fn run_with_launch(
                 return Err("Empty patch");
             }
             let enabled = optional_bool(fields, "enabled")?;
-            let forbidden = forbidden_ports(path, active_mcp)?;
+            let forbidden = forbidden_ports(path, active_mcp_jack)?;
             let ports = parse_ports(fields.get("ports"), &forbidden)?;
             let hops = optional_hops(fields)?;
             let group = if fields.contains_key("bridge_group") {
@@ -188,11 +188,11 @@ fn main_snapshot(path: &Path) -> Result<Config, &'static str> {
         .map(|loaded| loaded.into_config());
     #[cfg(test)]
     let loaded = loaded.or_else(|| Some(Config::default()));
-    loaded.ok_or("Unable to read MCP config")
+    loaded.ok_or("Unable to read mcp-jack config")
 }
 
 /// Safe static message surfaced when a prospective change would leave the
-/// server unable to start; raw validator details are never shown to MCP
+/// server unable to start; raw validator details are never shown to mcp-jack
 /// callers.
 const PROSPECTIVE_STARTUP_MSG: &str =
     "Change would leave the server unable to start; check service and global settings";
@@ -214,7 +214,7 @@ impl std::error::Error for ProspectiveStartupError {}
 /// Reject a prospective whole configuration the server would refuse to start
 /// with (for example global `pre_proxies` combined with an enabled onion
 /// service) before the change is written. Raw validator details are not
-/// surfaced to MCP callers.
+/// surfaced to mcp-jack callers.
 fn validate_prospective(
     cfg: &Config,
     path: &Path,
@@ -240,9 +240,15 @@ fn run(
     path: &Path,
     action: Action,
     args: Value,
-    active_mcp: SocketAddr,
+    active_mcp_jack: SocketAddr,
 ) -> Result<Value, &'static str> {
-    run_with_launch(path, action, args, active_mcp, &LaunchOverrides::default())
+    run_with_launch(
+        path,
+        action,
+        args,
+        active_mcp_jack,
+        &LaunchOverrides::default(),
+    )
 }
 
 fn exact(fields: &Map<String, Value>, allowed: &[&str]) -> Result<(), &'static str> {
@@ -343,16 +349,16 @@ fn parse_ports(
     validate_active_collision(&ports, forbidden)?;
     Ok(Some(ports))
 }
-/// Ports a published onion target must never forward onto: the active MCP
-/// listener plus the MCP listener configured on disk. The disk config is read
+/// Ports a published onion target must never forward onto: the active mcp-jack
+/// listener plus the mcp-jack listener configured on disk. The disk config is read
 /// before the onion lock; a locally managed (loopback) configured port stays
 /// under local management and is protected from onion forwarding loops.
-fn forbidden_ports(path: &Path, active_mcp: SocketAddr) -> Result<Vec<u16>, &'static str> {
-    let mut forbidden = vec![active_mcp.port()];
+fn forbidden_ports(path: &Path, active_mcp_jack: SocketAddr) -> Result<Vec<u16>, &'static str> {
+    let mut forbidden = vec![active_mcp_jack.port()];
     if path.exists() {
         let loaded = Config::load_with_override(Some(path))
-            .map_err(|_| "Unable to read MCP config for port validation")?;
-        forbidden.push(loaded.into_config().mcp.listen.port());
+            .map_err(|_| "Unable to read mcp-jack config for port validation")?;
+        forbidden.push(loaded.into_config().mcp_jack.listen.port());
     }
     Ok(forbidden)
 }
@@ -372,7 +378,7 @@ fn validate_active_collision(
             },
         };
         if target_port.is_some_and(|target_port| forbidden.contains(&target_port)) {
-            return Err("Port target must not collide with the active MCP port");
+            return Err("Port target must not collide with the active mcp-jack port");
         }
     }
     Ok(())
@@ -547,7 +553,7 @@ mod tests {
              ]\n",
         )
         .unwrap();
-        // Removal over MCP is a static refusal; the file must not change
+        // Removal over mcp-jack is a static refusal; the file must not change
         // whether or not the nickname exists. Sparse-comment preservation is
         // covered by the config-layer tests for the local CLI path.
         let before = std::fs::read(Config::onion_path(&path)).unwrap();
@@ -580,16 +586,16 @@ mod tests {
         );
     }
     #[test]
-    fn add_rejects_targets_colliding_with_disk_configured_mcp_port() {
+    fn add_rejects_targets_colliding_with_disk_configured_mcp_jack_port() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.ktav");
         std::fs::write(
             &path,
-            "mcp.listen: 0.0.0.0:9876\nmcp.allow_non_loopback: true\nmcp.encryption: true\n",
+            "mcp-jack.listen: 0.0.0.0:9876\nmcp-jack.allow_non_loopback: true\nmcp-jack.encryption: true\n",
         )
         .unwrap();
         // Seed the onion file through a legitimate add whose target does not
-        // collide with the configured MCP port.
+        // collide with the configured mcp-jack port.
         invoke(
             &path,
             Action::OnionAdd,
@@ -597,7 +603,7 @@ mod tests {
         )
         .unwrap();
         let before = std::fs::read(Config::onion_path(&path)).unwrap();
-        // The configured MCP listen port is forbidden in addition to the
+        // The configured mcp-jack listen port is forbidden in addition to the
         // active listener port.
         let err = invoke(
             &path,
@@ -618,7 +624,7 @@ mod tests {
         assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
     }
     #[test]
-    fn active_mcp_port_collision_rejects_exact_and_wildcard() {
+    fn active_mcp_jack_port_collision_rejects_exact_and_wildcard() {
         let forbidden = [8765u16];
         let mk = |target: &str| OnionServicePort {
             onion_port: 80,
