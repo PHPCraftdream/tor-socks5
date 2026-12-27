@@ -186,7 +186,7 @@ fn rotates_shifts_window_and_keeps_active_name() {
     assert_eq!(active, record('K', 100));
 
     // Most-recent-first window: .N-1 one record older than .N.
-    let tags = [b'J', b'I', b'H', b'G', b'F', b'E']; // .1 .. .6
+    let tags = *b"JIHGFE"; // .1 .. .6
     for (idx, &expected_tag) in tags.iter().enumerate() {
         let n = (idx + 1) as u32;
         let p = dir.path().join(format!("tor-socks5.log.{n}"));
