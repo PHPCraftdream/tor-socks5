@@ -102,7 +102,9 @@ $flags = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInher
 if ($env:MCP_JACK_INITIALIZE -eq '1') {
     $acl = [Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetOwner($sid)
+    # Writing the owner needs WRITE_OWNER, which a "Modify" parent does not grant.
+    $owner = [IO.Directory]::GetAccessControl($dir).GetOwner([Security.Principal.SecurityIdentifier])
+    if (!$sid.Equals($owner)) { $acl.SetOwner($sid) }
     $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $flags, 'None', 'Allow')
     $acl.AddAccessRule($rule)
     [IO.Directory]::SetAccessControl($dir, $acl)
@@ -731,6 +733,34 @@ mod tests {
         let mut cfg = Config::default();
         cfg.mcp_jack.directory = root.join("private");
         cfg
+    }
+
+    // Non-system drives usually grant "Modify" only. Administrators keep full
+    // control so that an elevated runner, which may own new directories as
+    // that group, can still take ownership.
+    #[cfg(windows)]
+    #[test]
+    fn init_succeeds_under_a_modify_only_parent() -> Result<()> {
+        const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+$admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+foreach ($entry in @(@([Security.Principal.WindowsIdentity]::GetCurrent().User, 'Modify'), @($admins, 'FullControl'))) {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($entry[0], $entry[1], 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+}
+[IO.Directory]::SetAccessControl($env:MCP_JACK_TEST_PARENT, $acl)
+"#;
+        let root = test_root()?;
+        let status = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+            .env("MCP_JACK_TEST_PARENT", root.path())
+            .status()?;
+        assert!(status.success());
+        let cfg = config(root.path());
+        init(&cfg)?;
+        check_file(&cfg.mcp_jack_dir().join(SEED))?;
+        Ok(())
     }
 
     #[test]
