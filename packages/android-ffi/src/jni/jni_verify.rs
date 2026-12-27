@@ -156,6 +156,7 @@ pub(crate) fn batch_scratch_dir(
 
 /// Sweep stale verification scratch batches for both verification kinds.
 pub(crate) fn sweep_verification(config: &std::path::Path) -> std::io::Result<()> {
+    scratch::sweep_legacy(&scratch_dir(config, ""), std::time::SystemTime::now())?;
     scratch::sweep(
         &scratch_dir(config, "bridge-check"),
         std::time::SystemTime::now(),

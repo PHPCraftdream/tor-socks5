@@ -14,6 +14,8 @@ Java class: `org.torproject.android.service.TorSocks5Bridge`
 public static native void nativeStart(String configPath, BootstrapCallback callback);
 public static native void nativeStop();
 public static native String nativeGetStatus();
+public static native void nativeNotifyNetworkEvent(int event);
+public static native String nativeGetHealth();
 public static native String nativeTakePrunedBridges();
 public static native String nativeTakeAutoFetchedBridges();
 public static native String nativeTakePrunedBridgesForPath(String configPath);
@@ -45,6 +47,16 @@ Pruned and auto-fetched bridge queues are independently persisted per config pat
   empty.
 - `nativeGetStatus` returns one of `"Off"`, `"Starting:N"`, `"On:ADDR"`,
   `"Stopping"`, `"Error:MESSAGE"`; it never throws (`null` + log on error).
+- `nativeNotifyNetworkEvent(event)`: `0` = device woke up (screen on, left
+  idle), `1` = the default network changed or came back. Returns at once,
+  repeats coalesce, ignored unless the engine is `On`. Call it from the screen,
+  idle-mode and default-network callbacks.
+- `nativeGetHealth()` returns `"ok"`, `"checking"`, `"recovering"`, `"failed"`,
+  or `null` when the engine is not running (`"checking"` while starting).
+  `"failed"` means rebuilding the channels did not help: call `nativeStop`, then
+  `nativeStart`. A wake-up probes for 10 s, then resets the channels; a network
+  change resets at once; after a reset probes repeat for 40 s before `"failed"`.
+  The engine also detects its own sleep (over 60 s) and treats it as a wake-up.
 - `nativeGetStatus`, `nativeRefreshBridges`, and `nativeGetDnsHints` use process-local
   state. They are not shared across Android processes. Bridge-store getters (healthy,
   active, stats, proven, and source stats) read config-adjacent files and work cross-process.
