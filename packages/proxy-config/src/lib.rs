@@ -53,6 +53,7 @@ mod override_patterns;
 use listen_addresses::listen_addresses;
 pub use migrate::{migrate_config, MigrationOutcome, MigrationReport};
 use override_patterns::override_patterns;
+mod bridge_source_debug;
 #[path = "layout/tor.rs"]
 mod tor;
 pub use tor::TorConfig;
@@ -564,7 +565,8 @@ impl BridgesConfig {
 /// `{ url: https://... }`; `label`, `headers`, `cookies`, and
 /// `allow_credentials_cross_origin` are optional. `headers`/`cookies` let a
 /// source be hit in a custom way (an API token, a session cookie, etc.).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Debug shows safe metadata only; serialization is untouched.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeSource {
     /// Human-readable label for logs. Optional.
@@ -602,9 +604,8 @@ pub fn arti_keystore_dir(config_path: &Path) -> PathBuf {
 ///
 /// Public, regenerated automatically, and reachable over plain HTTPS — they are
 /// fetched through the running tunnel, so one blocked locally is still usable.
-/// The `_tested` variants are listed alongside the full ones: they are much
-/// smaller and pre-filtered upstream, which gives a fresh client a usable pool
-/// before it has probed anything itself.
+/// The `_tested` variants are much smaller and pre-filtered upstream, which
+/// gives a fresh client a usable pool before it has probed anything itself.
 ///
 /// All three collectors read the Tor Project's own distribution, so they
 /// overlap heavily (about 210 distinct WebTunnel bridges across all of them);
