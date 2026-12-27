@@ -251,7 +251,7 @@ class PowerShellInstallTests(unittest.TestCase):
                                      "https://api.github.com/repos/%s/%s/releases/latest"
                                      % (fx.OWNER, fx.REPO))
                     self.assertEqual(
-                        [r for r in log if r["fn"] == "Invoke-WebRequest"],
+                        [r["uri"] for r in log if r["fn"] == "Invoke-WebRequest"],
                         expected_iwr[label])
                     self.assertEqual(fx.file_bytes(exe), fx.MARKER_OLD)
                     self.assertEqual(fx.file_bytes(conf), b"key=value\n")

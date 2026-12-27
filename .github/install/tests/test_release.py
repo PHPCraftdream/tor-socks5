@@ -198,6 +198,8 @@ class PublisherTests(unittest.TestCase):
                                        self.source_fixture.project,
                                        self.source_fixture.vendor_root,
                                        self.source_fixture.native_material(target))
+        sums = os.path.join(d, "SHA256SUMS")  # left by an earlier publish run
+        if os.path.exists(sums): os.remove(sums)
         self.assertEqual(sorted(os.listdir(d)), sorted(expected_names(tag)))
         return d
 
@@ -825,7 +827,7 @@ class ReleaseWorkflowWiring(unittest.TestCase):
     def test_portability_alpine_smoke_wiring(self):
         ci_path = os.path.join(fx.REPO_ROOT, ".github", "workflows", "ci.yml")
         ci = fx.file_bytes(ci_path).decode("utf-8")
-        block = "\\n".join(parse_job_blocks(ci.splitlines())["native-portability"])
+        block = parse_job_blocks(ci.splitlines())["native-portability"]
         smoke_marker = 'name: Проверка статического ELF и Alpine'
         def assert_smoke_wiring(text):
             if smoke_marker not in text:
