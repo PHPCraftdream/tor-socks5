@@ -181,6 +181,227 @@ async fn non_admin_is_denied_every_management_tool() {
     }
 }
 
+/// Every non-encrypted mutation tool must refuse a benign invalid request
+/// through the fully signed offline path and leave all four sibling storage
+/// files (main config, users registry, bridges, onion services) byte-for-byte
+/// unchanged.
+#[tokio::test]
+async fn signed_offline_refusals_leave_configuration_byte_identical() {
+    use tor_socks5::auth::{compute_hash, User, UsersConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.ktav");
+    std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();
+    let users_path = UsersConfig::resolve_path(&config_path);
+    let bridges_path = Config::bridges_path(&config_path);
+    let onion_path = Config::onion_path(&config_path);
+    // Seed a valid single-user registry and valid bridges/onion siblings so
+    // each backend starts from real on-disk state, not a missing-file error.
+    UsersConfig {
+        users: vec![User {
+            name: "operator".into(),
+            hash: compute_hash("seeded-passphrase").unwrap(),
+            is_enabled: true,
+            allowed_onion: false,
+            allowed_clients: None,
+            pre_proxies: None,
+            post_proxies: None,
+        }],
+    }
+    .save(&users_path)
+    .unwrap();
+    Config::default().write_bridges(&config_path).unwrap();
+    Config::write_onion_services(
+        &config_path,
+        &[crate::config::OnionServiceEntry {
+            nickname: "web".into(),
+            enabled: true,
+            address: None,
+            key: None,
+            circuit_hops: 4,
+            bridge_group: None,
+            bridges: None,
+            ports: vec![crate::config::OnionServicePort {
+                onion_port: 80,
+                target: "127.0.0.1:8080".into(),
+            }],
+        }],
+    )
+    .unwrap();
+    let audit = Arc::new(manage::Audit::new(tempfile::tempfile().unwrap()));
+    let (service, signer) = signed_fixture_with(true, config_path.clone(), audit);
+    let snapshot = || {
+        [
+            std::fs::read(&config_path).unwrap(),
+            std::fs::read(&users_path).unwrap(),
+            std::fs::read(&bridges_path).unwrap(),
+            std::fs::read(&onion_path).unwrap(),
+        ]
+    };
+
+    let refusals: [(&str, Value, &str); 11] = [
+        ("user_remove", json!({"name": "nobody"}), "User not found"),
+        (
+            "user_set_enabled",
+            json!({"name": "nobody", "enabled": true}),
+            "User not found",
+        ),
+        (
+            "user_set_onion",
+            json!({"name": "nobody", "enabled": true}),
+            "User not found",
+        ),
+        (
+            "user_set_clients",
+            json!({"name": "nobody", "allowed_clients": ["127.0.0.1"]}),
+            "User not found",
+        ),
+        (
+            "onion_add",
+            json!({"nickname": "not valid!", "enabled": true, "ports": [],
+                   "circuit_hops": 4, "bridge_group": null, "bridges": null}),
+            "Invalid nickname",
+        ),
+        (
+            "onion_change",
+            json!({"nickname": "ghost", "enabled": true, "ports": [],
+                   "circuit_hops": 4, "bridge_group": null, "bridges": null}),
+            "Unable to change onion service; replace non-loopback ports before enabling and check cross-service settings",
+        ),
+        (
+            "onion_remove",
+            json!({"nickname": "ghost"}),
+            "refused: stop the service, then run onion remove with --yes locally",
+        ),
+        (
+            "bridge_settings_set",
+            json!({"key": "bridges.min_alive", "value": 999999}),
+            "Setting or value is not allowlisted",
+        ),
+        (
+            "config_set",
+            json!({"key": "log.default", "value": "trace"}),
+            "Setting or value is not allowlisted",
+        ),
+        (
+            "dns_overrides_set",
+            json!({"overrides": [{"patterns": [], "resolver": "system", "server": ""}]}),
+            "Invalid DNS override patterns",
+        ),
+        (
+            "mcp_settings_set",
+            json!({"enabled": true}),
+            "MCP enable requires local config edit and restart",
+        ),
+    ];
+    for (nonce, (name, arguments, reason)) in refusals.iter().enumerate() {
+        let before = snapshot();
+        let denied = send(
+            &service,
+            request(
+                call_with(name, arguments.clone()),
+                &signer,
+                (nonce + 1) as u8,
+            ),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true, "tool {name}");
+        assert_eq!(
+            denied["result"]["content"][0]["text"], *reason,
+            "tool {name} must refuse with its specific static reason"
+        );
+        assert_eq!(
+            snapshot(),
+            before,
+            "tool {name} must not touch any configuration file"
+        );
+    }
+}
+
+/// The credential-touching tools additionally require an encrypted transport:
+/// over plain signed HTTP they must be refused with the exact transport error
+/// and leave all four sibling storage files byte-for-byte unchanged, even for
+/// otherwise valid arguments.
+#[tokio::test]
+async fn unencrypted_transport_rejects_credential_tools_without_touching_files() {
+    use tor_socks5::auth::{compute_hash, User, UsersConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.ktav");
+    std::fs::write(&config_path, "mcp.enabled: true\n").unwrap();
+    let users_path = UsersConfig::resolve_path(&config_path);
+    let bridges_path = Config::bridges_path(&config_path);
+    let onion_path = Config::onion_path(&config_path);
+    UsersConfig {
+        users: vec![User {
+            name: "operator".into(),
+            hash: compute_hash("seeded-passphrase").unwrap(),
+            is_enabled: true,
+            allowed_onion: false,
+            allowed_clients: None,
+            pre_proxies: None,
+            post_proxies: None,
+        }],
+    }
+    .save(&users_path)
+    .unwrap();
+    Config::default().write_bridges(&config_path).unwrap();
+    Config::write_onion_services(&config_path, &[]).unwrap();
+    let audit = Arc::new(manage::Audit::new(tempfile::tempfile().unwrap()));
+    let (service, signer) = signed_fixture_with(true, config_path.clone(), audit);
+    let snapshot = || {
+        [
+            std::fs::read(&config_path).unwrap(),
+            std::fs::read(&users_path).unwrap(),
+            std::fs::read(&bridges_path).unwrap(),
+            std::fs::read(&onion_path).unwrap(),
+        ]
+    };
+
+    let attempts: [(&str, Value); 5] = [
+        (
+            "user_add",
+            json!({"name": "newuser", "password": "passphrase-value"}),
+        ),
+        (
+            "user_set_password",
+            json!({"name": "operator", "password": "passphrase-value"}),
+        ),
+        (
+            "user_set_pool",
+            json!({"name": "operator", "hop": "post", "values": ["127.0.0.1:9050"]}),
+        ),
+        (
+            "bridge_add",
+            json!({"line": "obfs4 192.0.2.1:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=DOC iat-mode=0"}),
+        ),
+        ("bridge_remove", json!({"id": "deadbeef"})),
+    ];
+    for (nonce, (name, arguments)) in attempts.iter().enumerate() {
+        let before = snapshot();
+        let denied = send(
+            &service,
+            request(
+                call_with(name, arguments.clone()),
+                &signer,
+                (nonce + 1) as u8,
+            ),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(denied["result"]["isError"], true, "tool {name}");
+        assert_eq!(
+            denied["result"]["content"][0]["text"],
+            "Transport must be encrypted for credential changes",
+            "tool {name} must refuse with the transport requirement"
+        );
+        assert_eq!(
+            snapshot(),
+            before,
+            "tool {name} must not touch any configuration file"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mcp_disable_persists_audits_and_hides_secret_arguments() {
     let config_dir = tempfile::tempdir().unwrap();

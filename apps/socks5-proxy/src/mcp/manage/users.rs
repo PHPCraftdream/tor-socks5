@@ -6,12 +6,18 @@ use serde_json::{json, Map, Value};
 use tor_socks5::acl::PoolOverride as ClientPoolOverride;
 use tor_socks5::auth::{parse_pool_override, Hop, NewUser, Registry, RegistryError, UsersConfig};
 use tor_socks5::config::Config;
-use tor_socks5_server::{validate_startup_config, PtBinary};
+
+use super::LaunchOverrides;
 
 const MAX_POOL_ITEMS: usize = 64;
 const MAX_POOL_ITEM_BYTES: usize = 1024;
 
-pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Value, &'static str> {
+pub(super) fn run(
+    path: &Path,
+    launch: &LaunchOverrides,
+    action: super::Action,
+    args: Value,
+) -> Result<Value, &'static str> {
     let object = args.as_object().ok_or("Invalid arguments")?;
     let registry = Registry::new(UsersConfig::resolve_path(path));
     match action {
@@ -71,7 +77,7 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
                 // startup validation (e.g. disabling the last account of a
                 // required route is refused).
                 super::Action::UserSetEnabled => {
-                    registry.set_enabled_checked(name, value, startup_check(path))
+                    registry.set_enabled_checked(name, value, startup_check(path, launch))
                 }
                 super::Action::UserSetOnion => registry.set_onion(name, value),
                 _ => unreachable!(),
@@ -115,7 +121,7 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
             let values = string_array(object, "values")?;
             let setting = parse_pool_override(&values).map_err(|_| "Invalid arguments")?;
             registry
-                .set_proxies_checked(name, hop, setting, startup_check(path))
+                .set_proxies_checked(name, hop, setting, startup_check(path, launch))
                 .map_err(user_error)?;
             Ok(done())
         }
@@ -129,9 +135,11 @@ pub(super) fn run(path: &Path, action: super::Action, args: Value) -> Result<Val
 /// lock inversion is possible). In production a missing or unreadable
 /// main config is a hard error; under `cfg(test)` a missing file falls
 /// back to defaults so the redaction tests can exercise standalone users
-/// registries. Limitation: CLI-override settings are not captured —
-/// only the on-disk configuration is validated.
-fn startup_check(config_path: &Path) -> impl Fn(&UsersConfig) -> anyhow::Result<()> + '_ {
+/// registries.
+fn startup_check<'a>(
+    config_path: &'a Path,
+    launch: &'a LaunchOverrides,
+) -> impl Fn(&UsersConfig) -> anyhow::Result<()> + 'a {
     move |users| {
         let cfg = if config_path.exists() {
             Config::load_with_override(Some(config_path))
@@ -145,13 +153,7 @@ fn startup_check(config_path: &Path) -> impl Fn(&UsersConfig) -> anyhow::Result<
                 config_path.display()
             ));
         };
-        validate_startup_config(
-            &cfg,
-            users,
-            config_path,
-            cfg.upstream.enabled,
-            &PtBinary::Environment,
-        )
+        launch.validate(&cfg, users, config_path)
     }
 }
 
@@ -245,9 +247,14 @@ fn string_array(object: &Map<String, Value>, key: &str) -> Result<Vec<String>, &
 #[cfg(test)]
 mod tests {
     use super::super::Action;
-    use super::run;
+    use super::LaunchOverrides;
     use serde_json::{json, Value};
     use tempfile::tempdir;
+
+    /// Test helper: run with default launch overrides.
+    fn run(path: &std::path::Path, action: Action, args: Value) -> Result<Value, &'static str> {
+        super::run(path, &LaunchOverrides::default(), action, args)
+    }
 
     fn registry(path: &std::path::Path) -> tor_socks5::auth::Registry {
         tor_socks5::auth::Registry::new(tor_socks5::auth::UsersConfig::resolve_path(path))

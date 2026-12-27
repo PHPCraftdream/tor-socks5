@@ -232,6 +232,13 @@ pub(crate) async fn run_server_process(
         ),
     };
     let process = init_server_process(&config);
+    #[cfg(not(target_os = "android"))]
+    let launch = crate::mcp::LaunchOverrides::new(
+        upstream_addr.clone(),
+        upstream_user.clone(),
+        upstream_pass.clone(),
+        no_upstream,
+    );
 
     let result = retry(shutdown, async |stop: Pin<&mut dyn Future<Output = ()>>| {
         let builder = Server::builder(config.clone())
@@ -256,6 +263,7 @@ pub(crate) async fn run_server_process(
                 config_path.clone(),
                 builder.subscribe(),
                 builder.subscribe_metrics(),
+                launch.clone(),
             )
             .await
             .map_err(mcp_bind_error)?;

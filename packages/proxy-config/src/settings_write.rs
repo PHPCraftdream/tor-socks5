@@ -42,6 +42,7 @@ pub fn write_setting<T: Serialize>(path: &Path, key: &str, value: &T) -> Result<
                 | "watchdog.failover_min_circuit_fails"
                 | "watchdog.failover_min_margin"
                 | "watchdog.failover_signal_cooldown_secs"
+                | "watchdog.enabled"
                 | "mcp.enabled"
         ),
         "unsupported setting"

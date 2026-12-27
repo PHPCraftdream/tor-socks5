@@ -2,6 +2,7 @@
 
 mod bridge_settings;
 mod bridges;
+mod launch;
 mod onion;
 mod settings;
 mod users;
@@ -14,6 +15,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+
+pub(crate) use launch::LaunchOverrides;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Action {
@@ -112,6 +115,7 @@ pub(super) fn run(
     action: Action,
     args: serde_json::Value,
     active_mcp: std::net::SocketAddr,
+    launch: &LaunchOverrides,
 ) -> Result<serde_json::Value, &'static str> {
     match action {
         Action::UserList
@@ -121,9 +125,9 @@ pub(super) fn run(
         | Action::UserSetEnabled
         | Action::UserSetOnion
         | Action::UserSetClients
-        | Action::UserSetPool => users::run(path, action, args),
+        | Action::UserSetPool => users::run(path, launch, action, args),
         Action::OnionList | Action::OnionAdd | Action::OnionRemove | Action::OnionChange => {
-            onion::run(path, action, args, active_mcp)
+            onion::run_with_launch(path, action, args, active_mcp, launch)
         }
         Action::BridgeList | Action::BridgeAdd | Action::BridgeRemove => {
             bridges::run(path, action, args)
@@ -131,6 +135,6 @@ pub(super) fn run(
         Action::ConfigSet | Action::DnsOverridesSet | Action::McpSettingsSet => {
             settings::run(path, action, args)
         }
-        Action::BridgeSettingsSet => bridge_settings::run(path, args),
+        Action::BridgeSettingsSet => bridge_settings::run(path, args, launch),
     }
 }

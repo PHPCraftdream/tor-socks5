@@ -20,6 +20,7 @@ pub(super) struct Tools {
     metrics: watch::Receiver<Option<ServerMetrics>>,
     config_path: std::path::PathBuf,
     audit: Arc<manage::Audit>,
+    launch: manage::LaunchOverrides,
 }
 
 #[derive(Clone, Copy)]
@@ -233,7 +234,14 @@ impl Tools {
             metrics,
             config_path,
             audit,
+            launch: manage::LaunchOverrides::default(),
         }
+    }
+
+    /// Captured once at bind time; applied to launch validation only.
+    pub(super) fn with_launch_overrides(mut self, launch: manage::LaunchOverrides) -> Self {
+        self.launch = launch;
+        self
     }
 
     pub(super) async fn call(
@@ -311,6 +319,7 @@ impl Tools {
         let active_mcp = self.cfg.mcp.listen;
         let audit = Arc::clone(&self.audit);
         let actor = identity.kid().to_owned();
+        let launch = self.launch.clone();
         let mut jobs = JoinSet::new();
         jobs.spawn_blocking(move || {
             let _permit = permit;
@@ -320,7 +329,7 @@ impl Tools {
                     .record(&actor, tool.name(), "intent", "pending")
                     .map_err(|_| "Audit unavailable; configuration was not changed")?;
             }
-            let result = manage::run(&path, action, args, active_mcp);
+            let result = manage::run(&path, action, args, active_mcp, &launch);
             if mutation {
                 audit
                     .record(

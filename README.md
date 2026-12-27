@@ -422,7 +422,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://check.torproject.org/
 > A working bridge is required to bootstrap. Once Tor is up, `tor-socks5 bridges fetch` can
 > discover more bridges for you.
 
-For optional authenticated monitoring, see [MCP setup](docs/mcp.md). The MCP admin interface exposes mutation tools that make persisted configuration changes; see the [admin mutation overview](docs/mcp.md#admin-mutations) for the tool list and the security and recovery boundaries.
+For optional authenticated monitoring, see [MCP setup](docs/mcp.md). The MCP admin interface exposes mutation tools that make persisted configuration changes; see the [admin mutation overview](docs/mcp.md#admin-mutations) for the tool list and the security and recovery boundaries. `config_set` accepts only explicitly allowlisted keys with fixed bounds: `watchdog.enabled` is true-only (the watchdog is default-on recovery; setting it to `false` to pause self-healing stays local-only), while anything touching bind addresses, authentication, credentials, log paths, routing, stored DNS query history or background DNS prefetch stays local-only.
 
 ## Configuration
 

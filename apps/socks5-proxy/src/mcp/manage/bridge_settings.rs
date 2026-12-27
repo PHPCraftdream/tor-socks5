@@ -27,7 +27,6 @@ use std::path::Path;
 use tor_socks5::auth::UsersConfig;
 use tor_socks5::config::{default_bridge_sources, BridgeSource, Config};
 use tor_socks5::persist::{PathLock, CLI_LOCK_WAIT};
-use tor_socks5_server::{validate_startup_config, PtBinary};
 
 const MAX_SOURCES: usize = 16;
 
@@ -41,7 +40,11 @@ const MAX_MIN_ALIVE: u64 = 128;
 /// buffering, never yield more bridges.
 const MAX_MAX_BODY_MIB: u64 = 64;
 
-pub(super) fn run(path: &Path, args: Value) -> Result<Value, &'static str> {
+pub(super) fn run(
+    path: &Path,
+    args: Value,
+    launch: &super::LaunchOverrides,
+) -> Result<Value, &'static str> {
     let o = args.as_object().ok_or("Expected object arguments")?;
     if o.len() != 2 || !o.contains_key("key") || !o.contains_key("value") {
         return Err("Unexpected or missing arguments");
@@ -81,14 +84,9 @@ pub(super) fn run(path: &Path, args: Value) -> Result<Value, &'static str> {
     // the MCP caller.
     let users = UsersConfig::load(&UsersConfig::resolve_path(path))
         .map_err(|_| "Bridge configuration unavailable")?;
-    validate_startup_config(
-        &cfg,
-        &users,
-        path,
-        cfg.upstream.enabled,
-        &PtBinary::Environment,
-    )
-    .map_err(|_| "Change would make the startup configuration invalid")?;
+    launch
+        .validate(&cfg, &users, path)
+        .map_err(|_| "Change would make the startup configuration invalid")?;
 
     cfg.write_bridges(path)
         .map_err(|_| "Bridge configuration unavailable")?;
@@ -247,6 +245,10 @@ mod tests {
 
     fn set(path: &Path, key: &str, value: Value) -> Result<Value, &'static str> {
         run(path, json!({"key": key, "value": value}))
+    }
+
+    fn run(path: &Path, args: Value) -> Result<Value, &'static str> {
+        super::run(path, args, &super::super::LaunchOverrides::default())
     }
 
     #[test]
