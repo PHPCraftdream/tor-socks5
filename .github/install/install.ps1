@@ -2,8 +2,19 @@
 # Windows PowerShell 5.1/7, без прав администратора. Источник: GitHub releases
 # (latest или -Version), зеркальный -BaseUrl (всегда с явным -Version, БЕЗ
 # обращений к API) или офлайн-каталог ассетов -FromDir. Владение установленных
-# файлов отслеживается marker-файлом; -AddToPath правит ТОЛЬКО запись Path
-# текущего пользователя, добавленная запись фиксируется в marker-файле.
+# файлов отслеживается marker-файлом. Каталог установки добавляется в Path
+# ТЕКУЩЕГО пользователя ПО УМОЛЧАНИЮ (-NoAddToPath — opt-out); добавленная запись
+# фиксируется в marker-файле, uninstall убирает ТОЛЬКО её. В конце установки и
+# удаления печатаются ТОЧНЫЕ команды обновления Path для ТЕКУЩЕГО терминала
+# (PowerShell-литерал экранируется; cmd-команда печатается ТОЛЬКО если каталог
+# не содержит спецсимволов cmd). Uninstall вызывает "disable --now" УСТАНОВЛЕННОГО
+# бинарника; убирать запись Path он начинает ТОЛЬКО после того, как остановка
+# и перенос бинарника прошли успешно — при сбое удаления запись Path
+# восстанавливается (rollback).
+# Legacy-бинарник (нет подкоманды "disable") моделируется как НЕнулевой код
+# выхода 2: он логируется и удаление ПРОДОЛЖАЕТСЯ. ГЕНУИННЫЙ сбой ЗАПУСКА
+# (исключение Start-Process, неисполняемый файл) и ГЕНУИННЫЙ сбой остановки
+# (ненулевой код, таймаут) прерывают удаление: бинарник сохраняется.
 [CmdletBinding()]
 param(
     [string]$InstallDir = $env:TOR_SOCKS5_INSTALL_DIR,   # каталог установки (%LOCALAPPDATA%\Programs\tor-socks5)
@@ -11,7 +22,8 @@ param(
     [string]$BaseUrl = $env:TOR_SOCKS5_BASE_URL,         # базовый URL/каталог ассетов (https/http/file:// или путь); требует -Version; несовместим с -FromDir
     [string]$FromDir = $env:TOR_SOCKS5_FROM_DIR,         # офлайн-каталог с ассетами релиза; несовместим с -BaseUrl
     [string]$Proxy = '',                                 # HTTP-прокси для запроса релиза и загрузок
-    [switch]$AddToPath,                                  # добавить каталог установки в Path ТЕКУЩЕГО пользователя
+    [switch]$NoAddToPath,                                # opt-out: НЕ добавлять каталог установки в Path текущего пользователя
+    [switch]$AddToPath,                                  # (принимается для совместимости: Path и так добавляется по умолчанию)
     [switch]$Quiet,                                      # тихий режим: только ошибки
     [switch]$Help,                                       # справка
     [switch]$Uninstall                                   # удалить файлы, установленные этим установщиком (по marker-файлу)
@@ -28,6 +40,63 @@ $LicenseNames = @('LICENSE-MIT', 'LICENSE-APACHE')
 $LicenseDirName = 'tor-socks5-licenses'
 $MarkerLeaf = '.tor-socks5-installer'
 $MarkerMagic = 'tor-socks5 installer-owned'
+function ConvertTo-PsSingleQuoted([string]$Value) { return "'" + $Value.Replace("'", "''") + "'" }
+function Test-SafeForCmdQuoted([string]$Value) {
+    # спецсимволы cmd (% ! ^ & | < > " и переводы строк) ломают разбор строки
+    # set "PATH=..." — для такого каталога cmd-команда НЕ печатается вовсе
+    foreach ($ch in @('%', '!', '^', '&', '|', '<', '>', '"')) {
+        if ($Value.Contains($ch)) { return $false }
+    }
+    return $true
+}
+function Show-PathRefreshInstructions([string]$DirPath) {
+    # ТОЧНЫЕ команды для ТЕКУЩЕГО терминала: реестр меняет только НОВЫЕ терминалы
+    $lit = ConvertTo-PsSingleQuoted $DirPath
+    Info 'Запись Path обновлена в реестре (в новых терминалах сразу); для ТЕКУЩЕГО терминала выполните:'
+    Info ('  PowerShell:  $env:Path = $env:Path + ";" + ' + $lit)
+    if (Test-SafeForCmdQuoted $DirPath) {
+        Info ('  cmd:         set "PATH=%PATH%;' + $DirPath + '"')
+    }
+    else {
+        Info '  cmd:         каталог содержит спецсимволы cmd — откройте новый терминал'
+    }
+}
+function Show-PathRemovalInstructions([string]$DirPath) {
+    $lit = ConvertTo-PsSingleQuoted $DirPath
+    Info 'Запись Path удалена из реестра (в новых терминалах её уже нет); ТЕКУЩИЙ терминал мог унаследовать старый Path, выполните:'
+    Info ('  PowerShell:  $env:Path = ($env:Path -split ";" | Where-Object { $_ -ne ' + $lit + ' }) -join ";"')
+    # для cmd точной односрочной команды нет: печатаем только совет открыть новый терминал
+    Info '  cmd:         откройте новый терминал'
+}
+function Invoke-BinaryStopSafely([string]$BinaryPath) {
+    # Возвращает $true, когда удаление можно продолжать:
+    #  - бинарника нет — останавливать нечего;
+    #  - LEGACY-бинарник без подкоманды "disable": процесс стартовал и вернул
+    #    НЕнулевой код 2 — это модель отсутствующей подкоманды, процесс с таким
+    #    файлом не является запущенной службой; логируется, удаление продолжается;
+    #  - "disable --now" отработал с кодом 0.
+    # ГЕНУИННЫЙ сбой ЗАПУСКА (Start-Process выбросил исключение — неисполняемый
+    # файл и т.п.) и ГЕНУИННЫЙ сбой остановки (любой другой ненулевой код,
+    # таймаут) возвращают $false: удаление прерывается, бинарник НЕ удаляется.
+    if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) { return $true }
+    Info "Останавливаю запущенный экземпляр (если он есть): $BinaryPath disable --now"
+    $proc = $null
+    try { $proc = Start-Process -FilePath $BinaryPath -ArgumentList @('disable', '--now') -WindowStyle Hidden -PassThru }
+    catch { Info "запуск остановки невозможен — удаление прервано: $($_.Exception.Message)"; return $false }
+    try {
+        if (-not $proc.WaitForExit(300000)) {
+            Info 'остановка не завершилась за 300 c (медленная штатная остановка НЕ прерывается Kill-ом) — таймаут, удаление прервано'
+            return $false
+        }
+        $code = [int]$proc.ExitCode
+        if ($code -eq 2) { Info 'остановка вернула код 2 (legacy-бинарник без подкоманды disable) — продолжаю удаление'; return $true }
+        if ($code -ne 0) { Info "остановка вернула код $code — сервис не остановлен, удаление прервано"; return $false }
+        Info 'сервис остановлен'
+        return $true
+    }
+    catch { Info "не удалось дождаться остановки — удаление прервано: $($_.Exception.Message)"; return $false }
+    finally { try { $proc.Dispose() } catch { } }
+}
 function Fail([string]$Message) { Write-Error "Ошибка: $Message" -ErrorAction Stop }
 function Info([string]$Message) { if (-not $Quiet) { Write-Host $Message } }
 function Show-Help {
@@ -36,7 +105,7 @@ function Show-Help {
 Установка/удаление tor-socks5 (Windows x86_64, PowerShell 5.1/7)
 
 Использование: install.ps1 [-InstallDir DIR] [-Version VER] [-BaseUrl URL]
-                [-FromDir DIR] [-Proxy URL] [-AddToPath] [-Quiet]
+                [-FromDir DIR] [-Proxy URL] [-NoAddToPath] [-Quiet]
                 install.ps1 -Uninstall [-InstallDir DIR] [-Quiet]
                 install.ps1 -Help
 
@@ -48,10 +117,16 @@ function Show-Help {
   -FromDir     офлайн-каталог с ассетами релиза; версия выводится из имён
                файлов, если -Version не задан; несовместим с -BaseUrl
   -Proxy       HTTP-прокси для запроса релиза и загрузок
-  -AddToPath   добавить каталог установки в Path текущего пользователя
-               (добавленная запись фиксируется в marker-файле)
+  -NoAddToPath НЕ добавлять каталог установки в Path текущего пользователя
+               (по умолчанию каталог ДОБАВЛЯЕТСЯ; добавленная запись
+               фиксируется в marker-файле и убирается при -Uninstall)
   -Quiet       только ошибки
-  -Uninstall   удалить только файлы, записанные в marker-файле установщика
+  -Uninstall   остановить запущенный экземпляр установленным бинарником
+               ("disable --now", как в install.sh; генуинный сбой запуска
+               или остановки — ненулевой код (кроме 2 = legacy-бинарник
+               без "disable") или таймаут — ПРЕРЫВАЕТ удаление, бинарник
+               сохраняется) и удалить только файлы,
+               записанные в marker-файле установщика
   -Help        эта справка
 
 Переменные окружения: TOR_SOCKS5_VERSION, TOR_SOCKS5_INSTALL_DIR,
@@ -369,6 +444,16 @@ function Get-UserPathState {
     }
     finally { $key.Dispose() }
 }
+# Writes the raw user Path value; $Kind 'Delete' removes the value.
+function Write-UserPathValue([string]$Raw, [string]$Kind) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if (-not $key) { Fail 'не удалось открыть HKCU\Environment для записи' }
+    try {
+        if ($Kind -eq 'Delete') { $key.DeleteValue('Path', $false) }
+        else { $key.SetValue('Path', $Raw, [Microsoft.Win32.RegistryValueKind]$Kind) }
+    }
+    finally { $key.Dispose() }
+}
 function Set-UserPathEntry([string]$DirPath, [bool]$Add, [string]$OwnedSegment, [string]$OwnedKind) {
     $state = Get-UserPathState
     $kindName = if ($state.kind) { [string]$state.kind } else { 'Absent' }
@@ -389,9 +474,7 @@ function Set-UserPathEntry([string]$DirPath, [bool]$Add, [string]$OwnedSegment, 
         $newRaw = if ($state.raw) { "$($state.raw);$DirPath" } else { $DirPath }
         $kind = $state.kind
         if (-not $kind) { $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
-        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-        if (-not $key) { Fail 'не удалось открыть HKCU\Environment для записи' }
-        try { $key.SetValue('Path', $newRaw, $kind) } finally { $key.Dispose() }
+        Write-UserPathValue $newRaw ([string]$kind)
         Info 'Каталог добавлен в Path пользователя'
         return @{ Added = $true; Kind = $kindName }
     }
@@ -407,14 +490,9 @@ function Set-UserPathEntry([string]$DirPath, [bool]$Add, [string]$OwnedSegment, 
     }
     if (-not $removed) { return @{ Added = $false; Kind = $kindName } }   # нашей записи нет
     $newRaw = ($kept -join ';')
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
-    if (-not $key) { Fail 'не удалось открыть HKCU\Environment для записи' }
-    try {
-        if ($newRaw) { $key.SetValue('Path', $newRaw, $state.kind) }
-        elseif ($OwnedKind -eq 'ExpandString' -or $OwnedKind -eq 'String') { $key.SetValue('Path', '', [Microsoft.Win32.RegistryValueKind]$OwnedKind) }
-        else { $key.DeleteValue('Path', $false) }
-    }
-    finally { $key.Dispose() }
+    if ($newRaw) { Write-UserPathValue $newRaw ([string]$state.kind) }
+    elseif ($OwnedKind -eq 'ExpandString' -or $OwnedKind -eq 'String') { Write-UserPathValue '' $OwnedKind }
+    else { Write-UserPathValue '' 'Delete' }
     return @{ Added = $true; Kind = $kindName }
 }
 $script:InstallMutex = $null
@@ -564,7 +642,7 @@ function Main {
             }
             $priorPathAdded = ''; $priorPathKind = ''
             if ($existingMarker) { $priorPathAdded = [string]$existingMarker.pathAdded; $priorPathKind = [string]$existingMarker.pathKind }
-            if ($AddToPath) { $pathAddResult = Set-UserPathEntry $destDir $true '' }
+            if (-not $NoAddToPath) { $pathAddResult = Set-UserPathEntry $destDir $true '' }
             $markerPathAdded = if ($pathAddResult.Added) { $destDir } else { $priorPathAdded }
             $markerPathKind = if ($pathAddResult.Added) { [string]$pathAddResult.Kind } else { $priorPathKind }
             $markerLicenses = @($licenseInZip)
@@ -624,8 +702,10 @@ function Main {
         Info "Установлено: $destPath (релиз $script:Tag)"
         foreach ($licenseName in $licenseInstalled) { Info "Лицензия: $(Join-Path $licensesDir $licenseName)" }
         Info "Маркер владения установщика: $markerPath"
-        Info "Запуск: $destPath"
-        if (-not $AddToPath) { Info 'Если каталог не в PATH — запускайте по полному пути (или переустановите с -AddToPath).' }
+        Info ('Запуск: & ' + (ConvertTo-PsSingleQuoted $destPath))
+        if ($pathAddResult.Added) { Show-PathRefreshInstructions $destDir }
+        elseif (-not $NoAddToPath) { Info 'Каталог уже был в Path пользователя.' }
+        else { Info 'Если каталог не в PATH — запускайте по полному пути.' }
     }
     finally {
         if ($mutexHeld) { Exit-InstallMutex }
@@ -654,22 +734,27 @@ function Invoke-Uninstall([string]$DestDir) {
     Enter-InstallMutex $DestDir
     try {
         if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) {
-            if (Test-Path -LiteralPath $destPath) { Fail "найден бинарник без marker-файла установщика — он не помечен как установленный этим установщиком, удаление отклонено: $destPath" }
+            if (Test-Path -LiteralPath $destPath) { Fail ('найден бинарник без marker-файла установщика — он не помечен как установленный этим установщиком, удаление отклонено: & ' + (ConvertTo-PsSingleQuoted $destPath)) }
             Fail 'нечего удалять: marker-файл установщика не найден'
         }
         $marker = Read-MarkerFile $markerPath
-        if ($marker.pathAdded) {
-            try { Set-UserPathEntry $DestDir $false $marker.pathAdded $marker.pathKind | Out-Null }
-            catch { Fail "не удалось убрать каталог из Path пользователя, удаление прервано: $($_.Exception.Message)" }
-        }
+        if (-not (Invoke-BinaryStopSafely $destPath)) { Fail ('не удалось остановить экземпляр (& ' + (ConvertTo-PsSingleQuoted $destPath) + ' disable --now) — бинарник НЕ удалён; остановите его вручную (& ' + (ConvertTo-PsSingleQuoted $destPath) + ' disable --now) и повторите -Uninstall') }
         if (Test-ReparseDirectory $licensesDir) { Fail "каталог лицензий является reparse point — отказ работать с ним: $licensesDir" }
         $exeBack = $null
+        $pathRemoved = $false
+        $pathBefore = $null
         if (Test-Path -LiteralPath $destPath -PathType Leaf) {
             $exeBack = New-UniqueSiblingPath $DestDir "$BinName.old"
             try { [System.IO.File]::Move($destPath, $exeBack) }
             catch { Fail "не удалось переименовать работающий бинарник: $($_.Exception.Message)" }
         }
         try {
+            # запись Path убирается ТОЛЬКО после успешной остановки и переноса
+            # бинарника — до этого любой сбой её не затрагивает
+            if ($marker.pathAdded) {
+                try { $pathBefore = Get-UserPathState; $pathRemovalResult = Set-UserPathEntry $DestDir $false $marker.pathAdded $marker.pathKind; $pathRemoved = [bool]$pathRemovalResult.Added }
+                catch { Fail "не удалось убрать каталог из Path пользователя, удаление прервано: $($_.Exception.Message)" }
+            }
             foreach ($licenseName in $marker.licenses) {
                 $final = Join-Path $licensesDir $licenseName
                 if (Test-Path -LiteralPath $final -PathType Leaf) { [System.IO.File]::Delete($final) }
@@ -684,11 +769,19 @@ function Invoke-Uninstall([string]$DestDir) {
             if ($exeBack -and (Test-Path -LiteralPath $exeBack) -and -not (Test-Path -LiteralPath $destPath)) {
                 try { [System.IO.File]::Move($exeBack, $destPath) } catch { }
             }
+            if ($pathRemoved) {
+                # the previous raw value, so that the entry keeps its position
+                try { Write-UserPathValue $pathBefore.raw ([string]$pathBefore.kind) }
+                catch { Info "Не удалось восстановить Path пользователя: $($_.Exception.Message)" }
+            }
             Fail "удаление не завершено: $($_.Exception.Message)"
         }
         if ($exeBack) { Invoke-OldBackupCleanup $DestDir }
         Info "Удалено: установка в $DestDir (бинарник, лицензии, marker-файл)"
-        if ($marker.pathAdded) { Info 'Запись каталога в Path пользователя убрана (согласно marker-файлу).' }
+        if ($marker.pathAdded) {
+            Info 'Запись каталога в Path пользователя убрана (согласно marker-файлу).'
+            Show-PathRemovalInstructions $DestDir
+        }
     }
     finally { Exit-InstallMutex }
 }

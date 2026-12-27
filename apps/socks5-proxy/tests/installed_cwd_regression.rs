@@ -29,7 +29,8 @@
 //!   old-layout конфиг из CWD никогда бы не мигрировался.
 //! - `default_config_missing_in_cwd_is_an_error_not_exe_dir_fallback`:
 //!   при exe-dir fallback возникла бы ошибка парсинга приманки вместо
-//!   ожидаемой ошибки «not found».
+//!   ожидаемой ошибки «not found» (per-user default тоже не существует:
+//!   миграция не создаёт шаблоны, поэтому ошибка остаётся «not found»).
 //! - `cli_flag_overrides_cwd` / `env_var_overrides_cwd`: при победе CWD
 //!   миграция тронула бы конфиг в CWD, и утверждение, что мигрирован именно
 //!   override-цель (а файл CWD не тронут), падает.
@@ -86,6 +87,11 @@ struct Case {
     bin_dir: PathBuf,
     /// Каталог запуска: <root>/node — CWD каждого потомка.
     node_dir: PathBuf,
+    /// Кошелёк per-user конфига: потомкам подставляется в
+    /// XDG_CONFIG_HOME/HOME/APPDATA, чтобы per-user default
+    /// (`<дом>/tor-socks5/tor-socks5.ktav`) жил внутри кейса, а не в
+    /// реальном домашнем каталоге CI-раннера.
+    user_cfg_home: PathBuf,
     /// Путь к запускаемой копии бинарника.
     installed_binary: PathBuf,
 }
@@ -116,6 +122,7 @@ impl Case {
         let case = Self {
             bin_dir: root.join("bin"),
             node_dir: root.join("node"),
+            user_cfg_home: root.join("userhome"),
             installed_binary: root.join("bin").join(installed_binary_name()),
             root,
         };
@@ -124,6 +131,8 @@ impl Case {
             .unwrap_or_else(|e| panic!("создание bin-каталога в {:?}: {e}", case.root));
         fs::create_dir(&case.node_dir)
             .unwrap_or_else(|e| panic!("создание node-каталога в {:?}: {e}", case.root));
+        fs::create_dir(&case.user_cfg_home)
+            .unwrap_or_else(|e| panic!("создание userhome в {:?}: {e}", case.root));
 
         fs::copy(env!("CARGO_BIN_EXE_socks5-proxy"), &case.installed_binary)
             .unwrap_or_else(|e| panic!("копирование бинарника в {:?}: {e}", case.installed_binary));
@@ -134,13 +143,25 @@ impl Case {
 
     /// Команда потомка: запускается именно установленная копия, CWD — каталог
     /// узла, `TOR_SOCKS5_CONFIG` убран, чтобы кейс начинался с известного env
-    /// независимо от CI-раннера.
+    /// независимо от CI-раннера. Переменные per-user конфиг-дома заперты в
+    /// каталоге кейса: per-user default не может утечь в реальный домашний
+    /// каталог CI-раннера (ни чтением, ни созданием шаблона).
     fn command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.installed_binary);
         cmd.args(args)
             .current_dir(&self.node_dir)
-            .env_remove("TOR_SOCKS5_CONFIG");
+            .env_remove("TOR_SOCKS5_CONFIG")
+            .env("XDG_CONFIG_HOME", &self.user_cfg_home)
+            .env("HOME", &self.user_cfg_home)
+            .env("APPDATA", &self.user_cfg_home);
         cmd
+    }
+
+    /// Per-user default внутри кейса: `<userhome>/tor-socks5/tor-socks5.ktav`.
+    fn per_user_default(&self) -> PathBuf {
+        self.user_cfg_home
+            .join("tor-socks5")
+            .join("tor-socks5.ktav")
     }
 }
 
@@ -365,5 +386,73 @@ fn cli_flag_beats_env_var() {
     assert_absent(
         &case.node_dir.join("from-env.ktav.bak-1"),
         "бэкап env-конфига",
+    );
+}
+
+#[test]
+#[cfg(not(target_os = "android"))]
+fn per_user_default_is_created_on_first_use() {
+    let case = Case::new("per-user-first-use");
+    // CWD пуст: load_with_override(None) должен инициализировать шаблон
+    // per-user default'а, а не в CWD. `mcp-jack init` — несетевая подкоманда,
+    // грузящая конфиг именно по этой цепочке.
+    let _ = assert_ok_output(&run_bounded(&mut case.command(&["mcp-jack", "init"])));
+    let per_user = case.per_user_default();
+    assert!(
+        per_user.exists(),
+        "per-user default template не создан: {per_user:?}"
+    );
+    // Шаблон валиден: рядом появился sibling bridges-файл, CWD не тронут.
+    assert!(
+        case.user_cfg_home
+            .join("tor-socks5")
+            .join("tor-socks5.bridges.ktav")
+            .exists(),
+        "bridges-sibling per-user default'а не создан"
+    );
+    assert_absent(&case.node_dir.join("tor-socks5.ktav"), "файл в CWD");
+}
+
+#[test]
+fn migrate_falls_back_to_per_user_default_when_cwd_missing() {
+    let case = Case::new("per-user-fallback");
+    // CWD пуст, per-user default существует со старым layout: миграция
+    // обязана взять именно его.
+    fs::create_dir_all(case.user_cfg_home.join("tor-socks5")).unwrap();
+    fs::write(case.per_user_default(), OLD_LAYOUT_CONFIG).unwrap();
+
+    let stdout = assert_ok_output(&run_bounded(&mut case.command(&["config", "migrate"])));
+    assert!(
+        stdout.contains(&case.per_user_default().display().to_string()),
+        "мигрирован не per-user default: {stdout}"
+    );
+    // Файловые следы: бэкап у per-user файла есть, в CWD ничего не появилось.
+    assert!(case
+        .user_cfg_home
+        .join("tor-socks5")
+        .join("tor-socks5.ktav.bak-1")
+        .exists());
+    assert_absent(&case.node_dir.join("tor-socks5.ktav"), "файл в CWD");
+}
+
+#[test]
+fn existing_cwd_config_beats_per_user_default() {
+    let case = Case::new("per-user-vs-cwd");
+    // Оба кандидата существуют: CWD обязан победить per-user default.
+    fs::create_dir_all(case.user_cfg_home.join("tor-socks5")).unwrap();
+    fs::write(case.per_user_default(), OLD_LAYOUT_CONFIG).unwrap();
+    fs::write(case.node_dir.join("tor-socks5.ktav"), OLD_LAYOUT_CONFIG).unwrap();
+
+    let stdout = assert_ok_output(&run_bounded(&mut case.command(&["config", "migrate"])));
+    assert!(
+        stdout.contains("tor-socks5.ktav"),
+        "разрешён не CWD-конфиг: {stdout}"
+    );
+    // Файловые следы: миграция легла в CWD, per-user файл байт-в-байт нетронут.
+    assert!(case.node_dir.join("tor-socks5.ktav.bak-1").exists());
+    assert_eq!(
+        read_ok(&case.per_user_default()),
+        OLD_LAYOUT_CONFIG.as_bytes(),
+        "per-user default не должен был трогаться при существующем CWD-конфиге"
     );
 }

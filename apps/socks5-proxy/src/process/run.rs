@@ -12,6 +12,8 @@ use tracing_appender::non_blocking::WorkerGuard;
 
 use tor_socks5::install_crypto_provider;
 use tor_socks5::runtime::bind_child_processes_to_self;
+#[cfg(not(target_os = "android"))]
+use tor_socks5_server::ServerStatus;
 
 use super::logging::init_tracing;
 use crate::config::{Config, Loaded};
@@ -69,6 +71,107 @@ fn sanitize_line(text: &str) -> String {
 
 const BOOTSTRAP_CONTEXT: &str = "failed to bootstrap Tor";
 const FALLBACK_CAUSE: &str = "initialization failed";
+
+/// Integration-provided graceful shutdown for the lifecycle command
+/// listener (desktop only): cancel the server's cancellation token, then
+/// return only after the server run loop has actually finished its cleanup
+/// (the watch flips once `retry` has returned below).
+#[cfg(not(target_os = "android"))]
+struct LifecycleStop {
+    token: tokio_util::sync::CancellationToken,
+    done: tokio::sync::watch::Receiver<bool>,
+    /// Set the moment a real STOP/RESTART enters `graceful_stop`. The
+    /// owner's teardown reads it to tell a genuine controller command
+    /// (whose ack and replacement spawn must still complete) apart from
+    /// the server finishing on its own (Ctrl-C, startup failure).
+    stop_requested: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(not(target_os = "android"))]
+impl crate::lifecycle::OwnerHooks for LifecycleStop {
+    fn graceful_stop(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        let token = self.token.clone();
+        let mut done = self.done.clone();
+        self.stop_requested
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            token.cancel();
+            // The stop/restart reply (and the controller's wait-for-exit
+            // guarantee) hangs off this: resolve only after cleanup finished.
+            let _ = done.changed().await;
+        })
+    }
+}
+
+/// Cap on how long teardown waits for a real STOP/RESTART listener to
+/// deliver its reply and report its outcome after the done watch flips.
+/// Everything the listener still does at that point (reply write,
+/// replacement spawn) is bounded by `ipc::STEP_TIMEOUT` plus spawn time;
+/// this is a belt-and-braces ceiling well above both.
+#[cfg(not(target_os = "android"))]
+const LISTENER_ACK_DRAIN: Duration = Duration::from_secs(30);
+
+/// Joins the lifecycle command listener at teardown. A real STOP/RESTART
+/// (flagged via [`LifecycleStop::stop_requested`] before it cancels the
+/// token, so teardown always observes it after `retry` returned) gets a
+/// bounded drain so its ack is written and its outcome is reported;
+/// anything else — Ctrl-C/SIGTERM, a startup failure, natural exit — has
+/// no client to answer, and awaiting the listener unconditionally would
+/// hang the process forever (the listener only exits on a command).
+#[cfg(not(target_os = "android"))]
+async fn join_command_listener(
+    listener: Option<tokio::task::JoinHandle<crate::lifecycle::Outcome>>,
+    stop_requested: &std::sync::atomic::AtomicBool,
+) -> Option<crate::lifecycle::Outcome> {
+    let mut handle = std::pin::pin!(listener?);
+    let real_command = stop_requested.load(std::sync::atomic::Ordering::SeqCst);
+    let outcome = if real_command {
+        match tokio::time::timeout(LISTENER_ACK_DRAIN, handle.as_mut()).await {
+            Ok(joined) => joined.ok(),
+            Err(_elapsed) => {
+                // The ack may already have been written (writes precede
+                // the listener's return); do not let a wedged peer hold
+                // the process exit hostage.
+                tracing::warn!("lifecycle listener did not finish in time; cancelled");
+                handle.abort();
+                let _ = handle.as_mut().await;
+                None
+            }
+        }
+    } else {
+        // No real STOP/RESTART ever arrived: cancel and join instead of
+        // blocking the exit on a listener that waits for a client.
+        handle.abort();
+        let _ = handle.as_mut().await;
+        None
+    };
+    match &outcome {
+        Some(crate::lifecycle::Outcome::RestartRequested) => {
+            tracing::info!("restart: detached replacement spawned; exiting");
+        }
+        Some(outcome) => tracing::debug!(?outcome, "lifecycle listener finished"),
+        None => {}
+    }
+    outcome
+}
+
+/// Aborts the per-attempt readiness watcher on drop, so a watcher spawned
+/// for an attempt that never reaches `Running` (or for the final attempt
+/// before shutdown) never outlives the attempt as a detached task holding
+/// the owner session alive.
+#[cfg(not(target_os = "android"))]
+struct ReadinessWatcherGuard(Option<tokio::task::JoinHandle<()>>);
+
+#[cfg(not(target_os = "android"))]
+impl Drop for ReadinessWatcherGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
 
 /// Fixed allowlist of SDK startup-cause messages safe to echo verbatim;
 /// everything else in the chain collapses to `FALLBACK_CAUSE` so config,
@@ -216,12 +319,23 @@ pub(crate) async fn run_server_process(
     upstream_user: Option<String>,
     upstream_pass: Option<String>,
     no_upstream: bool,
+    // `true` when an OS service manager owns this process's lifecycle
+    // (SCM/systemd): no lifecycle ownership session, launch spec or command
+    // listener is set up, since stop/restart is driven by the manager.
+    managed: bool,
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     // The server requires a config path (D-H1): sibling files (users
     // registry, bridge store, DNS cache) resolve from it. With built-in
     // defaults, pin the CLI's conventional config file in the current
     // directory so nothing lands in unexpected places.
+    //
+    // This load happens *before* ownership acquisition, freshly, in the
+    // foreground: a broken config must fail the process without ever
+    // taking (or waiting up to the replacement timeout for) the owner
+    // lock — otherwise a bad config would evict a live owner from the
+    // lock, hold it briefly and then die, and `start` would report a
+    // child that grabbed the lock only to exit early.
     let (config_path, config) = match Config::load_with_override(config_override.as_deref())
         .context("loading proxy configuration")?
     {
@@ -231,6 +345,93 @@ pub(crate) async fn run_server_process(
             config,
         ),
     };
+
+    // ---- lifecycle ownership (desktop only) ------------------------------
+    // A restart replacement must take over the previous owner's lock before
+    // anything binds; a fresh start becomes the single owner for this config
+    // or refuses when another live instance already holds the lock. The
+    // session lives behind an `Arc` so the command listener and the
+    // readiness publisher can share it; the lock releases when the process
+    // exits and the last handle drops.
+    #[cfg(not(target_os = "android"))]
+    let (owner_session, cancel_token, listener, stop_tx, hooks) = {
+        let session = if managed {
+            // Service-managed: the manager drives stop/restart; never take
+            // the owner lock or serve lifecycle commands.
+            None
+        } else if std::env::var_os(crate::lifecycle::REPLACE_ENV_VAR).is_some_and(|v| !v.is_empty())
+        {
+            let cfg = config_override.clone();
+            Some(
+                tokio::task::spawn_blocking(move || {
+                    crate::lifecycle::replacement_acquire(cfg.as_deref())
+                })
+                .await
+                .context("replacement ownership wait")??,
+            )
+        } else {
+            Some(crate::lifecycle::OwnerSession::acquire(
+                config_override.as_deref(),
+            )?)
+        };
+        let session = session.map(std::sync::Arc::new);
+        // Exit guarantee: the OS owner lock releases only when the process
+        // exits and the session's last handle drops. An early drop (after
+        // `run_server_process` returns but before the process actually
+        // exits) would let another instance grab the lock while this
+        // process is still alive. Pin a clone for the *full process
+        // lifetime* via a static `OnceLock`: set exactly once (never
+        // reused, never touched by tests, which never construct owners)
+        // and never read elsewhere — it exists purely to keep the lock
+        // handle alive until the process exits.
+        if let Some(session) = &session {
+            static PROCESS_OWNER: std::sync::OnceLock<
+                std::sync::Arc<crate::lifecycle::OwnerSession>,
+            > = std::sync::OnceLock::new();
+            let _ = PROCESS_OWNER.set(std::sync::Arc::clone(session));
+        }
+        let token = tokio_util::sync::CancellationToken::new();
+        // The launch spec is only needed to serve lifecycle commands; a
+        // managed process has no session and must not consult the spec (its
+        // failure would abort an otherwise valid service run).
+        let spec = if session.is_some() {
+            Some(crate::lifecycle::current_launch_spec()?)
+        } else {
+            None
+        };
+        let (stop_tx, done_rx) = tokio::sync::watch::channel(false);
+        let hooks = std::sync::Arc::new(LifecycleStop {
+            token: token.clone(),
+            done: done_rx,
+            stop_requested: std::sync::atomic::AtomicBool::new(false),
+        });
+        let listener = match (&session, spec) {
+            (Some(session), Some(spec)) => Some(crate::lifecycle::serve_commands(
+                session.clone(),
+                spec,
+                hooks.clone(),
+            )?),
+            // No session (managed process) means no listener; the spec is
+            // likewise absent, so the pairing is always consistent.
+            _ => None,
+        };
+        (session, token, listener, stop_tx, hooks)
+    };
+
+    // The server stops on a signal, a lifecycle STOP/RESTART, or natural
+    // termination — whichever resolves first.
+    #[cfg(not(target_os = "android"))]
+    let shutdown = {
+        let token = cancel_token.clone();
+        async move {
+            tokio::select! {
+                biased;
+                () = shutdown => {}
+                () = token.cancelled() => {}
+            }
+        }
+    };
+
     let process = init_server_process(&config);
     #[cfg(not(target_os = "android"))]
     let launch = crate::mcp_jack::LaunchOverrides::new(
@@ -241,6 +442,12 @@ pub(crate) async fn run_server_process(
     );
 
     let result = retry(shutdown, async |stop: Pin<&mut dyn Future<Output = ()>>| {
+        // The readiness watcher for this attempt is aborted on scope exit
+        // (including the mcp-jack early return), so a never-`Running` attempt
+        // never leaves a detached task holding the owner session alive.
+        #[cfg(not(target_os = "android"))]
+        let mut readiness_watcher = ReadinessWatcherGuard(None);
+
         let builder = Server::builder(config.clone())
             .config_path(config_path.clone())
             .observation_sink(process.obs_sink.clone())
@@ -254,6 +461,35 @@ pub(crate) async fn run_server_process(
             // callers default to requiring DNS bind readiness.
             .dns_startup_policy(DnsStartupPolicy::Background)
             .require_auth_for_non_loopback(true);
+
+        #[cfg(not(target_os = "android"))]
+        let builder = builder.cancellation_token(cancel_token.clone());
+
+        // SDK readiness hook: publish the lifecycle readiness record once the
+        // SDK reports `Running` with the actually bound listener addresses.
+        // One publisher per process (first `Running` wins) across retries.
+        #[cfg(not(target_os = "android"))]
+        if let Some(session) = &owner_session {
+            static PUBLISHED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let mut status_rx = builder.subscribe();
+            let session = session.clone();
+            readiness_watcher.0 = Some(tokio::spawn(async move {
+                while status_rx.changed().await.is_ok() {
+                    if let ServerStatus::Running { listen_addrs } =
+                        status_rx.borrow_and_update().clone()
+                    {
+                        if !PUBLISHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            if let Some(addr) = listen_addrs.first() {
+                                let _ =
+                                    crate::lifecycle::publish_running(&session, &addr.to_string());
+                            }
+                        }
+                        return;
+                    }
+                }
+            }));
+        }
 
         #[cfg(not(target_os = "android"))]
         if config.mcp_jack.enabled {
@@ -288,6 +524,18 @@ pub(crate) async fn run_server_process(
         builder.run_until(stop).await
     })
     .await;
+
+    // Lifecycle teardown (desktop only): release the graceful-stop hook —
+    // the STOP/RESTART reply waits on it — then cancel/join the command
+    // listener, distinguishing a real STOP/RESTART (whose ack and outcome
+    // must still complete) from the server finishing on its own. The owner
+    // lock releases when this process exits and the session's last handle
+    // drops.
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = stop_tx.send(true);
+        let _ = join_command_listener(listener, &hooks.stop_requested).await;
+    }
 
     // Log the final error while the log guard is still alive, so the failure
     // is flushed instead of lost when the guard drops on return.
@@ -345,6 +593,43 @@ mod tests {
             finish_mcp_jack_attempt(Err(bind_err("busy")), None),
             Err(ServerError::Bind(_))
         ));
+    }
+
+    // Teardown must cancel (not wait forever on) a listener that no real
+    // STOP/RESTART ever reached: without this the process would hang after
+    // Ctrl-C, since the listener only exits on a command.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn teardown_cancels_listener_without_a_real_command() {
+        let handle =
+            tokio::spawn(async { std::future::pending::<crate::lifecycle::Outcome>().await });
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let outcome = join_command_listener(Some(handle), &flag).await;
+        assert_eq!(outcome, None);
+    }
+
+    // A managed (service-owned) process never sets up a command listener, so
+    // teardown must treat a `None` handle as an immediate no-op: regression
+    // guard that the managed path skips the listener without hanging or
+    // touching lifecycle IPC.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn managed_process_teardown_skips_absent_listener() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let outcome = join_command_listener(None, &flag).await;
+        assert_eq!(outcome, None);
+        assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // A real STOP (flag set by graceful_stop) must be joined and its
+    // outcome reported, so the controller's ack survives teardown.
+    #[cfg(not(target_os = "android"))]
+    #[tokio::test]
+    async fn teardown_joins_a_real_stop_and_reports_its_outcome() {
+        let handle = tokio::spawn(async { crate::lifecycle::Outcome::Stopped });
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        let outcome = join_command_listener(Some(handle), &flag).await;
+        assert_eq!(outcome, Some(crate::lifecycle::Outcome::Stopped));
     }
 
     // Paused-time tests: `#[tokio::test(start_paused = true)]` auto-advances

@@ -25,6 +25,16 @@ import fixtures as fx
 
 SH = shutil.which("sh")
 
+# Неисполняемый marker (fx.MARKER) на uninstall НЕ годится: install.sh делает
+# бинарник +x и вызывает 'disable --now' — сбой запуска прерывает удаление
+# ДО любых изменений (по дизайну). Тесты uninstall-успеха используют
+# stop-мок (журналирует argv в TORSOCKS5_STOP_LOG, завершается 0).
+STOP_MOCK_OK = (
+    b"#!/bin/sh\n"
+    b"printf '%s\\n' \"$@\" >> \"$TORSOCKS5_STOP_LOG\"\n"
+    b"exit 0\n"
+)
+
 class ShInstallTests(unittest.TestCase):
     """install.sh: POSIX sh, ubuntu-latest и macos-latest."""
     def setUp(self):
@@ -923,8 +933,13 @@ class ShInstallTests(unittest.TestCase):
         self.assertEqual(os.listdir(dest), [])
         self.assert_no_curl(ctx)
     def test_uninstall_removes_binary_and_owned_licenses_keeps_user_files(self):
-        ctx, _, _ = self.source_ctx(flat=True)
+        members = [fx.tar_member("tor-socks5", STOP_MOCK_OK),
+                   fx.tar_member("LICENSE-MIT", self.MIT_TEXT, mode=0o644),
+                   fx.tar_member("LICENSE-APACHE", self.APACHE_TEXT, mode=0o644)]
+        ctx, _, _ = self.source_ctx(members=members)
         dest = os.path.join(ctx["home"], ".local", "bin")
+        stop_log = ctx["env"]["TORSOCKS5_STOP_LOG"] = os.path.join(
+            os.path.dirname(ctx["log"]), "stop-log")
         p = self.install(ctx, "--install-dir", dest)
         self.assertEqual(p.returncode, 0, p.stderr)
         conf = os.path.join(dest, "tor-socks5.conf")
