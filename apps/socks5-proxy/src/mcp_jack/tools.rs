@@ -46,7 +46,7 @@ enum Tool {
     BridgeRemove,
     ConfigSet,
     DnsOverridesSet,
-    McpSettingsSet,
+    McpJackSettingsSet,
     BridgeSettingsSet,
 }
 
@@ -72,7 +72,7 @@ const TOOLS: &[Tool] = &[
     Tool::BridgeRemove,
     Tool::ConfigSet,
     Tool::DnsOverridesSet,
-    Tool::McpSettingsSet,
+    Tool::McpJackSettingsSet,
     Tool::BridgeSettingsSet,
 ];
 
@@ -100,7 +100,7 @@ impl Tool {
             Self::BridgeRemove => "bridge_remove",
             Self::ConfigSet => "config_set",
             Self::DnsOverridesSet => "dns_overrides_set",
-            Self::McpSettingsSet => "mcp_settings_set",
+            Self::McpJackSettingsSet => "mcp_jack_settings_set",
             Self::BridgeSettingsSet => "bridge_settings_set",
         }
     }
@@ -127,7 +127,7 @@ impl Tool {
             Self::BridgeRemove => BridgeRemove,
             Self::ConfigSet => ConfigSet,
             Self::DnsOverridesSet => DnsOverridesSet,
-            Self::McpSettingsSet => McpSettingsSet,
+            Self::McpJackSettingsSet => McpJackSettingsSet,
             Self::BridgeSettingsSet => BridgeSettingsSet,
             _ => return None,
         })
@@ -155,7 +155,7 @@ impl Tool {
             Self::BridgeRemove => "Remove a configured bridge by its opaque id.",
             Self::ConfigSet => "Set a proxy configuration key.",
             Self::DnsOverridesSet => "Replace the DNS overrides.",
-            Self::McpSettingsSet => "Disable the MCP management endpoint; accepts only enabled=false.",
+            Self::McpJackSettingsSet => "Disable the mcp-jack management endpoint; accepts only enabled=false.",
             Self::BridgeSettingsSet => "Set a bridge pool setting by allowlisted bridges.* key.",
         };
         let required: &[&str] = match self {
@@ -170,7 +170,7 @@ impl Tool {
             Self::BridgeRemove => &["id"],
             Self::ConfigSet => &["key", "value"],
             Self::DnsOverridesSet => &["overrides"],
-            Self::McpSettingsSet => &["enabled"],
+            Self::McpJackSettingsSet => &["enabled"],
             Self::BridgeSettingsSet => &["key", "value"],
             _ => &[],
         };
@@ -200,7 +200,7 @@ impl Tool {
             Self::BridgeRemove => json!({"id":{"type":"string"}}),
             Self::ConfigSet => json!({"key":{"type":"string"},"value":{}}),
             Self::DnsOverridesSet => json!({"overrides":{"type":"array"}}),
-            Self::McpSettingsSet => json!({"enabled":{"enum":[false]}}),
+            Self::McpJackSettingsSet => json!({"enabled":{"enum":[false]}}),
             Self::BridgeSettingsSet => json!({"key":{"type":"string"},"value":{}}),
             Self::LogTail | Self::LogSearch => {
                 return json!({"name":self.name(),"description":description,"inputSchema":logs::schema(matches!(self, Self::LogTail))})
@@ -316,7 +316,7 @@ impl Tools {
         static MANAGE: Semaphore = Semaphore::const_new(1);
         let permit = MANAGE.try_acquire().map_err(|_| "Management worker busy")?;
         let path = self.config_path.clone();
-        let active_mcp = self.cfg.mcp.listen;
+        let active_mcp_jack = self.cfg.mcp_jack.listen;
         let audit = Arc::clone(&self.audit);
         let actor = identity.kid().to_owned();
         let launch = self.launch.clone();
@@ -332,7 +332,7 @@ impl Tools {
                     .record(&actor, tool.name(), "intent", "pending")
                     .map_err(|_| "Audit unavailable; configuration was not changed")?;
             }
-            let result = manage::run(&path, &startup, action, args, active_mcp, &launch);
+            let result = manage::run(&path, &startup, action, args, active_mcp_jack, &launch);
             if mutation {
                 audit
                     .record(

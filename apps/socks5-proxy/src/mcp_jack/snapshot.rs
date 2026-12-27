@@ -82,10 +82,10 @@ pub(super) fn config(cfg: &Config) -> Value {
     json!({
         "snapshot": "startup_config",
         "listener_count": cfg.listen.len(),
-        "mcp": {
-            "enabled": cfg.mcp.enabled,
-            "listen": cfg.mcp.listen,
-            "encryption": cfg.mcp.encryption,
+        "mcp-jack": {
+            "enabled": cfg.mcp_jack.enabled,
+            "listen": cfg.mcp_jack.listen,
+            "encryption": cfg.mcp_jack.encryption,
         },
         "auth_enabled": cfg.auth.enabled,
         "block_onion": cfg.security.block_onion,
@@ -141,11 +141,11 @@ mod tests {
             listen: vec![format!("{secret}.invalid:1080")],
             ..Config::default()
         };
-        cfg.mcp.enabled = true;
-        cfg.mcp.listen = "[::1]:8123".parse().unwrap();
-        cfg.mcp.encryption = true;
-        cfg.mcp.directory = secret.into();
-        cfg.mcp.audience = secret.into();
+        cfg.mcp_jack.enabled = true;
+        cfg.mcp_jack.listen = "[::1]:8123".parse().unwrap();
+        cfg.mcp_jack.encryption = true;
+        cfg.mcp_jack.directory = secret.into();
+        cfg.mcp_jack.audience = secret.into();
         cfg.auth.users_file = format!("$argon2id${secret}");
         cfg.upstream.address = format!("{secret}.invalid:1080");
         cfg.upstream.username = secret.into();
@@ -182,7 +182,7 @@ mod tests {
         let value = config(&a);
         assert_eq!(value, config(&b));
         assert_eq!(
-            value["mcp"],
+            value["mcp-jack"],
             json!({"enabled":true,"listen":"[::1]:8123","encryption":true})
         );
         let public = status(&a, &ServerStatus::Starting, None);

@@ -1,4 +1,4 @@
-//! MCP bridge-list backend. Never returns the configured bridge strings: bridge
+//! mcp-jack bridge-list backend. Never returns the configured bridge strings: bridge
 //! parameters can contain transport credentials and certificates.
 use std::hash::BuildHasher;
 use std::path::Path;

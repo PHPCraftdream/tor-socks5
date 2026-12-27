@@ -86,7 +86,7 @@ Limitations to be aware of:
 
 - Rotation is **not** coordinated across processes: point only one proxy process at a given
   `log.file` (two processes would interleave and race during renames).
-- A concurrent reader (a `tail -f`, or the MCP `log_tail`/`log_search` tools holding the file) can
+- A concurrent reader (a `tail -f`, or the mcp-jack `log_tail`/`log_search` tools holding the file) can
   make a rename fail on some platforms; the rotation is retried on every subsequent record and
   recovers automatically once the handle is released.
 - While a rotation fails, new records are **dropped** (with a one-time-per-failure-streak message

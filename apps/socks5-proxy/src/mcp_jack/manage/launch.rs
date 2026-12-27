@@ -9,7 +9,7 @@ pub(crate) struct LaunchOverrides {
 /// Resolve the users-registry path exactly as server startup does (SDK
 /// `phase_validate`): the configured `auth.users_file` anchored at the main
 /// config when set, else the sibling `<stem>.users.ktav` default. Shared so
-/// MCP CRUD and prospective checks target the same file.
+/// mcp-jack CRUD and prospective checks target the same file.
 pub(super) fn startup_users_path(
     config_path: &std::path::Path,
     cfg: &crate::config::Config,

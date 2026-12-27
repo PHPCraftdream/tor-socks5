@@ -1,4 +1,4 @@
-//! MCP settings backend. Only narrow startup settings are writable.
+//! mcp-jack settings backend. Only narrow startup settings are writable.
 use super::Action;
 use crate::config::{Config, DnsOverrideConfig, DnsOverrideKind};
 use serde_json::{json, Value};
@@ -24,16 +24,16 @@ pub(super) fn run(path: &Path, action: Action, args: Value) -> Result<Value, &'s
             validate_overrides(value)?;
             ("dns_server.overrides", value.clone())
         }
-        Action::McpSettingsSet => {
+        Action::McpJackSettingsSet => {
             exact(o, &["enabled"])?;
             let enabled = o
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .ok_or("enabled must be boolean")?;
             if enabled {
-                return Err("MCP enable requires local config edit and restart");
+                return Err("mcp-jack enable requires local config edit and restart");
             }
-            ("mcp.enabled", Value::Bool(false))
+            ("mcp-jack.enabled", Value::Bool(false))
         }
         _ => return Err("Unsupported settings action"),
     };
@@ -207,7 +207,7 @@ mod tests {
         assert!(validate_setting("log.default", &json!("info")).is_ok());
         assert!(validate_setting("log.default", &json!("debug")).is_err());
         assert!(validate_setting("log.default", &json!("off")).is_err());
-        assert!(validate_setting("mcp.listen", &json!("0.0.0.0:1")).is_err());
+        assert!(validate_setting("mcp-jack.listen", &json!("0.0.0.0:1")).is_err());
         assert!(validate_setting("tor.circuit_hops", &json!(2)).is_ok());
         assert!(validate_setting("tor.circuit_hops", &json!(3)).is_ok());
         assert!(validate_setting("tor.circuit_hops", &json!(4)).is_err());
@@ -274,7 +274,7 @@ mod tests {
         let path = dir.path().join("config.ktav");
         std::fs::write(
             &path,
-            "listen: 127.0.0.1:1080\nconn_health.interval_secs: 60\ndns_server.overrides: []\nmcp.enabled: true\n",
+            "listen: 127.0.0.1:1080\nconn_health.interval_secs: 60\ndns_server.overrides: []\nmcp-jack.enabled: true\n",
         )
         .expect("seed config");
         run(
@@ -289,7 +289,7 @@ mod tests {
             json!({"overrides":[{"patterns":["*.example.org"],"resolver":"system","server":""}]}),
         )
         .expect("overrides write");
-        run(&path, Action::McpSettingsSet, json!({"enabled":false})).expect("mcp write");
+        run(&path, Action::McpJackSettingsSet, json!({"enabled":false})).expect("mcp_jack write");
         let cfg = Config::load_with_override(Some(&path))
             .expect("typed re-read")
             .into_config();
@@ -303,7 +303,7 @@ mod tests {
             cfg.dns_server.overrides[0].resolver,
             DnsOverrideKind::System
         );
-        assert!(!cfg.mcp.enabled);
+        assert!(!cfg.mcp_jack.enabled);
         // A rejected write must leave the file byte-for-byte unchanged.
         let before = std::fs::read(&path).expect("read before");
         assert!(run(
