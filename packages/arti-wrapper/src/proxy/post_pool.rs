@@ -11,9 +11,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::blame::{PostBlame, PostFailure};
-use crate::post_endpoint::connect_post_proxy_blamed;
+use crate::post_endpoint::{connect_post_proxy_blamed, connect_post_proxy_blamed_isolated};
 use crate::post_probe::{probe_post_proxy, ProxyProbe};
-use crate::{RoutedStream, TorError, TorTunnel};
+use crate::{AccountIsolation, RoutedStream, TorError, TorTunnel};
 
 /// How often the background task looks for quarantined members due a probe.
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
@@ -31,6 +31,14 @@ impl PostPools {
     /// Pools with no rotation state yet; scopes appear at first use.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Live rotation-state map: retained scope keys feed the capacity
+    /// checks of retained-route validators. Hidden from docs; internal
+    /// seam, not public API.
+    #[doc(hidden)]
+    pub fn scope_map(&self) -> &ScopeMap {
+        &self.scopes
     }
 
     /// Opens a stream to `host:port` through a member of `pool`.
@@ -53,6 +61,33 @@ impl PostPools {
             deadline,
             move |proxy, attempt_deadline| async move {
                 connect_post_proxy_blamed(tor, &proxy, host, port, attempt_deadline).await
+            },
+        )
+        .await
+    }
+
+    /// [`connect`](Self::connect) with optional per-account Tor stream
+    /// isolation: the Tor dial toward every pool member carries `iso`, so one
+    /// authenticated account's post-proxied streams share circuits only with
+    /// each other; `None` keeps the anonymous shared-circuit behavior.
+    ///
+    /// cancel-safe: NO — cancellation drops the attempt in flight.
+    pub async fn connect_isolated(
+        &self,
+        tor: &TorTunnel,
+        pool: &ProxyPool,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        iso: Option<&AccountIsolation>,
+    ) -> Result<RoutedStream, TorError> {
+        self.connect_via(
+            pool,
+            host,
+            deadline,
+            move |proxy, attempt_deadline| async move {
+                connect_post_proxy_blamed_isolated(tor, &proxy, host, port, attempt_deadline, iso)
+                    .await
             },
         )
         .await

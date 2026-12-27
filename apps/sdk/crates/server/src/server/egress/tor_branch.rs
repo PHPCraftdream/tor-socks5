@@ -10,7 +10,7 @@ use resocks5_net::server::Reply;
 use resocks5_net::types::ProxyConfig;
 use route_pool::{PoolError, Verdict};
 use tokio::time::{timeout_at, Instant};
-use tracing::info;
+use tracing::debug;
 
 use super::owners::{self, Owner, OwnerRegistry};
 use super::pre_pool;
@@ -160,7 +160,7 @@ async fn attempt<C: TorConnector + Send>(
     if global {
         handle.bridge_refresh().request();
     }
-    info!(host = ?host, port = port, "tunneling through Tor");
+    debug!(host = ?host, port = port, "tunneling through Tor");
     // Read the *current* tunnel: a watchdog rebuild swaps the slot, and new
     // connections must pick up the replacement. None only while the server
     // is draining the slot at shutdown.
@@ -200,7 +200,6 @@ async fn attempt<C: TorConnector + Send>(
         Ok(stream) => {
             if global {
                 handle.health().record_success();
-                handle.health().record_success_target(host, port);
             }
             Ok(stream)
         }
@@ -241,7 +240,9 @@ fn verdict(failure: &MemberFailure) -> Verdict {
         {
             Verdict::ProxyHard
         }
-        MemberFailure::Attempt(AttemptError::TimedOut(_)) => Verdict::ProxySoft,
+        // The deadline wraps the whole connector, post pool included, so a
+        // timeout cannot be blamed on the pre proxy and is not a rotation
+        // signal; the pre-path check above still is.
         MemberFailure::Attempt(_) => Verdict::NotProxy,
     }
 }
@@ -671,8 +672,14 @@ mod tests {
         assert_eq!(verdict(&MemberFailure::Waiting), Verdict::ProxySoft);
         assert_eq!(verdict(&MemberFailure::Owner), Verdict::ProxyHard);
         assert_eq!(verdict(&MemberFailure::Closed), Verdict::NotProxy);
-        let timed_out = MemberFailure::Attempt(AttemptError::TimedOut(OWNER_TIMEOUT));
-        assert_eq!(verdict(&timed_out), Verdict::ProxySoft);
+        let timed_out = MemberFailure::Attempt(AttemptError::TimedOut(TOR_TIMEOUT));
+        assert_eq!(verdict(&timed_out), Verdict::NotProxy);
+        assert_eq!(
+            verdict(&MemberFailure::Attempt(AttemptError::TimedOut(
+                OWNER_TIMEOUT
+            ))),
+            Verdict::NotProxy
+        );
         let unavailable = MemberFailure::Attempt(AttemptError::Unavailable);
         assert_eq!(verdict(&unavailable), Verdict::NotProxy);
         let closed = MemberFailure::Attempt(AttemptError::Closed);

@@ -58,6 +58,14 @@ static RETAINED: Mutex<Option<Arc<ProducerTasks>>> = Mutex::new(None);
 struct Task {
     abort: AbortHandle,
     handle: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// SRV-N10: group name carried into supervision events.
+    name: &'static str,
+    /// SRV-N10: stable task identity for supervision events.
+    task_id: tokio::task::Id,
+    /// SRV-N10: a finite producer may complete with `Ok(())` on its own
+    /// (one-shot startup work, a disabled optional logger); infinite
+    /// producers may only ever end by shutdown.
+    finite: bool,
 }
 
 pub(super) struct ProducerTasks {
@@ -120,15 +128,46 @@ impl ProducerTasks {
     fn install(&self, handles: &mut Vec<JoinHandle<()>>) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         for handle in handles.drain(..) {
+            // Raw LaunchGuard handles: the bridge-management/onion bundle.
+            let task_id = handle.id();
             tasks.push(Arc::new(Task {
                 abort: handle.abort_handle(),
                 handle: tokio::sync::Mutex::new(Some(handle)),
+                name: "bridge-producer",
+                task_id,
+                finite: false,
             }));
         }
     }
 
+    fn register(&self, name: &'static str, handle: JoinHandle<()>, finite: bool) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        let task_id = handle.id();
+        tasks.push(Arc::new(Task {
+            abort: handle.abort_handle(),
+            handle: tokio::sync::Mutex::new(Some(handle)),
+            name,
+            task_id,
+            finite,
+        }));
+    }
+
+    #[cfg(test)]
     pub(super) fn add(&self, handle: JoinHandle<()>) {
-        self.install(&mut vec![handle]);
+        self.register("producer", handle, false);
+    }
+
+    /// SRV-N10: register an infinite producer (runs until shutdown); its
+    /// group `name` appears in supervision events.
+    pub(super) fn add_named(&self, name: &'static str, handle: JoinHandle<()>) {
+        self.register(name, handle, false);
+    }
+
+    /// SRV-N10: register a producer whose normal `Ok(())` completion while
+    /// serving is expected (finite one-shot work). Panics are still
+    /// supervised; see [`Self::supervise_once`].
+    pub(super) fn add_finite_named(&self, name: &'static str, handle: JoinHandle<()>) {
+        self.register(name, handle, true);
     }
 
     pub(super) fn cancel(&self) {
@@ -153,6 +192,71 @@ impl ProducerTasks {
             owner.join(Duration::from_secs(5)).await?;
         }
         Ok(())
+    }
+
+    /// SRV-N10 serving supervision: reap producers that finished on their own
+    /// while the server is serving. Called from the `phase_serve` reap tick
+    /// (no detached monitor task, no second timer). Unexpected completion of
+    /// an infinite producer, or any panic/failure, is logged as `error!` (by
+    /// group name and task id, never the panic payload) and retained in
+    /// `failure`, so the terminal shutdown result still reports it exactly as
+    /// an unobserved failure would have been. The server is neither restarted
+    /// nor stopped; finite producers that return normally and producer
+    /// cancellation are reaped silently.
+    pub(super) async fn supervise_once(&self) {
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for task in tasks {
+            let mut slot = task.handle.lock().await;
+            let Some(handle) = slot.as_mut() else {
+                continue;
+            };
+            if !handle.is_finished() {
+                continue;
+            }
+            let result = handle.await;
+            slot.take();
+            match result {
+                // Finite producer did its one-shot job; a cancelled token
+                // means cooperative shutdown — neither is an anomaly.
+                Ok(()) if task.finite || self.token.is_cancelled() => {}
+                Ok(()) => {
+                    tracing::error!(
+                        producer = task.name,
+                        task_id = ?task.task_id,
+                        "producer task exited unexpectedly while serving; continuing without restart or stop"
+                    );
+                }
+                // Normal cancellation belongs to the shutdown choreography.
+                Err(error) if error.is_cancelled() => {}
+                Err(error) => {
+                    let kind = if error.is_panic() {
+                        "producer task panicked while serving"
+                    } else {
+                        "producer task failed while serving"
+                    };
+                    tracing::error!(
+                        producer = task.name,
+                        task_id = ?task.task_id,
+                        "{kind}; continuing without restart or stop"
+                    );
+                    // Retain the error for the terminal shutdown result —
+                    // same accounting an unsupervised shutdown join performs.
+                    self.failure
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(anyhow::Error::new(error));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn supervised_failure_count(&self) -> usize {
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .errors()
+            .len()
     }
 
     /// cancel-safe: да — ожидания сохраняют дескрипторы и ошибки для повтора.
@@ -562,5 +666,135 @@ mod tests {
         for task in tasks {
             assert!(task.handle.lock().await.is_none());
         }
+    }
+
+    /// SRV-N10: in-memory tracing capture for supervision-event assertions.
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Capture;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// SRV-N10 regression: the serving supervision reaps finished producers,
+    /// names the anomalous ones (group name + task id, never the panic
+    /// payload), stays silent for finite completion and token cancellation,
+    /// and retains the panic so the shutdown join still reports it.
+    /// Deterministic: gated producers are driven through a oneshot and the
+    /// completion wait is bounded by the paused clock.
+    #[tokio::test(start_paused = true)]
+    async fn supervision_classifies_completion_kinds_and_names_them() {
+        let capture = Capture::default();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt::Subscriber::builder()
+                .with_ansi(false)
+                .with_writer(capture.clone())
+                .with_max_level(tracing::Level::ERROR)
+                .finish(),
+        );
+        let owner = owner();
+
+        // Phase 1 — serving (token not cancelled): infinite producers must
+        // only ever end by shutdown, so an early `Ok` is the anomaly SRV-N10
+        // guards against; finite one-shot completion is expected.
+        let (ok_tx, ok_rx) = oneshot::channel::<()>();
+        owner.add_named(
+            "infinite-ok",
+            tokio::spawn(async move {
+                let _ = ok_rx.await;
+            }),
+        );
+        let (panic_tx, panic_rx) = oneshot::channel::<()>();
+        owner.add_named(
+            "infinite-panic",
+            tokio::spawn(async move {
+                let _ = panic_rx.await;
+                panic!("supervision payload secret");
+            }),
+        );
+        // Finite one-shot completion is expected and stays silent.
+        owner.add_finite_named("one-shot-ok", tokio::spawn(async {}));
+
+        ok_tx.send(()).unwrap();
+        panic_tx.send(()).unwrap();
+        // Bounded wait: every phase-1 producer reaches a terminal state
+        // under the paused clock before the supervision scan runs.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let tasks = owner.tasks.lock().unwrap().clone();
+                if tasks.iter().all(|task| task.abort.is_finished()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("phase-1 producers must reach a terminal state under the paused clock");
+
+        owner.supervise_once().await;
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(log.matches("exited unexpectedly while serving").count(), 1);
+        assert!(log.contains("infinite-ok"));
+        assert_eq!(log.matches("panicked while serving").count(), 1);
+        assert!(log.contains("infinite-panic"));
+        assert!(log.contains("task_id"));
+        // Panic payloads are never logged; the finite completion stays silent.
+        assert!(!log.contains("supervision payload secret"));
+        assert!(!log.contains("one-shot-ok"));
+
+        // The panic is retained for the terminal shutdown join.
+        assert_eq!(owner.supervised_failure_count(), 1);
+        assert!(!owner.has_retained_handle().await);
+
+        // Phase 2 — token-cooperative cancellation: a producer ending through
+        // the cancellation token after `cancel()` is normal shutdown and must
+        // be reaped silently by a later scan.
+        let token = owner.token();
+        owner.add_named(
+            "cancelled",
+            tokio::spawn(async move {
+                token.cancelled().await;
+            }),
+        );
+        owner.cancel();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let tasks = owner.tasks.lock().unwrap().clone();
+                if tasks.iter().all(|task| task.abort.is_finished()) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the cancelled producer must reach a terminal state under the paused clock");
+        owner.supervise_once().await;
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("\"cancelled\""));
+        assert_eq!(
+            owner.supervised_failure_count(),
+            1,
+            "cooperative cancellation must not be retained as a failure"
+        );
+        assert!(!owner.has_retained_handle().await);
+
+        let error = owner.join(Duration::from_secs(5)).await.unwrap_err();
+        let failures = error.downcast_ref::<ProducerFailures>().unwrap();
+        assert_eq!(failures.errors().len(), 1);
+        assert!(failures.errors()[0]
+            .downcast_ref::<tokio::task::JoinError>()
+            .unwrap()
+            .is_panic());
     }
 }

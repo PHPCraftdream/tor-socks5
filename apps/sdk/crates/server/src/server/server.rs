@@ -17,7 +17,7 @@ use resocks5_net::server::Reply;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::SecurityConfig;
 use crate::route::resolve_admitted_route;
@@ -147,6 +147,8 @@ async fn run_server_body(
         owner_template: None,
         pre_socks: None,
         post_socks: None,
+        pre_scopes_live: Arc::new(route_pool::ScopeMap::new()),
+        post_pools_live: Arc::new(PostPools::new()),
         obs_sink,
         upstream_addr,
         upstream_user,
@@ -255,8 +257,10 @@ async fn handle_client_with_security(
     login_security: Arc<LoginSecurity>,
 ) -> Result<()> {
     let pools = match &egress {
-        Egress::Tor(tor) => Arc::clone(&tor.pools),
-        Egress::Upstream(_) => Arc::new(PostPools::new()),
+        Egress::Tor(tor) => Some(Arc::clone(&tor.pools)),
+        // Upstream egress has no Tor post pools; `RealTorConnector::new`
+        // treats `None` as "no Tor pools".
+        Egress::Upstream(_) => None,
     };
     handle_client_with_connector_and_security(
         client,
@@ -418,6 +422,9 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
     // Global onion gate comes first. The per-account gate below remains
     // useful for CLI deployments that grant onion access selectively.
     if block_onion && socks5_proto::is_onion(host) {
+        // Destination-only, DEBUG: the structured warning below names the
+        // fixed reason and the peer IP, never the raw .onion target.
+        debug!(host = ?host, "refused .onion connection: blocked by security.block_onion");
         login_security.warn(peer, WarningReason::GlobalOnion);
         drop(lease);
         req.reply(&mut client, Reply::Forbidden).await.ok();
@@ -464,6 +471,14 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
 
     match &egress {
         Egress::Tor(tor) => {
+            // Per-account Tor isolation: one circuit group per account,
+            // anonymous clients share the unisolated circuit pool. The
+            // isolation does not extend past the post relay.
+            connector.set_account_isolation(
+                lease
+                    .as_ref()
+                    .map(|lease| arti_wrapper::AccountIsolation::for_account(lease.username())),
+            );
             let leg = tor_branch::TorLeg {
                 handle: &tor.handle,
                 registry: tor.registry.as_ref(),
@@ -491,7 +506,7 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
                     return Err(failure.into_error().context(STAGE_CONNECT_TOR));
                 }
             };
-            info!(host = ?host, port = port, "tor connection established");
+            debug!(host = ?host, port = port, "tor connection established");
             reply_established(
                 &conn_health,
                 started_at,
@@ -511,7 +526,7 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
             conn_health.record_relay_closed();
         }
         Egress::Upstream(up) => {
-            info!(host = ?host, port = port, "forwarding through upstream SOCKS5");
+            debug!(host = ?host, port = port, "forwarding through upstream SOCKS5");
             let attempt = Box::pin(up.connect(host, port));
             let Some(upstream_result) = connect_while_open(&client, &pipeline, attempt).await
             else {
@@ -914,7 +929,7 @@ mod relay_final_log_tests {
 pub(crate) mod auth_controls;
 
 #[path = "phases.rs"]
-mod phases;
+pub(crate) mod phases;
 
 #[path = "../tor/tor_watchdog/owners/producers.rs"]
 mod producers;

@@ -32,10 +32,10 @@ fn log_connection_error(
     stage: tor_socks5_runtime::conn_health::ConnStage,
     kind: tor_socks5_runtime::conn_health::ConnErrorKind,
 ) {
+    debug!(conn_id, %peer, "connection handler finished");
     if let Some(meta) = error.downcast_ref::<RelayFinalMeta>() {
         warn!(
             conn_id,
-            %peer,
             stage = ?stage,
             kind = ?kind,
             elapsed = ?accepted_at.elapsed(),
@@ -59,7 +59,6 @@ fn log_connection_error(
         // fields below are the only diagnostic content emitted.
         warn!(
             conn_id,
-            %peer,
             stage = ?stage,
             kind = ?kind,
             elapsed = ?accepted_at.elapsed(),
@@ -784,8 +783,7 @@ mod tests {
         // This is the actual last per-connection error record.
         assert!(line.contains("connection finished with error"), "{line}");
         assert!(line.contains("conn_id=21"), "{line}");
-        // Loopback peer is recorded instead of any public test-network literal.
-        assert!(line.contains("peer=127.0.0.1:0"), "{line}");
+        assert!(!line.contains("127.0.0.1:0"), "{line}");
         assert!(line.contains("handler_elapsed=34ms"), "{line}");
         assert!(line.contains("bytes_client_to_remote=19"), "{line}");
         assert!(line.contains("bytes_remote_to_client=23"), "{line}");
@@ -857,7 +855,7 @@ mod tests {
         assert_eq!(lines.len(), 1, "{logs}");
         let line = lines[0];
         assert!(line.contains("connection finished with error"), "{line}");
-        assert!(line.contains("conn_id=22"), "{line}");
+        assert!(!line.contains("127.0.0.1:0"), "{line}");
         // Every final record carries the connection elapsed duration —
         // including handshake failures that never reached the relay.
         assert!(line.contains("elapsed="), "{line}");

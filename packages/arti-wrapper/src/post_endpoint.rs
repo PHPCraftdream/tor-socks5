@@ -6,7 +6,7 @@ use socks5_proto::client::{self, Credentials};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 
 use crate::blame::{blame_dial, blame_handshake, PostBlame, PostFailure};
-use crate::{RoutedStream, TorError, TorTunnel};
+use crate::{AccountIsolation, RoutedStream, TorError, TorTunnel};
 
 /// Открыть поток к SOCKS5 через Tor и запросить конечный адрес.
 ///
@@ -44,7 +44,7 @@ pub async fn connect_post_proxy(
     target_port: u16,
     deadline: Instant,
 ) -> Result<RoutedStream, TorError> {
-    connect_post_proxy_blamed(tunnel, proxy, target_host, target_port, deadline)
+    connect_post_proxy_blamed_isolated(tunnel, proxy, target_host, target_port, deadline, None)
         .await
         .map_err(|failure| failure.error)
 }
@@ -59,6 +59,21 @@ pub async fn connect_post_proxy_blamed(
     target_host: &str,
     target_port: u16,
     deadline: Instant,
+) -> Result<RoutedStream, PostFailure> {
+    connect_post_proxy_blamed_isolated(tunnel, proxy, target_host, target_port, deadline, None)
+        .await
+}
+
+/// [`connect_post_proxy_blamed`] with optional per-account Tor stream
+/// isolation, applied to the Tor stream that reaches the post endpoint.
+/// cancel-safe: NO — cancellation discards the owned, partially negotiated stream.
+pub async fn connect_post_proxy_blamed_isolated(
+    tunnel: &TorTunnel,
+    proxy: &ProxyConfig,
+    target_host: &str,
+    target_port: u16,
+    deadline: Instant,
+    iso: Option<&AccountIsolation>,
 ) -> Result<RoutedStream, PostFailure> {
     if proxy.gate.is_some() || proxy.host.is_empty() || proxy.port == 0 {
         return Err(PostFailure::local(TorError::BuildConfig(
@@ -88,7 +103,7 @@ pub async fn connect_post_proxy_blamed(
         )));
     }
     connect_proxy_over_dial(
-        tunnel.connect(&proxy.host, proxy.port),
+        tunnel.connect_isolated(&proxy.host, proxy.port, iso),
         proxy,
         target_host,
         target_port,

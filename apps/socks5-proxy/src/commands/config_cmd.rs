@@ -2,8 +2,10 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use clap::Subcommand;
+
+use tor_socks5::auth::UsersConfig;
 
 use crate::config::{migrate_config, Config, MigrationOutcome};
 
@@ -15,12 +17,53 @@ pub(crate) enum ConfigAction {
     /// service first; the old file is kept as `<name>.ktav.bak-N`. A config
     /// that is already current is left untouched.
     Migrate,
+    /// Validate the route/pool configuration of the config file: distinct
+    /// pool scopes and per-endpoint capacity, exactly as the server checks
+    /// them at startup. This checks configuration only — it does not
+    /// contact Tor, bridges, or the network.
+    Check,
 }
 
 pub(crate) fn run(action: ConfigAction, config_override: Option<&Path>) -> Result<()> {
     match action {
         ConfigAction::Migrate => migrate(config_override),
+        ConfigAction::Check => check(config_override),
     }
+}
+
+fn check(config_override: Option<&Path>) -> Result<()> {
+    let path = Config::resolve_path(config_override);
+    ensure!(
+        path.exists(),
+        "config {} not found (pass --config <path>)",
+        path.display()
+    );
+    let loaded = Config::load_with_override(Some(&path))?;
+    let cfg = loaded.into_config();
+    // Same registry load as startup (phase 2): only read the users file when
+    // auth is enabled; a disabled auth section behaves like an empty registry.
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&UsersConfig::resolve_configured_path(
+            &path,
+            &cfg.auth.users_file,
+        ))
+        .context("loading users registry")?
+    } else {
+        UsersConfig::default()
+    };
+    // Same owner-aware validation as startup (phase 2): the actual config
+    // path and the CLI's default `PtBinary::Environment` policy, so the
+    // restricted owner template is checked exactly like at startup. The hook
+    // also applies the startup auth-exposure guard with the CLI's
+    // `require_auth_for_non_loopback = true`.
+    tor_socks5_server::validate_config_route_pools(
+        &cfg,
+        &users,
+        &path,
+        &tor_socks5_server::PtBinary::Environment,
+    )?;
+    println!("{}: route configuration is valid", path.display());
+    Ok(())
 }
 
 fn migrate(config_override: Option<&Path>) -> Result<()> {

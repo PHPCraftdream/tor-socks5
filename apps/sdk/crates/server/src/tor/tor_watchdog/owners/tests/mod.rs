@@ -222,6 +222,391 @@ async fn background_start_builds_only_clients_that_are_not_started() {
         .unwrap();
 }
 
+/// RT-01: close joins stored backgrounds without holding the state lock across
+/// the join, even when a background task ignores cancellation and parks close.
+#[tokio::test]
+async fn close_joins_backgrounds_without_holding_the_state_lock() {
+    use tokio::task::JoinHandle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let registry = Arc::new(registry(dir.path()));
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let parked: JoinHandle<()> = tokio::spawn(async move {
+        // Ignores cancellation: close must join it without holding the state lock.
+        let _ = release_rx.await;
+    });
+    registry.joins.lock().await.push(parked);
+
+    let closer = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.close().await }
+    });
+    // Wait until close marks the registry closed (starts joining).
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = registry.state.lock().await;
+            if state.closed {
+                break;
+            }
+            drop(state);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("close never marked the registry closed");
+    // Parked handle is still unfinished while close is parked in the join.
+    assert!(!closer.is_finished());
+    // Close parked in the join: it must not hold the state lock across it.
+    let state = tokio::time::timeout(Duration::from_millis(100), registry.state.lock())
+        .await
+        .expect("close holds the state lock while joining backgrounds");
+    assert!(state.start_retries.is_empty());
+    drop(state);
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), closer)
+        .await
+        .expect("close never finished after the background task ended")
+        .unwrap()
+        .unwrap();
+    assert!(registry.joins.lock().await.is_empty());
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_background_start_is_retried_until_the_member_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    registry.revive_hook = Some(Arc::new(|| Box::pin(async { Ok(()) })));
+    registry.retry_interval = Duration::ZERO;
+    let entry = failed_entry_with_tunnel(&registry, dir.path(), "retry-me").await;
+    let registry = Arc::new(registry);
+
+    let pre = Some(endpoint("retry-me"));
+    let _ = registry.start_background(vec![endpoint("retry-me")]).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !registry.is_ready(&pre).await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the failed member never came back");
+    assert!(!entry.state.lock().await.failed);
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(registry.state.lock().await.start_retries.is_empty());
+}
+
+#[tokio::test]
+async fn overlapping_background_starts_deduplicate_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&starts);
+    registry.bootstrap_hook = Some(Arc::new(move || {
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }));
+    let registry = Arc::new(registry);
+    let pres = vec![endpoint("first"), endpoint("second")];
+    let (first, second) = {
+        let (a, b) = (Arc::clone(&registry), Arc::clone(&registry));
+        tokio::join!(a.start_background(pres.clone()), b.start_background(pres))
+    };
+    // Both batch futures completed inside a single poll (every inner await
+    // was uncontended), so no spawned constructor has been driven yet.
+    let monitors = [first.as_ref(), second.as_ref()]
+        .into_iter()
+        .filter(|handle| handle.is_some())
+        .count();
+    assert_eq!(monitors, 1, "exactly one batch scheduled the endpoints");
+    for name in ["first", "second"] {
+        let entry = registry
+            .reserve(Some(endpoint(name)))
+            .await
+            .unwrap()
+            .unwrap();
+        let state = entry.state.lock().await;
+        assert!(state.scheduled, "{name} was scheduled exactly once");
+        assert!(
+            !state.attempted,
+            "{name} is not built before tasks are polled"
+        );
+    }
+    assert_eq!(
+        starts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no constructor ran before the schedule marks were observable"
+    );
+    for handle in [first, second].into_iter().flatten() {
+        handle.await.unwrap();
+    }
+    assert_eq!(
+        starts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "each endpoint is built exactly once across the overlapping batches"
+    );
+    assert!(registry.is_ready(&Some(endpoint("first"))).await);
+    assert!(registry.is_ready(&Some(endpoint("second"))).await);
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn background_start_limit_is_shared_across_batches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    let (gate_tx, gate_rx) = tokio::sync::watch::channel(false);
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let max_in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // Counts hooks actually entered by blocking closures (not just spawned).
+    let entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (counter, max, hook_entered) = (
+        Arc::clone(&in_flight),
+        Arc::clone(&max_in_flight),
+        Arc::clone(&entered),
+    );
+    registry.bootstrap_hook = Some(Arc::new(move || {
+        let mut gate = gate_rx.clone();
+        let (counter, max, hook_entered) = (
+            Arc::clone(&counter),
+            Arc::clone(&max),
+            Arc::clone(&hook_entered),
+        );
+        Box::pin(async move {
+            let now = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            max.fetch_max(now, std::sync::atomic::Ordering::SeqCst);
+            // Published last: `entered >= 3` must imply all three are counted
+            // in-flight and parked, not merely entered.
+            hook_entered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            while !*gate.borrow_and_update() {
+                if gate.changed().await.is_err() {
+                    break;
+                }
+            }
+            counter.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    }));
+    // Registry-wide counter incremented exactly at constructor spawn.
+    let spawned = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    registry.test_spawn_counter = Some(Arc::clone(&spawned));
+    let registry = Arc::new(registry);
+    let names = ["a1", "a2", "a3", "b1", "b2", "b3"];
+    let mut entries = Vec::new();
+    for name in names {
+        entries.push(
+            registry
+                .reserve(Some(endpoint(name)))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    let (done_a, done_b) = {
+        let (a, b) = (Arc::clone(&registry), Arc::clone(&registry));
+        let batch_a: Vec<_> = names[..3].iter().map(|name| endpoint(name)).collect();
+        let batch_b: Vec<_> = names[3..].iter().map(|name| endpoint(name)).collect();
+        tokio::join!(a.start_background(batch_a), b.start_background(batch_b))
+    };
+    // Park every constructor before releasing any. All six entry locks held
+    // means each select_inner branch was polled; with the shared semaphore
+    // exactly three constructors have spawned — a removed or per-batch
+    // semaphore lets all six spawn. Bounded so a regression cannot hang.
+    let park = tokio::time::timeout_at(Instant::now() + Duration::from_secs(10), async {
+        loop {
+            let mut all_held = true;
+            for entry in &entries {
+                let Ok(uncontended) = entry.state.try_lock() else {
+                    continue;
+                };
+                drop(uncontended);
+                all_held = false;
+            }
+            if all_held && entered.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        park.is_ok(),
+        "constructors park before the gate opens: locks held, 3 hooks entered"
+    );
+    assert_eq!(
+        spawned.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "only START_CONCURRENCY constructors spawn while the rest wait for permits"
+    );
+    // A real on-demand first-use selection now contends with the held
+    // background slots. try_lock failing on an unfinished selection proves
+    // it is queued on the shared limit (it holds the entry state lock).
+    let on_demand = tokio::spawn({
+        let registry = Arc::clone(&registry);
+        async move { registry.select_endpoint(Some(endpoint("ondemand"))).await }
+    });
+    let queued = tokio::time::timeout_at(Instant::now() + Duration::from_secs(10), async {
+        loop {
+            let entry = {
+                let state = registry.state.lock().await;
+                state
+                    .entries
+                    .iter()
+                    .find(|entry| entry.pre == Some(endpoint("ondemand")))
+                    .cloned()
+            };
+            if entry.is_some_and(|entry| {
+                entry.state.try_lock().is_err()
+                    && !entry.ready.load(std::sync::atomic::Ordering::Acquire)
+                    && !on_demand.is_finished()
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        queued.is_ok(),
+        "the on-demand selection must queue while the three background slots are held"
+    );
+    assert_eq!(
+        spawned.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "the queued on-demand selection must not spawn a fourth constructor yet"
+    );
+    assert!(
+        !registry.is_ready(&Some(endpoint("ondemand"))).await,
+        "a queued owner is not ready"
+    );
+    // Release all six together: they still contend for one shared limit.
+    gate_tx.send(true).ok();
+    for handle in [done_a, done_b].into_iter().flatten() {
+        handle.await.unwrap();
+    }
+    on_demand.await.unwrap().unwrap();
+    assert_eq!(
+        spawned.load(std::sync::atomic::Ordering::SeqCst),
+        7,
+        "all six endpoints and the on-demand selection spawned exactly one constructor"
+    );
+    assert_eq!(
+        max_in_flight.load(std::sync::atomic::Ordering::SeqCst),
+        3,
+        "overlapping batches together start at most START_CONCURRENCY clients"
+    );
+    for name in names {
+        assert!(
+            registry.is_ready(&Some(endpoint(name))).await,
+            "{name} ready"
+        );
+    }
+    assert!(
+        registry.is_ready(&Some(endpoint("ondemand"))).await,
+        "the on-demand owner becomes ready only after its constructor ran"
+    );
+    registry
+        .close_with_deadline(Instant::now() + Duration::from_secs(30))
+        .await
+        .unwrap();
+}
+
+/// In-memory tracing capture for supervision-event assertions.
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Abnormal background batch (injected panic after its constructors really
+/// completed): the supervision scan classifies the monitor as panicked,
+/// retains it payload-free for the join, and close still fails via the
+/// stored batch handle carrying the original panic.
+#[tokio::test]
+async fn abnormal_background_batch_is_visible_to_supervision_and_to_close() {
+    let capture = Capture::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt::Subscriber::builder()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .with_max_level(tracing::Level::ERROR)
+            .finish(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let mut registry = registry(dir.path());
+    registry.bootstrap_hook = Some(Arc::new(|| Box::pin(async {})));
+    registry
+        .test_panic_in_batch
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let registry = Arc::new(registry);
+    let owner = producers::ProducerTasks::for_test(CancellationToken::new());
+    let start = registry
+        .start_background(vec![endpoint("abnormal")])
+        .await
+        .expect("one fresh client");
+    // Production registration path: a finite named producer under supervision.
+    owner.add_finite_named("pre-pool-start", start);
+
+    // Actual supervision scan, driven repeatedly until the monitor is reaped.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while owner.has_retained_handle().await {
+            owner.supervise_once().await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the abnormal batch must reach a terminal state");
+    assert_eq!(
+        owner.supervised_failure_count(),
+        1,
+        "supervision must retain the abnormal completion for the shutdown result"
+    );
+    // The retained abnormal completion survives into the shutdown join.
+    let join = owner.join(Duration::from_secs(5)).await.unwrap_err();
+    let join = join.downcast_ref::<producers::ProducerFailures>().unwrap();
+    let retained = join.errors()[0]
+        .downcast_ref::<tokio::task::JoinError>()
+        .unwrap();
+    assert!(retained.is_panic());
+    // Payload-free: the retained error never carries the injected payload.
+    assert!(!format!("{retained}").contains("injected"));
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    // Logged by `supervise_once`, called from this test directly.
+    assert!(log.contains("panicked while serving"));
+    assert!(log.contains("pre-pool-start"));
+    assert!(log.contains("task_id"));
+    // Nothing retained or logged leaks the injected payload.
+    assert!(!log.contains("injected background batch panic"));
+
+    // The original panic is preserved on the stored batch handle, reported
+    // exactly once through `close_failed`.
+    let close = registry.close().await;
+    assert!(
+        close.is_err(),
+        "registry close must report the abnormal batch"
+    );
+    assert!(format!("{:?}", close.unwrap_err()).contains("owner task failed during shutdown"));
+}
+
 #[tokio::test]
 async fn reservation_distinguishes_credentials_and_global_from_direct() {
     let dir = tempfile::tempdir().unwrap();
@@ -607,6 +992,8 @@ fn assert_running_at(handle: &crate::ServerHandle, port: Option<u16>) {
                 );
             }
         }
-        status => panic!("expected Running with actual bound address, got {status:?}"),
+        status => {
+            panic!("expected Running with actual bound address, got {status:?}")
+        }
     }
 }
