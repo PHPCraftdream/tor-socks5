@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Android: the connection recovers after the phone slept or changed network. New JNI calls `nativeNotifyNetworkEvent` and `nativeGetHealth` (see docs/android/embedding.md); the engine also detects its own sleep. A failed probe is retried within seconds instead of 45 s later, bridge warm-up no longer delays probing, and a channel reset that does not help is reported as `failed` so the app can restart the engine. Verification scratch directories left by older builds are removed at engine start.
+
 - Persistence hardening for guarded data files. Default creation (first run) and
   `service install` preserve an existing bridges file instead of overwriting it with
   defaults. When a sparse existing bridges file is saved, omitted keys that equal the

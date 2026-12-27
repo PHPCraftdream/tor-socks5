@@ -97,8 +97,8 @@ const WARM_REFRESH_BATCH: usize = 2;
 
 /// Cadence for the top-up/refresh round.
 ///
-/// Deliberately its own interval, not [`WATCHDOG_PROBE_INTERVAL`] (a liveness check on a much
-/// tighter cadence) and not `recheck_interval_mins` (a reachability re-probe with its own
+/// Deliberately its own interval, not [`MAINTENANCE_INTERVAL`] (a much tighter tick)
+/// and not `recheck_interval_mins` (a reachability re-probe with its own
 /// flood-protection concerns, see `arti-wrapper`'s `build_config` doc). Warming is inherently
 /// bounded per round by [`WARM_TOPUP_BATCH`]/[`WARM_REFRESH_BATCH`], so this only controls how
 /// quickly the pool fills, not how much load one round can generate.
@@ -701,6 +701,8 @@ async fn engine_async(
 
     // Publish readiness after binding the listener.
     crate::set_active_bridges(bridge_health.config_path.as_deref(), &settings.bridges);
+    // Registered before `On`, so `On` always has a health to report.
+    let watchdog_link = watchdog::register();
     set_final_status(EngineStatus::On(actual_addr));
     reached_ready.store(true, Ordering::SeqCst);
     java_callback.emit_detached(BootstrapEvent::Ready, generation);
@@ -781,8 +783,16 @@ async fn engine_async(
     // measured warm latencies within its first couple of ticks. A confirmed-empty pool
     // already falls back to the full configured list if a stall forces a rebuild before
     // that happens, so there is nothing to lose by not guessing here.
+    let (reset_tx, reset_rx) = tokio::sync::watch::channel(0u64);
+    tokio::spawn(watchdog::run(
+        tunnel.clone(),
+        stop_rx.clone(),
+        watchdog_link,
+        reset_tx,
+    ));
     tokio::spawn(stall_watchdog(
         tunnel.clone(),
+        reset_rx,
         stop_rx.clone(),
         all_configured_bridges,
         bridge_health.clone(),
@@ -866,6 +876,9 @@ mod egress;
 mod handoff;
 #[path = "engine_source_filter.rs"]
 mod source_filter;
+
+#[path = "watchdog/mod.rs"]
+pub(crate) mod watchdog;
 
 #[path = "engine_origins.rs"]
 mod origins;

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 
 const MIN_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const LOCK_NAME: &str = ".verify-scratch.lock";
+const KINDS: [&str; 2] = ["bridge-check", "circuit-verify"];
 
 /// Owns one `kind-pid-sequence` batch directory and its lock.
 pub(crate) struct BatchScratchGuard {
@@ -64,19 +65,43 @@ fn known_batch_name(name: &std::ffi::OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    ["bridge-check", "circuit-verify"].iter().any(|kind| {
+    KINDS.iter().any(|kind| {
         name.strip_prefix(&format!("{kind}-"))
             .and_then(|s| s.split_once('-'))
-            .is_some_and(|(pid, seq)| {
-                !pid.is_empty()
-                    && !seq.is_empty()
-                    && pid.bytes().all(|b| b.is_ascii_digit())
-                    && seq.bytes().all(|b| b.is_ascii_digit())
-            })
+            .is_some_and(|(pid, seq)| all_digits(pid) && all_digits(seq))
     })
 }
 
-/// Remove only stale, marked, unlocked batch directories matching the known naming scheme.
+/// Remove stale `<kind>-<pid>` directories that older builds left directly under
+/// `verify-scratch`; nothing creates that name any more.
+pub(crate) fn sweep_legacy(root: &Path, now: SystemTime) -> io::Result<()> {
+    if !is_real_dir(root) {
+        return Ok(());
+    }
+    for entry in fs::read_dir(root)?.flatten() {
+        let path = entry.path();
+        let legacy = entry.file_name().to_str().is_some_and(|name| {
+            KINDS.iter().any(|kind| {
+                name.strip_prefix(&format!("{kind}-"))
+                    .is_some_and(all_digits)
+            })
+        });
+        if legacy && is_stale_dir(&path, now) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+    Ok(())
+}
+
+fn all_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_stale_dir(path: &Path, now: SystemTime) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && age(now, &m) >= MIN_AGE)
+}
+
+/// Remove stale, unlocked batch directories matching the known naming scheme.
 pub(crate) fn sweep(root: &Path, now: SystemTime) -> io::Result<()> {
     if !is_real_dir(root) {
         return Ok(());
@@ -97,9 +122,13 @@ pub(crate) fn sweep(root: &Path, now: SystemTime) -> io::Result<()> {
         if age(now, &meta) < MIN_AGE {
             continue;
         }
-        // An absent marker means this directory is not owned by this protocol.
         let marker = path.join(LOCK_NAME);
         let marker_meta = match fs::symlink_metadata(&marker) {
+            // Left by a build without markers: a live batch gets its marker at once.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let _ = fs::remove_dir_all(&path);
+                continue;
+            }
             Ok(m) if m.is_file() && !m.file_type().is_symlink() => m,
             _ => continue,
         };
@@ -156,7 +185,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn sweeps_only_stale_marked_known_batch_and_retains_live_and_unrelated() {
+    fn sweeps_stale_batches_and_retains_live_and_unrelated() {
         let root = tempdir().unwrap();
         let stale = root.path().join("bridge-check-123-4");
         fs::create_dir(&stale).unwrap();
@@ -176,9 +205,22 @@ mod tests {
         sweep(root.path(), SystemTime::now() + MIN_AGE * 2).unwrap();
         assert!(!stale.exists());
         assert!(live.exists());
-        assert!(unowned.exists());
-        assert!(!unowned.join(LOCK_NAME).exists());
+        assert!(!unowned.exists(), "unmarked leftover of an older build");
         assert!(unrelated.exists());
         drop(owner);
+    }
+
+    #[test]
+    fn sweeps_only_stale_legacy_directories() {
+        let root = tempdir().unwrap();
+        let legacy = root.path().join("circuit-verify-123");
+        let parent = root.path().join("bridge-check");
+        fs::create_dir(&legacy).unwrap();
+        fs::create_dir(&parent).unwrap();
+        sweep_legacy(root.path(), SystemTime::now()).unwrap();
+        assert!(legacy.exists(), "too recent");
+        sweep_legacy(root.path(), SystemTime::now() + MIN_AGE * 2).unwrap();
+        assert!(!legacy.exists());
+        assert!(parent.exists());
     }
 }

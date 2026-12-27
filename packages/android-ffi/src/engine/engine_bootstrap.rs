@@ -60,16 +60,8 @@ pub(super) async fn bootstrap_tunnel_attempt(
     }
 }
 
-/// How often [`stall_watchdog`] probes connectivity once the tunnel is live.
-pub(super) const WATCHDOG_PROBE_INTERVAL: Duration = Duration::from_secs(45);
-/// Per-probe timeout -- generous enough that a slow-but-alive circuit isn't
-/// mistaken for a dead one.
-pub(super) const WATCHDOG_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-/// Consecutive probe failures before forcing a channel rebuild.
-pub(super) const WATCHDOG_FAILURES_BEFORE_RESET: u32 = 3;
-/// Minimum time between two rebuild attempts, so a genuinely blocked network
-/// doesn't get hammered with resets that can't help it.
-pub(super) const WATCHDOG_RESET_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+/// Cadence of the [`stall_watchdog`] maintenance tick.
+pub(super) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(45);
 
 /// The first readiness signal must include a real end-to-end circuit probe.
 /// A plain TCP bridge probe can succeed while DPI kills the obfs4 stream, and
@@ -370,19 +362,12 @@ pub(super) fn tunnel_allows_own_bridge_checks(tunnel: &TorTunnel) -> bool {
         .is_some_and(engine_connects_to_bridges)
 }
 
-/// Background task, spawned once the tunnel reaches `On`, with three independent jobs on
-/// their own cadences:
+/// Bridge maintenance, spawned once the tunnel reaches `On`. Connectivity probing and
+/// recovery live in [`super::watchdog`], so nothing here delays them. Jobs:
 ///
-/// 1. Every [`WATCHDOG_PROBE_INTERVAL`], probes Tor Project's own connectivity-check endpoint
-///    through the tunnel (the same target Tor Browser itself uses for this). After
-///    [`WATCHDOG_FAILURES_BEFORE_RESET`] consecutive failures it calls
-///    [`TorTunnel::terminate_all_channels`] to force arti to rebuild its channels, giving the
-///    guard/circuit managers a clean slate -- mirrors the CLI angel's `tor_watchdog.rs`,
-///    scoped down to a single canary target instead of replaying real traffic history
-///    (Android's accept loop doesn't track per-connection success/failure the way the CLI's
-///    `TorHealth` does).
+/// 1. After a channel reset (`reset_rx`), re-warms the rotation pool.
 /// 2. Every `bridge_health.bridges_cfg.recheck_interval_mins` minutes (`0` disables this and
-///    job 3 entirely, deliberately far longer than [`WATCHDOG_PROBE_INTERVAL`] -- bridges have
+///    job 3 entirely, deliberately far longer than [`MAINTENANCE_INTERVAL`] -- bridges have
 ///    their own flood protection, and re-probing the same set too often risks tripping it, see
 ///    `arti-wrapper`'s `build_config` doc for the earlier incident that taught this fork to be
 ///    conservative here), re-probes `bridges` for reachability and persists the outcome via
@@ -403,13 +388,12 @@ pub(super) fn tunnel_allows_own_bridge_checks(tunnel: &TorTunnel) -> bool {
 /// Exits when `stop_rx` fires.
 pub(super) async fn stall_watchdog(
     tunnel: TorTunnel,
+    mut reset_rx: tokio::sync::watch::Receiver<u64>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     bridges: Vec<BridgeLine>,
     bridge_health: BridgeHealthContext,
     pt_binary: Option<PathBuf>,
 ) {
-    let mut consecutive_failures = 0u32;
-    let mut last_reset: Option<Instant> = None;
     // Bootstrap already probed once, but a thin pool should be refreshed shortly after the
     // first successful connection. Waiting a full hour here made `auto_fetch` effectively
     // invisible on Android, especially after a fresh install with only a few seed bridges.
@@ -433,7 +417,7 @@ pub(super) async fn stall_watchdog(
     // re-selected and re-attempted by every single top-up round for the life of the connection.
     let mut warm_session_failed: HashSet<String> = HashSet::new();
     // Due immediately: the first top-up round runs on this loop's first tick rather than
-    // waiting a full `WARM_TOPUP_INTERVAL` on top of `WATCHDOG_PROBE_INTERVAL`.
+    // waiting a full `WARM_TOPUP_INTERVAL` on top of `MAINTENANCE_INTERVAL`.
     let mut last_topup = Instant::now()
         .checked_sub(WARM_TOPUP_INTERVAL)
         .unwrap_or_else(Instant::now);
@@ -450,13 +434,62 @@ pub(super) async fn stall_watchdog(
     let own_checks = tunnel_allows_own_bridge_checks(&tunnel);
 
     loop {
-        tokio::select! {
+        let reset = tokio::select! {
             biased;
             _ = stop_rx.changed() => return,
-            _ = tokio::time::sleep(WATCHDOG_PROBE_INTERVAL) => {}
-        }
+            changed = reset_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                true
+            }
+            _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => false,
+        };
         if *stop_rx.borrow() {
             return;
+        }
+
+        if reset {
+            reset_warm_session_state(&mut warm_session_failed);
+            if !own_checks {
+                continue;
+            }
+            let candidates: Vec<BridgeLine> = if rotation_bridges.is_empty() {
+                bridges.clone()
+            } else {
+                rotation_bridges.iter().map(|(b, _)| b.clone()).collect()
+            };
+            // Another reset makes this round's channels void.
+            let mut next_reset = reset_rx.clone();
+            let pool = tokio::select! {
+                biased;
+                _ = stop_rx.changed() => return,
+                _ = next_reset.changed() => continue,
+                pool = warm_bridge_pool(tunnel.clone(), candidates) => pool,
+            };
+            // Persist even when nothing warmed: a round that only retired stale
+            // bridges is still progress worth keeping.
+            persist_warm_results_async(&pool, &bridge_health).await;
+            if !pool.retired.is_empty() {
+                let retired: HashSet<String> = pool.retired.iter().map(|b| b.to_string()).collect();
+                rotation_bridges.retain(|(b, _)| !retired.contains(&b.to_string()));
+            }
+            if !pool.warmed.is_empty() {
+                rotation_bridges = pool.warmed;
+                crate::set_active_bridges(
+                    bridge_health.config_path.as_deref(),
+                    &rotation_bridges
+                        .iter()
+                        .map(|(bridge, _)| bridge.clone())
+                        .collect::<Vec<_>>(),
+                );
+                info!(
+                    warmed = rotation_bridges.len(),
+                    retired = pool.retired.len(),
+                    "watchdog: rebuilt parallel bridge rotation pool"
+                );
+            }
+            continue;
         }
 
         // Cheap, unconditional per-tick housekeeping: keep the on-disk DNS fallback
@@ -517,9 +550,11 @@ pub(super) async fn stall_watchdog(
                     target = TARGET_WARM_POOL_SIZE,
                     "warm pool: attempting new candidates"
                 );
+                let mut next_reset = reset_rx.clone();
                 let pool = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => return,
+                    _ = next_reset.changed() => continue,
                     pool = warm_bridge_pool(tunnel.clone(), batch.clone()) => pool,
                 };
                 persist_warm_results_async(&pool, &bridge_health).await;
@@ -760,78 +795,6 @@ pub(super) async fn stall_watchdog(
                 }
             });
         }
-
-        let probe = tokio::time::timeout(
-            WATCHDOG_PROBE_TIMEOUT,
-            tunnel.connect("check.torproject.org", 443),
-        )
-        .await;
-
-        if matches!(probe, Ok(Ok(_))) {
-            consecutive_failures = 0;
-            continue;
-        }
-
-        consecutive_failures += 1;
-        debug!(consecutive_failures, "watchdog: connectivity probe failed");
-        if consecutive_failures < WATCHDOG_FAILURES_BEFORE_RESET {
-            continue;
-        }
-
-        let now = Instant::now();
-        let cooled_down = last_reset
-            .map(|t| now.duration_since(t) >= WATCHDOG_RESET_COOLDOWN)
-            .unwrap_or(true);
-        if !cooled_down {
-            continue;
-        }
-
-        warn!(
-            consecutive_failures,
-            "watchdog: forcing channel rebuild after sustained stall"
-        );
-        // A sustained stall is what a network change looks like from in here,
-        // and the DNS cache plus the DoH provider scores both describe the
-        // network we were on, not the one we may now be on.
-        reset_warm_session_state(&mut warm_session_failed);
-        if let Err(e) = tunnel.terminate_all_channels() {
-            warn!(error = %e, "watchdog: terminate_all_channels failed");
-        } else {
-            let candidates: Vec<BridgeLine> = if rotation_bridges.is_empty() {
-                bridges.clone()
-            } else {
-                rotation_bridges.iter().map(|(b, _)| b.clone()).collect()
-            };
-            let pool = tokio::select! {
-                biased;
-                _ = stop_rx.changed() => return,
-                pool = warm_bridge_pool(tunnel.clone(), candidates) => pool,
-            };
-            // Persist even when nothing warmed: a round that only retired stale
-            // bridges is still progress worth keeping.
-            persist_warm_results_async(&pool, &bridge_health).await;
-            if !pool.retired.is_empty() {
-                let retired: HashSet<String> = pool.retired.iter().map(|b| b.to_string()).collect();
-                rotation_bridges.retain(|(b, _)| !retired.contains(&b.to_string()));
-            }
-            if !pool.warmed.is_empty() {
-                rotation_bridges = pool.warmed;
-                crate::set_active_bridges(
-                    bridge_health.config_path.as_deref(),
-                    &rotation_bridges
-                        .iter()
-                        .map(|(bridge, _)| bridge.clone())
-                        .collect::<Vec<_>>(),
-                );
-                info!(
-                    warmed = rotation_bridges.len(),
-                    retired = pool.retired.len(),
-                    "watchdog: rebuilt parallel bridge rotation pool"
-                );
-            }
-        }
-        last_reset = Some(now);
-        consecutive_failures = 0;
     }
 }
 

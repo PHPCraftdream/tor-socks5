@@ -81,6 +81,19 @@
 //! - **Behavior:** Returns a status string as described below. Returns `null` on error.
 //! - **Error Signaling:** Does not throw. Returns `null` and logs the error.
 //!
+//! ### `nativeNotifyNetworkEvent` and `nativeGetHealth`
+//!
+//! ```java
+//! public static native void nativeNotifyNetworkEvent(int event);
+//! public static native String nativeGetHealth();
+//! ```
+//!
+//! - **Events:** `0` = device woke up (screen on, left idle), `1` = the default network changed
+//!   or came back. Returns at once; repeats coalesce; ignored unless the engine is `On`.
+//! - **Health:** `"ok"`, `"checking"`, `"recovering"` or `"failed"`; `null` when the engine is
+//!   not running. `"failed"` means the channel reset did not help: call `nativeStop`, then
+//!   `nativeStart`.
+//!
 //! ## Callback Interface
 //!
 //! The callback object passed to `nativeStart` must expose these methods:
@@ -390,12 +403,15 @@ fn ensure_tracing_subscriber(cfg: &Config) {
 mod jni_bridges;
 #[path = "jni/jni_engine.rs"]
 mod jni_engine;
+#[path = "jni/health/jni_health.rs"]
+mod jni_health;
 #[path = "jni/jni_verify.rs"]
 mod jni_verify;
 mod pt_reap;
 
 pub use jni_bridges::*;
 pub use jni_engine::*;
+pub use jni_health::*;
 pub use jni_verify::*;
 
 #[cfg(test)]
