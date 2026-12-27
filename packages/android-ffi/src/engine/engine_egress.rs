@@ -149,6 +149,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_log_text_of_a_failed_dial_names_no_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let egress = RoutedTor::new(tunnel(dir.path()), PostRouting::default());
+        let target = HostPort::parse("secret.example:443").unwrap();
+        let opened =
+            tokio::time::timeout(Duration::from_secs(10), egress.open_egress(target, None))
+                .await
+                .expect("a manual tunnel refuses at once");
+        let Err(error) = opened else {
+            panic!("a tunnel that never bootstrapped cannot open a stream");
+        };
+        assert!(format!("{error:#}").contains("secret.example"));
+
+        let text = crate::engine::relay::log_text(&error);
+        assert!(!text.contains("secret.example"), "{text}");
+        assert!(text.contains("failed to connect through Tor"), "{text}");
+    }
+
+    #[tokio::test]
     async fn no_pool_or_a_disabled_one_means_the_plain_tor_stream() {
         let none = PostRouting::default();
         assert!(failure(none, None).await.contains("Tor connect failed"));
