@@ -19,8 +19,8 @@ The package command uses the supplied vendor directory and does not fetch Cargo
 registry source. For only Rust 1.100.0 at the reviewed commit and the two reviewed
 musl targets, packaging additionally fetches the fixed, SHA-256-pinned musl
 evidence set described below. Fetching tolerates transient network errors and
-HTTP 408/429/5xx responses with up to three rounds per pinned file (sleeping 1
-then 2 seconds between rounds). The musl archive also has fixed mirror URLs
+HTTP 408/429/5xx responses with up to five rounds per pinned file (sleeping 2,
+5, 15 and 30 seconds between rounds). The musl archive also has fixed mirror URLs
 (Debian, Buildroot, Void), tried in order within each round when the upstream
 site is unavailable; the same SHA-256 pin applies to every copy. Any persistent
 error or a checksum mismatch fails closed. No extraction or execution of those downloads

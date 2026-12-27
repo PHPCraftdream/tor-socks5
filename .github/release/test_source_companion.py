@@ -951,11 +951,11 @@ class NativeMuslSourceTests(unittest.TestCase):
                         "https://synthetic.invalid/source", timeout=30)
                     build_opener.assert_called_once()
                     if label == "network error":
-                        self.assertEqual(opener.open.call_count, 3)
-                        self.assertEqual(sleep.call_args_list, [((1,),), ((2,),)])
+                        self.assertEqual(opener.open.call_count, 5)
+                        self.assertEqual(sleep.call_args_list, [((2,),), ((5,),), ((15,),), ((30,),)])
                     elif label == "recovered":
                         self.assertEqual(opener.open.call_count, 2)
-                        self.assertEqual(sleep.call_args_list, [((1,),)])
+                        self.assertEqual(sleep.call_args_list, [((2,),)])
                     else:
                         self.assertEqual(opener.open.call_count, 1)
                         self.assertEqual(sleep.call_args_list, [])
@@ -976,7 +976,7 @@ class NativeMuslSourceTests(unittest.TestCase):
             headers, geturl = {}, lambda self: urls[1]
 
         for replies, succeeds in (([down, Response(b"abc")], True),
-                                  ([down, Response(b"abd")], False), ([down] * 6, False)):
+                                  ([down, Response(b"abd")], False), ([down] * (2 * native_material.MUSL_SOURCE_FETCH_ATTEMPTS), False)):
             opener = Mock(**{"open.side_effect": replies})
             with self.subTest(succeeds=succeeds, replies=len(replies)), \
                     patch.dict(native_material.MUSL_SOURCE_PINS,
