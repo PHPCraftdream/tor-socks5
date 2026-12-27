@@ -56,7 +56,8 @@ Pruned and auto-fetched bridge queues are independently persisted per config pat
   `"failed"` means rebuilding the channels did not help: call `nativeStop`, then
   `nativeStart`. A wake-up probes for 10 s, then resets the channels; a network
   change resets at once; after a reset probes repeat for 40 s before `"failed"`.
-  The engine also detects its own sleep (over 60 s) and treats it as a wake-up.
+  The engine also detects its own sleep (over 60 s) and treats it as a wake-up;
+  a recovery that sleep interrupted starts over.
 - `nativeGetStatus`, `nativeRefreshBridges`, and `nativeGetDnsHints` use process-local
   state. They are not shared across Android processes. Bridge-store getters (healthy,
   active, stats, proven, and source stats) read config-adjacent files and work cross-process.
