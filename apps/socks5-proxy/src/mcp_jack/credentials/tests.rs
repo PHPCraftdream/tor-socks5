@@ -293,7 +293,8 @@ fn add_refuses_live_server_and_owner_markers() -> Result<()> {
     let cfg = config(root.path());
     init_with_clock(&cfg, || TS)?;
     let out = cfg.mcp_jack_dir().join("held");
-    let (layer, _) = layer(&cfg)?;
+    // Same clock as at init: the store refuses a clock behind its own.
+    let (layer, _) = layer_with_clock(&cfg, || TS)?;
     assert!(add(&cfg, "held", &out, false).is_err());
     drop(layer);
     add(&cfg, "held", &out, false)?;
