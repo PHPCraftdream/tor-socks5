@@ -38,6 +38,8 @@ tor-socks5 --config tor-socks5.ktav mcp-jack add operator --admin --out "$PWD/mc
 tor-socks5 --config tor-socks5.ktav mcp-jack add reader --out "$PWD/mcp-jack/reader.json"
 ```
 
+With `--url` these commands write one credential file, the transfer format of the mcp-jack SDKs, instead of the pair.
+
 `--admin` on `add` is optional; without it the identity is a non-admin reader. Point clients at the concrete configured `mcp-jack.listen` IP and port — for the loopback settings above that is `http://127.0.0.1:8765/mcp-jack` — never a wildcard or hostname alias: the listener checks `Host`, rejects `Origin` and accepts only signed `POST /mcp-jack` calls.
 
 If the admin key is lost, `tor-socks5 --config tor-socks5.ktav mcp-jack recover-admin <name> --out <file>` re-issues an admin credential, appending a fresh admin identity beside the existing ones. Use a new name and output path, then list identities and revoke the lost management key with the forwarded upstream commands:
@@ -67,7 +69,13 @@ tor-socks5 onion new manage --port 80=127.0.0.1:8765
 tor-socks5 start
 ```
 
-The client then uses `http://<address>.onion/mcp-jack` through a Tor SOCKS5 proxy, with the audience and server key of `mcp-jack info`. On a loopback address the listener accepts a valid v3 onion name as `Host`; everything else about the check stays, and every call still needs a registered key. Such a service can only be made on the machine: `onion_add` refuses the management port.
+For the Android app, write one credential file with that address while the proxy is stopped, and open it on the phone. Whoever has the file can manage the server: delete it afterwards.
+
+```sh
+tor-socks5 mcp-jack add phone --admin --url "http://<address>.onion/mcp-jack" --out "$PWD/mcp-jack/phone.json"
+```
+
+The client uses `http://<address>.onion/mcp-jack` through a Tor SOCKS5 proxy, with the audience and server key of `mcp-jack info`. On a loopback address the listener accepts a valid v3 onion name as `Host`; everything else about the check stays, and every call still needs a registered key. Such a service can only be made on the machine: `onion_add` refuses the management port.
 
 ## What clients can read
 

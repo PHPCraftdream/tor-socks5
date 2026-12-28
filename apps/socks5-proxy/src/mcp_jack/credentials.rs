@@ -372,7 +372,16 @@ pub(crate) fn info(cfg: &Config) -> Result<()> {
 /// seed at `out.seed` (`"key_format": "raw-seed"`). Both files are created
 /// directly inside the verified private directory. Refuses while another
 /// process owns the deployment; never opens or modifies the nonce history.
-pub(crate) fn add(cfg: &Config, name: &str, out: &Path, admin: bool) -> Result<()> {
+///
+/// With `url`, the address the client will use, one transfer credential is
+/// written at `out` instead: it holds everything an app needs.
+pub(crate) fn add(
+    cfg: &Config,
+    name: &str,
+    out: &Path,
+    admin: bool,
+    url: Option<&str>,
+) -> Result<()> {
     let dir = directory(cfg, false)?;
     let lock = deployment_lock(&dir)?;
     refuse_owner_markers(&dir)?;
@@ -397,7 +406,10 @@ pub(crate) fn add(cfg: &Config, name: &str, out: &Path, admin: bool) -> Result<(
         not_before: None,
         not_after: None,
     };
-    let client = client_document(cfg, &server, &seed_path)?;
+    let client = match url {
+        Some(url) => transfer_credential(cfg, &server, url, &seed)?,
+        None => client_document(cfg, &server, &seed_path)?,
+    };
     let state = FileState::open(&state_path)?;
     check_file(&state_path)?; // FileState treats missing files as empty.
     ensure!(
@@ -408,8 +420,11 @@ pub(crate) fn add(cfg: &Config, name: &str, out: &Path, admin: bool) -> Result<(
     // Reserve and sync the file pair BEFORE registering: a crash after the
     // files exist but before the commit leaves only orphan files, never a
     // registered key whose secret was never written.
-    write_pair(&client_path, &client, &seed_path, &seed[..])
-        .map_err(|error| error.context(format!("write the credential files for {name}")))?;
+    let written = match url {
+        Some(_) => write_private(&client_path, client.as_bytes()),
+        None => write_pair(&client_path, &client, &seed_path, &seed[..]),
+    };
+    written.map_err(|error| error.context(format!("write the credential files for {name}")))?;
     state
         .update(&mut |edit| {
             if edit.key_by_name(name).is_some() {
@@ -443,8 +458,12 @@ pub(crate) fn add(cfg: &Config, name: &str, out: &Path, admin: bool) -> Result<(
     writeln!(out_io, "credential name: {name}")?;
     writeln!(out_io, "credential key id: {}", signer.kid())?;
     writeln!(out_io, "credential admin: {admin}")?;
-    writeln!(out_io, "client config: {}", client_path.display())?;
-    writeln!(out_io, "client seed: {}", seed_path.display())?;
+    if url.is_some() {
+        writeln!(out_io, "client credential: {}", client_path.display())?;
+    } else {
+        writeln!(out_io, "client config: {}", client_path.display())?;
+        writeln!(out_io, "client seed: {}", seed_path.display())?;
+    }
     client_info(cfg, &server, &mut out_io)?;
     Ok(())
 }
@@ -546,7 +565,11 @@ fn output_paths(dir: &Path, out: &Path) -> Result<(PathBuf, PathBuf)> {
 
 /// The client `--config` document: a concrete endpoint, the pinned server
 /// key and a raw-seed reference to the seed file.
-fn client_document(cfg: &Config, server: &ServerSigningKey, seed_path: &Path) -> Result<String> {
+fn client_document(
+    cfg: &Config,
+    server: &ServerSigningKey,
+    seed_path: &Path,
+) -> Result<Zeroizing<String>> {
     let listen = cfg.mcp_jack.listen;
     ensure!(
         !listen.ip().is_unspecified(),
@@ -563,7 +586,30 @@ fn client_document(cfg: &Config, server: &ServerSigningKey, seed_path: &Path) ->
         "call_timeout_ms": CALL_TIMEOUT_MS,
         "encryption": if cfg.mcp_jack.encryption { "required" } else { "off" },
     }))
+    .map(Zeroizing::new)
     .context("serialize the client document")
+}
+
+/// The transfer credential of the mcp-jack SDKs for `seed`.
+fn transfer_credential(
+    cfg: &Config,
+    server: &ServerSigningKey,
+    url: &str,
+    seed: &[u8; 32],
+) -> Result<Zeroizing<String>> {
+    use mcp_jack::user_key::{server::issue_user_key, ConnectionData};
+
+    let connection = ConnectionData::new(
+        url,
+        cfg.mcp_jack.audience.as_str(),
+        encode_b64url(&server.public_key()),
+        server.kid(),
+    )
+    .map_err(|e| anyhow!("the client address {url:?} is not usable: {e}"))?;
+    let issued = issue_user_key(&connection, &mut |_| Ok(seed.to_vec()))
+        .map_err(|e| anyhow!("make the client credential: {e}"))?;
+    let text = String::from_utf8(issued.credential_bytes()).context("credential encoding")?;
+    Ok(Zeroizing::new(text))
 }
 
 /// Creates both files empty (create-new, exact 0600 on Unix), then writes

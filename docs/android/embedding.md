@@ -63,6 +63,9 @@ Pruned and auto-fetched bridge queues are independently persisted per config pat
   [mcp-jack.md](../mcp-jack.md)) of a tor-socks5 or netivri installation. It
   blocks for the network and needs no running engine. The request is JSON:
   - `{"op": "new_key"}` makes a key pair: `key` (private), `public_key`, `kid`;
+  - `{"op": "read_credential", "text": …}` reads a credential file of
+    `tor-socks5 mcp-jack add --url` or `netivri mcp-jack add` and gives `url`,
+    `audience`, `public_key` and `key`;
   - `{"op": "enroll", "server": …, "invite": …, "name": …}` registers the key
     with a one-time invite;
   - `{"op": "whoami" | "tools", "server": …}`;

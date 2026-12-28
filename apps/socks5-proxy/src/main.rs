@@ -95,12 +95,15 @@ fn main() -> Result<ExitCode> {
             match action {
                 cli::McpJackLocal::Init => mcp_jack::credentials::init(&config)?,
                 cli::McpJackLocal::Info => mcp_jack::credentials::info(&config)?,
-                cli::McpJackLocal::Add { name, out, admin } => {
-                    mcp_jack::credentials::add(&config, &name, &out, admin)?
-                }
+                cli::McpJackLocal::Add {
+                    name,
+                    out,
+                    admin,
+                    url,
+                } => mcp_jack::credentials::add(&config, &name, &out, admin, url.as_deref())?,
                 // recover-admin is always an admin credential.
-                cli::McpJackLocal::RecoverAdmin { name, out } => {
-                    mcp_jack::credentials::add(&config, &name, &out, true)?
+                cli::McpJackLocal::RecoverAdmin { name, out, url } => {
+                    mcp_jack::credentials::add(&config, &name, &out, true, url.as_deref())?
                 }
             }
             return Ok(ExitCode::SUCCESS);

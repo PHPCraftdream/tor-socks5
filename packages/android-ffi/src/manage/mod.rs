@@ -49,6 +49,7 @@ fn run(request: Request) -> Result<Value, Failure> {
     let timeout = Duration::from_millis(request.timeout_ms.clamp(1_000, 120_000));
     match request.op {
         Op::NewKey => new_key(),
+        Op::ReadCredential { text } => read_credential(&text),
         Op::Enroll {
             server,
             invite,
@@ -86,6 +87,31 @@ fn new_key() -> Result<Value, Failure> {
         "key": encode_b64url(&seed),
         "public_key": encode_b64url(&signer.public_key()),
         "kid": signer.kid(),
+    }))
+}
+
+fn read_credential(text: &str) -> Result<Value, Failure> {
+    use mcp_jack::user_key::{client::import_credential, ExpectedIdentity};
+
+    let bad = || failure("input", "this is not a credential file of a server");
+    let text = text.trim();
+    let document: Value = serde_json::from_str(text).map_err(|_| bad())?;
+    let field = |name: &str| document[name].as_str().map(str::to_owned).ok_or_else(bad);
+    let identity = ExpectedIdentity {
+        url: field("url")?,
+        aud: field("aud")?,
+        server_public_key: field("server_public_key")?,
+        server_kid: field("server_kid")?,
+    };
+    // The user chose the file, so it is the source of trust; this checks that
+    // its parts belong together.
+    import_credential(text.as_bytes(), &identity).map_err(|_| bad())?;
+    let key: Value = serde_json::from_str(&field("client_key")?).map_err(|_| bad())?;
+    Ok(json!({
+        "url": identity.url,
+        "audience": identity.aud,
+        "public_key": identity.server_public_key,
+        "key": key["d"].as_str().ok_or_else(bad)?,
     }))
 }
 
