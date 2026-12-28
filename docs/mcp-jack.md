@@ -59,6 +59,18 @@ Every enrolled user can call `server_status`. Only admins can call `config_read`
 - Tail and search return actual tracing lines as timestamp, level and message (spans, target, text and fields). **Only recognized secret patterns are masked.** Other sensitive data can remain visible and searchable. Search matches the redacted message using exactly one case-insensitive `text` or `regex` (1–256 UTF-8 bytes). `since` and `until` are inclusive RFC3339 bounds.
 - Each call scans newest first across the active file and its slots, up to 1 MiB and 8,192 lines in total (aggregate across slots), skipping partial, malformed and over-16-KiB lines. Request 1–100 entries (default 25). A page may end early because the 896 KiB budget counts both JSON and escaped text copies. `truncated` flags clipping, not pagination. Pass a non-null `next_offset` as `offset` with the same filters; appends can shift pages.
 
+## Proxy pools
+
+Admins can watch and steer the pre and post proxy pools of the running server. These tools act at once, change no file and are forgotten at restart.
+
+| Tool | Effect |
+|---|---|
+| `pool_list` | Proxies of every pool in use, by hop: protocol, address, state (`alive`, `quarantined`, `probation`), rest of the back-off, failures. Never a login or password |
+| `pool_quarantine` | Take the proxy `{hop, address}` out of rotation; background probes bring it back when it answers |
+| `pool_release` | Put the proxy `{hop, address}` back into rotation now |
+
+`hop` is `pre` or `post`, `address` is `IP:port`. A pool appears with its first connection. The change applies to every pool of that hop holding the address, whatever login it uses there. A pool with no healthy proxy left is still tried, never bypassed. `pool_quarantine` and `pool_release` are audited like the mutations below.
+
 ## Admin mutations
 
 Authenticated admins can call the following mutation tools. These tools make **persisted changes**; they make no live/runtime claim about the running proxy beyond what is stated per tool below. Configuration, bridge and onion changes **take effect after a restart**: `config_read` and the startup-derived portions of `server_status` continue to describe startup settings, not these changes, and a restart loads configuration from disk, so check the on-disk file and any required restart implications before relying on a change across restart. A bridge refresh may still occur naturally through the existing bridge-management path.

@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use client_acl::{ProxyPool, Socks5Endpoint};
-use resocks5_net::rating::{QuarantinePolicy, RatingPolicy};
+use resocks5_net::rating::{QuarantinePolicy, RatingPolicy, UpstreamState};
 use resocks5_net::rotator::{ProxyRotator, RotatorError, UpstreamProbeClaim};
 use resocks5_net::types::{ProxyConfig, ProxyProtocol};
 
@@ -51,6 +52,36 @@ pub fn proxy_config(endpoint: &Socks5Endpoint) -> Result<ProxyConfig, ScopeError
             .map_err(|_| ScopeError::InvalidCredentials),
         None => Ok(proxy),
     }
+}
+
+/// Whether a member takes part in rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MemberState {
+    /// In rotation.
+    Alive,
+    /// Out of rotation until its back-off is over.
+    Quarantined,
+    /// Back-off is over; a background probe decides.
+    Probation,
+}
+
+/// Health of one pool member. Carries no credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MemberHealth {
+    /// Proxy protocol of the member.
+    pub protocol: ProxyProtocol,
+    /// Address the member is dialed at.
+    pub address: SocketAddr,
+    /// Rotation state.
+    pub state: MemberState,
+    /// Rest of the back-off.
+    pub remaining: Duration,
+    /// Quarantines in a row.
+    pub trips: u32,
+    /// Hard failures in a row.
+    pub failures: u32,
 }
 
 /// Rotation state of one pool: ratings, quarantine and site assignments.
@@ -140,6 +171,54 @@ impl PoolScope {
             .unwrap_or(usize::MAX)
     }
 
+    /// Health of every member, in configuration order.
+    pub fn health(&self) -> Vec<MemberHealth> {
+        self.rotator
+            .health()
+            .into_iter()
+            .filter_map(|entry| {
+                Some(MemberHealth {
+                    protocol: entry.proxy.protocol,
+                    address: address_of(&entry.proxy)?,
+                    state: match entry.health.state {
+                        UpstreamState::Alive => MemberState::Alive,
+                        UpstreamState::Probation => MemberState::Probation,
+                        // Anything new in the library counts as out of rotation.
+                        _ => MemberState::Quarantined,
+                    },
+                    remaining: entry.health.remaining,
+                    trips: entry.health.trips,
+                    failures: entry.health.consecutive,
+                })
+            })
+            .collect()
+    }
+
+    /// Takes the members at `address` out of rotation; background probes bring
+    /// them back. Returns how many there are.
+    ///
+    /// A pool with no healthy member left is still tried, never bypassed.
+    pub fn quarantine(&self, address: SocketAddr) -> usize {
+        self.each_at(address, |member| {
+            self.rotator.quarantine_now(member);
+        })
+    }
+
+    /// Puts the members at `address` back into rotation. Returns how many
+    /// there are.
+    pub fn release(&self, address: SocketAddr) -> usize {
+        self.each_at(address, |member| self.rotator.record_success(member))
+    }
+
+    fn each_at(&self, address: SocketAddr, apply: impl Fn(&Arc<ProxyConfig>)) -> usize {
+        self.rotator
+            .all_proxies()
+            .iter()
+            .filter(|member| address_of(member) == Some(address))
+            .map(apply)
+            .count()
+    }
+
     /// Claims the quarantined members whose back-off is over.
     pub fn take_probe_claims(&self) -> Vec<UpstreamProbeClaim> {
         self.rotator.take_probe_claims()
@@ -169,7 +248,7 @@ impl PoolScope {
 
     #[cfg(test)]
     pub(crate) fn make_probe_due(&self, proxy: &Arc<ProxyConfig>) {
-        use resocks5_net::rating::{Health, UpstreamState};
+        use resocks5_net::rating::Health;
         use resocks5_net::rotator::UpstreamHealth;
         let health = Health::new(UpstreamState::Probation, Duration::ZERO, 1, 3);
         let restored = self
@@ -282,6 +361,11 @@ fn protocol_tag(protocol: ProxyProtocol) -> u8 {
         ProxyProtocol::Http => 1,
         ProxyProtocol::Https => 2,
     }
+}
+
+/// Members are built from literal addresses, see [`proxy_config`].
+fn address_of(proxy: &ProxyConfig) -> Option<SocketAddr> {
+    Some(SocketAddr::new(proxy.host.parse().ok()?, proxy.port))
 }
 
 fn same_member(a: &ProxyConfig, b: &ProxyConfig) -> bool {
@@ -457,6 +541,31 @@ mod tests {
         let candidates = scope.candidates("example.com");
         assert_eq!(candidates.len(), 1);
         assert!(!same_member(&candidates[0], &bad));
+    }
+
+    #[test]
+    fn a_member_is_taken_out_and_put_back_by_address() {
+        let scope = PoolScope::new(&pool(&[
+            "192.0.2.1:1080|alice:secret",
+            "[2001:db8::1]:1080",
+        ]))
+        .unwrap();
+        let address: SocketAddr = "192.0.2.1:1080".parse().unwrap();
+        assert!(scope.health().iter().all(|m| m.state == MemberState::Alive));
+
+        assert_eq!(scope.quarantine(address), 1);
+        let health = scope.health();
+        let taken = health.iter().find(|m| m.address == address).unwrap();
+        assert_eq!(taken.state, MemberState::Quarantined);
+        assert!(!taken.remaining.is_zero());
+        assert!(!format!("{health:?}").contains("secret"));
+        let left = scope.candidates("example.com");
+        assert_eq!(left.len(), 1);
+        assert_eq!(address_of(&left[0]), "[2001:db8::1]:1080".parse().ok());
+
+        assert_eq!(scope.release(address), 1);
+        assert_eq!(scope.candidates("example.com").len(), 2);
+        assert_eq!(scope.quarantine("192.0.2.9:1080".parse().unwrap()), 0);
     }
 
     #[test]

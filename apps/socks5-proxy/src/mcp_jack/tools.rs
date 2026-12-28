@@ -6,7 +6,7 @@ use mcp_jack::server::identity::VerifiedIdentity;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
-use tor_socks5_server::{ServerMetrics, ServerStatus};
+use tor_socks5_server::{PoolHop, ServerMetrics, ServerStatus};
 
 use super::{logs, manage, snapshot, Config};
 
@@ -48,6 +48,9 @@ enum Tool {
     DnsOverridesSet,
     McpJackSettingsSet,
     BridgeSettingsSet,
+    PoolList,
+    PoolQuarantine,
+    PoolRelease,
 }
 
 const TOOLS: &[Tool] = &[
@@ -74,6 +77,9 @@ const TOOLS: &[Tool] = &[
     Tool::DnsOverridesSet,
     Tool::McpJackSettingsSet,
     Tool::BridgeSettingsSet,
+    Tool::PoolList,
+    Tool::PoolQuarantine,
+    Tool::PoolRelease,
 ];
 
 impl Tool {
@@ -102,6 +108,9 @@ impl Tool {
             Self::DnsOverridesSet => "dns_overrides_set",
             Self::McpJackSettingsSet => "mcp_jack_settings_set",
             Self::BridgeSettingsSet => "bridge_settings_set",
+            Self::PoolList => "pool_list",
+            Self::PoolQuarantine => "pool_quarantine",
+            Self::PoolRelease => "pool_release",
         }
     }
     fn allowed(self, identity: &VerifiedIdentity) -> bool {
@@ -157,6 +166,9 @@ impl Tool {
             Self::DnsOverridesSet => "Replace the DNS overrides.",
             Self::McpJackSettingsSet => "Disable the mcp-jack management endpoint; accepts only enabled=false.",
             Self::BridgeSettingsSet => "Set a bridge pool setting by allowlisted bridges.* key.",
+            Self::PoolList => "List the proxies of the pre and post pools in use with their health. No credentials.",
+            Self::PoolQuarantine => "Take a pool proxy out of rotation now; background probes bring it back. Not persisted.",
+            Self::PoolRelease => "Put a quarantined pool proxy back into rotation now. Not persisted.",
         };
         let required: &[&str] = match self {
             Self::UserAdd | Self::UserSetPassword => &["name", "password"],
@@ -172,11 +184,20 @@ impl Tool {
             Self::DnsOverridesSet => &["overrides"],
             Self::McpJackSettingsSet => &["enabled"],
             Self::BridgeSettingsSet => &["key", "value"],
+            Self::PoolQuarantine | Self::PoolRelease => &["hop", "address"],
             _ => &[],
         };
         let props = match self {
-            Self::UserList | Self::OnionList | Self::BridgeList | Self::Status | Self::Config => {
+            Self::UserList
+            | Self::OnionList
+            | Self::BridgeList
+            | Self::Status
+            | Self::Config
+            | Self::PoolList => {
                 json!({})
+            }
+            Self::PoolQuarantine | Self::PoolRelease => {
+                json!({"hop":{"enum":["pre","post"]},"address":{"type":"string","description":"IP:port"}})
             }
             Self::UserAdd => {
                 json!({"name":{"type":"string"},"password":{"type":"string"},"allow_onion":{"type":"boolean"}})
@@ -208,6 +229,22 @@ impl Tool {
         };
         json!({"name":self.name(),"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
     }
+}
+
+const NO_POOLS: &str = "Pools are unavailable until the server runs";
+
+fn pool_target(args: &Value) -> Result<(PoolHop, std::net::SocketAddr), &'static str> {
+    const EXPECTED: &str = "Expected hop pre or post and address IP:port";
+    if args.as_object().is_none_or(|fields| fields.len() != 2) {
+        return Err(EXPECTED);
+    }
+    let hop = match args["hop"].as_str() {
+        Some("pre") => PoolHop::Pre,
+        Some("post") => PoolHop::Post,
+        _ => return Err(EXPECTED),
+    };
+    let address = args["address"].as_str().and_then(|text| text.parse().ok());
+    Ok((hop, address.ok_or(EXPECTED)?))
 }
 
 pub(super) fn list(identity: &VerifiedIdentity) -> Value {
@@ -268,7 +305,7 @@ impl Tools {
             .as_object()
             .ok_or((-32602, "Expected object arguments"))?;
         let result = match tool {
-            Tool::Status | Tool::Config if !fields.is_empty() => {
+            Tool::Status | Tool::Config | Tool::PoolList if !fields.is_empty() => {
                 return Err((-32602, "Unexpected arguments"));
             }
             Tool::Status => {
@@ -277,6 +314,13 @@ impl Tools {
                 Ok(snapshot::status(&self.cfg, &status, metrics.as_ref()))
             }
             Tool::Config => Ok(snapshot::config(&self.cfg)),
+            Tool::PoolList => match self.metrics.borrow().as_ref() {
+                Some(metrics) => Ok(snapshot::pools(metrics.pools())),
+                None => Err(NO_POOLS),
+            },
+            Tool::PoolQuarantine | Tool::PoolRelease => {
+                self.change_pool(identity, tool, &args).await
+            }
             Tool::LogTail | Tool::LogSearch => {
                 self.read_logs(args, matches!(tool, Tool::LogTail)).await
             }
@@ -351,6 +395,42 @@ impl Tools {
             .await
             .and_then(Result::ok)
             .ok_or("Management worker failed")?
+    }
+
+    /// Cancel semantics as in [`Self::manage`].
+    async fn change_pool(
+        &self,
+        identity: &VerifiedIdentity,
+        tool: Tool,
+        args: &Value,
+    ) -> Result<Value, &'static str> {
+        let (hop, address) = pool_target(args)?;
+        let metrics = self.metrics.borrow().clone().ok_or(NO_POOLS)?;
+        let audit = Arc::clone(&self.audit);
+        let actor = identity.kid().to_owned();
+        let mut jobs = JoinSet::new();
+        jobs.spawn_blocking(move || {
+            audit
+                .record(&actor, tool.name(), "intent", "pending")
+                .map_err(|_| "Audit unavailable; the pool was not changed")?;
+            let changed = if matches!(tool, Tool::PoolQuarantine) {
+                metrics.pools().quarantine(hop, address)
+            } else {
+                metrics.pools().release(hop, address)
+            };
+            let status = if changed > 0 { "success" } else { "failure" };
+            audit
+                .record(&actor, tool.name(), "outcome", status)
+                .map_err(|_| "Could not audit outcome; check pool_list before retrying")?;
+            if changed == 0 {
+                return Err("No such proxy in a pool in use");
+            }
+            Ok(json!({ "changed": changed }))
+        });
+        jobs.join_next()
+            .await
+            .and_then(Result::ok)
+            .ok_or("Pool worker failed")?
     }
 
     /// Cancel-safe: dropping the set aborts queued work. A started blocking

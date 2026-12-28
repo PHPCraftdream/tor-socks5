@@ -204,6 +204,8 @@ async fn run_server_body(
     let metrics = crate::ServerMetrics::new(
         ctx.egress.is_none(),
         ctx.cfg.dns_server.enabled.then(|| ctx.dns_rx.clone()),
+        ctx.pre_scopes_live.clone(),
+        ctx.post_pools_live.clone(),
     );
     (ctx.on_ready)(crate::api::Ready::Metrics(metrics.clone()));
     ctx.metrics = Some(metrics);

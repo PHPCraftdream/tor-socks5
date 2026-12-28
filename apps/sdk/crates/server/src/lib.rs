@@ -55,8 +55,8 @@ mod user_registry_refresh;
 mod upstream;
 
 pub use api::{
-    DnsStartupPolicy, PtBinary, Server, ServerBuilder, ServerError, ServerHandle, ServerMetrics,
-    ServerStage, ServerStatus,
+    DnsStartupPolicy, PoolControl, PoolHop, PtBinary, Server, ServerBuilder, ServerError,
+    ServerHandle, ServerMetrics, ServerStage, ServerStatus,
 };
 pub use config::Config;
 
