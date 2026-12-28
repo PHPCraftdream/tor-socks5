@@ -99,7 +99,7 @@ dependencies = [
  "libc",
  "persist-lock",
  "ptrs-gesher-bridge-line",
- "resocks5-net",
+ "resocks5-net 0.6.0",
  "rusqlite",
  "rustls",
  "tempfile",
@@ -298,7 +298,7 @@ dependencies = [
  "arti-client",
  "futures",
  "ptrs-gesher-bridge-line",
- "resocks5-net",
+ "resocks5-net 0.6.0",
  "rustls",
  "tempfile",
  "thiserror 2.0.18",
@@ -4448,7 +4448,7 @@ dependencies = [
  "ptrs-gesher-core",
  "ptrs-gesher-obfs4",
  "ptrs-gesher-webtunnel",
- "resocks5-net",
+ "resocks5-net 0.5.2",
  "safelog",
  "socket2",
  "thiserror 2.0.18",
@@ -4831,6 +4831,26 @@ name = "resocks5-net"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2f1d32caed004907f2c90c5050641b3604b517f5bba1f9dafcfdf7cb4f00a06"
+dependencies = [
+ "argon2 0.6.0",
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "getrandom 0.4.3",
+ "hkdf",
+ "hmac 0.13.0",
+ "sha2 0.11.1",
+ "socket2",
+ "subtle",
+ "tokio",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "resocks5-net"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75d5dcb64dbb689f5ad3af0b0abffa5b23e101f02b304afde18ce7f208d03951"
 dependencies = [
  "argon2 0.6.0",
  "base64 0.23.1",
@@ -7454,7 +7474,7 @@ name = "tor-socks5-client-acl"
 version = "0.2.0"
 dependencies = [
  "ktav",
- "resocks5-net",
+ "resocks5-net 0.6.0",
  "serde",
 ]
 
@@ -7536,7 +7556,7 @@ dependencies = [
 name = "tor-socks5-proto"
 version = "0.2.0"
 dependencies = [
- "resocks5-net",
+ "resocks5-net 0.6.0",
  "tokio",
 ]
 
@@ -7546,7 +7566,7 @@ version = "0.2.0"
 dependencies = [
  "idna",
  "psl",
- "resocks5-net",
+ "resocks5-net 0.6.0",
  "tokio",
  "tokio-util",
  "tor-socks5-client-acl",
@@ -7597,7 +7617,7 @@ dependencies = [
  "ktav",
  "persist-lock",
  "ptrs-gesher-bridge-line",
- "resocks5-net",
+ "resocks5-net 0.6.0",
  "rustls",
  "socket2",
  "tempfile",

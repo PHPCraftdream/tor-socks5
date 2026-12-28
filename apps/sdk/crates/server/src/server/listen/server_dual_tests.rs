@@ -28,7 +28,6 @@ fn test_egress(listener: &TcpListener) -> Egress {
 async fn http_auth_and_onion_refusals_never_dial_upstream() {
     const BASIC_CHALLENGE: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"resocks5\"\r\nContent-Length: 0\r\n\r\n";
     const BASIC_CLOSE: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"resocks5\"\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    const BARE_CLOSE: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
     const FORBIDDEN: &[u8] =
         b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
@@ -71,7 +70,7 @@ async fn http_auth_and_onion_refusals_never_dial_upstream() {
             "example.com:443",
             "Proxy-Authorization: Basic YWxpY2U6cHc=\r\n",
             false,
-            BARE_CLOSE,
+            FORBIDDEN,
             true,
         ),
         (

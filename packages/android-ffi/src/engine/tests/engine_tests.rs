@@ -356,7 +356,7 @@ async fn jni_http_auth_policy_and_upstream_failure_replies() {
     for (input, configured, block, expected, dials, success) in [
         ("CONNECT example.com:443 HTTP/1.1\r\n\r\n", true, false, 407, false, false),
         ("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6V1JPTkc=\r\n\r\n", true, false, 407, false, false),
-        ("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6aHVudGVyMg==\r\n\r\n", false, false, 407, false, false),
+        ("CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6aHVudGVyMg==\r\n\r\n", false, false, 403, false, false),
         ("CONNECT example.ONION.:443 HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6aHVudGVyMg==\r\n\r\n", true, true, 403, false, true),
         ("CONNECT example.onion:443 HTTP/1.1\r\n\r\n", false, false, 502, true, false),
         ("CONNECT example.onion.evil.com:443 HTTP/1.1\r\n\r\n", false, true, 502, true, false),
