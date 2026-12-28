@@ -894,7 +894,6 @@ async fn production_handler_cancelled_initialization_reuses_job_and_releases_lea
 
 #[tokio::test]
 async fn production_handler_reload_waits_through_alternate_dial() {
-    use std::future::Future;
     tokio::time::timeout(Duration::from_secs(60), async {
         let dir = tempfile::tempdir().unwrap();
         let (settings, handle, mut registry, path, mut users, auth) = handler_setup(dir.path());
@@ -933,24 +932,9 @@ async fn production_handler_reload_waits_through_alternate_dial() {
         users.save(&path).unwrap();
         let state = auth.clone();
         let mut reload = AbortOnDrop(tokio::task::spawn_blocking(move || state.reload()));
-        loop {
-            let mut admission = Box::pin(auth.admit(&proof));
-            let queued = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(match admission.as_mut().poll(cx) {
-                    std::task::Poll::Pending => true,
-                    std::task::Poll::Ready(Some(lease)) => {
-                        drop(lease);
-                        false
-                    }
-                    std::task::Poll::Ready(None) => panic!("proof устарел до освобождения lease"),
-                })
-            })
-            .await;
-            drop(admission);
+        // The new policy applies at once, while the reload waits for the parked dial.
+        while auth.admit(&proof).await.is_some() {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            if queued {
-                break;
-            }
         }
         assert!(!reload.0.is_finished());
         release_tx.send(()).unwrap();

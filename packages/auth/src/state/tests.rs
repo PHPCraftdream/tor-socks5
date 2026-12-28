@@ -747,6 +747,7 @@ fn duplicate_names_resolve_to_first_user_only() {
             users: vec![first, second],
         },
         Arc::new(()),
+        Arc::default(),
     );
     // First-match: the index resolves to the EARLIER record only.
     assert!(std::ptr::eq(

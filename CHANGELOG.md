@@ -99,6 +99,7 @@ one at a time; where a lossless edit does not exist, that part is replaced as a 
 
 ### Fixed
 
+- Authenticated logins no longer stall behind a slow connection. The users registry is polled every three seconds, and each poll, even of an unchanged file, waited for every pending dial while new logins queued behind it and failed after 30 seconds. Admission now never waits; a changed registry applies at once and the reload waits only for the dials admitted before it.
 - Android engine: a failed connection is logged by its error kind only; the destination host and port no longer reach the system log.
 - Android engine: a connection closed by either side is no longer reported as `data relay failed: Stream not connected`, and bytes sent by the client after the remote ended the stream no longer cut off the rest of the answer. A client that keeps its side open after that is let go after 5 seconds.
 - Android engine: arti's own directory upkeep no longer reports the running engine as blocked.
