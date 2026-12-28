@@ -1,10 +1,13 @@
 use super::*;
 use crate::{compute_hash, User};
-use std::future::Future;
 use std::sync::{mpsc, Mutex};
 use std::time::{Duration, Instant};
 
 const LIMIT: Duration = Duration::from_secs(15);
+
+fn gate(state: &AuthState) -> Arc<AsyncRwLock<()>> {
+    state.users.read().unwrap().gate.clone()
+}
 
 fn user(name: &str, hash: &str) -> User {
     User {
@@ -81,7 +84,7 @@ fn late_verification_keeps_old_generation() {
 }
 
 #[test]
-fn lease_blocks_queued_publication_until_dropped() {
+fn publication_is_visible_at_once_and_waits_for_admitted_leases() {
     let cfg = UsersConfig {
         users: vec![user("alice", &compute_hash("pw").unwrap())],
     };
@@ -96,18 +99,42 @@ fn lease_blocks_queued_publication_until_dropped() {
         done.send(()).unwrap();
     });
     let deadline = Instant::now() + LIMIT;
-    while state.gate.try_read().is_ok() {
-        assert!(Instant::now() < deadline, "публикация не встала в очередь");
+    while rt.block_on(state.admit(&proof)).is_some() {
+        assert!(Instant::now() < deadline, "публикация не стала видна");
         std::thread::yield_now();
     }
-    assert!(matches!(result.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    // A new login is admitted while the old dial is still in flight.
+    let fresh = state.verify_proof("alice", "pw").unwrap();
+    assert!(rt.block_on(state.admit(&fresh)).is_some());
+    assert!(result.recv_timeout(Duration::from_millis(100)).is_err());
     drop(lease);
     result.recv_timeout(LIMIT).unwrap();
-    assert!(rt.block_on(state.admit(&proof)).is_none());
 }
 
 #[test]
-fn publication_first_and_pending_admit_cancellation() {
+fn unchanged_reload_does_not_wait_for_leases() {
+    let path = path();
+    let cfg = UsersConfig {
+        users: vec![user("alice", &compute_hash("pw").unwrap())],
+    };
+    cfg.save(&path).unwrap();
+    let state = Arc::new(AuthState::build_persistent(&cfg, path.clone()).unwrap());
+    let proof = state.verify_proof("alice", "pw").unwrap();
+    let rt = runtime();
+    let lease = rt.block_on(state.admit(&proof)).unwrap();
+    let worker = state.clone();
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(worker.reload_with_validation().is_ok()).unwrap();
+    });
+    assert!(result.recv_timeout(LIMIT).unwrap());
+    assert!(rt.block_on(state.admit(&proof)).is_some());
+    drop(lease);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn init_login_skips_the_wait_and_the_next_reload_keeps_it() {
     let path = path();
     let cfg = UsersConfig {
         users: vec![
@@ -117,7 +144,42 @@ fn publication_first_and_pending_admit_cancellation() {
     };
     cfg.save(&path).unwrap();
     let state = Arc::new(AuthState::build_persistent(&cfg, path.clone()).unwrap());
-    let proof = Arc::new(state.verify_proof("alice", "pw").unwrap());
+    let proof = state.verify_proof("alice", "pw").unwrap();
+    let rt = runtime();
+    let lease = rt.block_on(state.admit(&proof)).unwrap();
+
+    let worker = state.clone();
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(worker.verify_proof("bob", "pw").is_some())
+            .unwrap();
+    });
+    assert!(result.recv_timeout(LIMIT).unwrap());
+
+    // The lease predates the init login and still holds back a reload.
+    let worker = state.clone();
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        done.send(worker.reload().is_ok()).unwrap();
+    });
+    assert!(result.recv_timeout(Duration::from_millis(500)).is_err());
+    drop(lease);
+    assert!(result.recv_timeout(LIMIT).unwrap());
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn admission_does_not_wait_for_a_publication_in_progress() {
+    let path = path();
+    let cfg = UsersConfig {
+        users: vec![
+            user("alice", &compute_hash("pw").unwrap()),
+            user("bob", INIT_SENTINEL),
+        ],
+    };
+    cfg.save(&path).unwrap();
+    let state = Arc::new(AuthState::build_persistent(&cfg, path.clone()).unwrap());
+    let proof = state.verify_proof("alice", "pw").unwrap();
     let (entered, wait) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     let resume = Mutex::new(resume);
@@ -134,39 +196,15 @@ fn publication_first_and_pending_admit_cancellation() {
     });
     wait.recv_timeout(LIMIT).unwrap();
     let rt = runtime();
-    rt.block_on(async {
-        let worker = state.clone();
-        let task_proof = proof.clone();
-        let (queued, observed) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(async move {
-            let mut future = Box::pin(worker.admit(&task_proof));
-            let mut queued = Some(queued);
-            std::future::poll_fn(move |cx| {
-                let result = future.as_mut().poll(cx);
-                if result.is_pending() {
-                    if let Some(queued) = queued.take() {
-                        let _ = queued.send(());
-                    }
-                }
-                result
-            })
-            .await
-        });
-        tokio::time::timeout(LIMIT, observed)
-            .await
-            .unwrap()
-            .unwrap();
-        task.abort();
-        assert!(
-            matches!(tokio::time::timeout(LIMIT, task).await.unwrap(), Err(e) if e.is_cancelled())
-        );
-        release.send(()).unwrap();
-    });
+    // The old snapshot is still the live one, so its proof is admitted.
+    let admitted = rt.block_on(async { tokio::time::timeout(LIMIT, state.admit(&proof)).await });
+    assert!(admitted.unwrap().is_some());
+    release.send(()).unwrap();
     assert!(result.recv_timeout(LIMIT).unwrap());
     assert!(rt.block_on(state.admit(&proof)).is_none());
     let fresh_proof = state.verify_proof("alice", "pw").unwrap();
     assert!(rt.block_on(state.admit(&fresh_proof)).is_some());
-    assert!(state.gate.try_write().is_ok());
+    assert!(gate(&state).try_write().is_ok());
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
@@ -187,14 +225,14 @@ fn task_cancellation_drops_held_lease() {
             std::future::pending::<()>().await;
         });
         tokio::time::timeout(LIMIT, wait).await.unwrap().unwrap();
-        assert!(state.gate.try_write().is_err());
+        assert!(gate(&state).try_write().is_err());
         task.abort();
         assert!(tokio::time::timeout(LIMIT, task)
             .await
             .unwrap()
             .unwrap_err()
             .is_cancelled());
-        assert!(state.gate.try_write().is_ok());
+        assert!(gate(&state).try_write().is_ok());
     });
 }
 

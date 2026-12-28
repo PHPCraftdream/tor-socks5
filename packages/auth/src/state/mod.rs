@@ -22,7 +22,7 @@
 //!   accepted and the credential cached. If the write-back fails, the
 //!   login is refused, nothing is cached, and the account stays in
 //!   `init`, still claimable by a later client.
-//!   Публикация и сохранение сериализованы через gate, поэтому
+//!   Публикация и сохранение сериализованы через мьютекс, поэтому
 //!   concurrent resolutions of different `init` accounts cannot write
 //!   an older snapshot over a newer one. Every writer of the registry —
 //!   this TOFU write-back and every CLI `tor-socks5 users ...`
@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock as AsyncRwLock};
 
 use anyhow::Result;
@@ -135,7 +135,7 @@ impl CredentialProof {
 }
 
 /// Политика снимка; удерживайте lease до завершения подключения.
-#[must_use = "the lease holds the publication until the connection is finished"]
+#[must_use = "a reload waits for the leases of the snapshot it replaces"]
 pub struct AdmissionLease {
     _guard: OwnedRwLockReadGuard<()>,
     name: String,
@@ -171,6 +171,10 @@ impl AdmissionLease {
 struct Snapshot {
     config: UsersConfig,
     generation: Arc<()>,
+    /// Read-held by every dial admitted since the last reload. Only a gate
+    /// that a reload has already replaced is ever write-locked, so admission
+    /// never waits.
+    gate: Arc<AsyncRwLock<()>>,
     /// `name -> position of the FIRST user with that name` in
     /// `config.users`, built once per snapshot so `find` is O(1).
     /// Duplicates index only the earliest position, matching the old
@@ -178,7 +182,7 @@ struct Snapshot {
     index: HashMap<String, usize>,
 }
 impl Snapshot {
-    fn new(config: UsersConfig, generation: Arc<()>) -> Self {
+    fn new(config: UsersConfig, generation: Arc<()>, gate: Arc<AsyncRwLock<()>>) -> Self {
         let mut index = HashMap::with_capacity(config.users.len());
         for (pos, user) in config.users.iter().enumerate() {
             index.entry(user.name.clone()).or_insert(pos);
@@ -186,6 +190,7 @@ impl Snapshot {
         Self {
             config,
             generation,
+            gate,
             index,
         }
     }
@@ -210,6 +215,11 @@ impl std::ops::Deref for Snapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeerPolicyDenied;
 
+/// Wait until the dials holding a replaced gate are over.
+fn drain(retired: &AsyncRwLock<()>) {
+    drop(retired.blocking_write());
+}
+
 /// Snapshot-style authenticator. Cheap to share between connections via
 /// `Arc<AuthState>`; cache writes are lock-free (`DashMap`) and the
 /// rarely-taken registry write-lock only fires when an `init` account
@@ -219,7 +229,8 @@ pub struct AuthState {
     /// user's hash in place and we re-serialise the whole thing to disk.
     users: RwLock<Snapshot>,
     issuer: Arc<()>,
-    gate: Arc<AsyncRwLock<()>>,
+    /// Serialises publishers; admission does not take it.
+    publication: Mutex<()>,
     /// `name -> (PHC hash snapshot, HMAC)` of the last accepted
     /// credential. Consulted before the real Argon2id verify; a hit
     /// requires both an HMAC match and an identical hash snapshot.
@@ -272,9 +283,13 @@ impl AuthState {
         getrandom::getrandom(&mut server_secret)
             .map_err(|e| anyhow::anyhow!("draw server_secret from OS RNG: {e}"))?;
         Ok(Self {
-            users: RwLock::new(Snapshot::new(cfg.clone(), Arc::new(()))),
+            users: RwLock::new(Snapshot::new(
+                cfg.clone(),
+                Arc::new(()),
+                Arc::new(AsyncRwLock::new(())),
+            )),
             issuer: Arc::new(()),
-            gate: Arc::new(AsyncRwLock::new(())),
+            publication: Mutex::new(()),
             cache: DashMap::new(),
             server_secret,
             users_path,
@@ -296,7 +311,7 @@ impl AuthState {
         let _ = self.verify_hook.set(f);
     }
 
-    /// Вызывается перед сохранением под gate; только для тестов.
+    /// Вызывается перед сохранением под мьютексом публикации; только для тестов.
     #[cfg(test)]
     pub(crate) fn set_save_hook(&self, f: Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>) {
         let _ = self.save_hook.set(f);
@@ -490,46 +505,61 @@ impl AuthState {
         }
     }
 
-    /// Перечитывает диск только в блокирующем потоке: PathLock → gate → users.
-    /// Чтение выполняется под обоими замками; ошибка не меняет снимок.
+    /// Перечитывает диск только в блокирующем потоке:
+    /// PathLock → publication → users. Ошибка не меняет снимок.
     /// Отсутствующий путь — ошибка; отсутствующий файл означает пустой реестр.
+    /// Новый снимок виден сразу; возврат — после подключений, допущенных с
+    /// прошлого перечитывания.
     pub fn reload(&self) -> Result<()> {
         let path = self
             .users_path
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("registry path is not set"))?;
-        let _file_lock = PathLock::acquire(path)?;
-        let _gate = self.gate.blocking_write();
+        let file_lock = PathLock::acquire(path)?;
+        let publication = self.publishing();
         let config = UsersConfig::load(path)?;
-        self.publish_validated(config)?;
+        self.validate_candidate(&config)?;
+        let (_, retired) = self.publish_and_retire(config);
+        drop(publication);
+        drop(file_lock);
+        drain(&retired);
         Ok(())
     }
 
     /// Reload with the stored publication validator applied to the loaded
     /// candidate before publication, without re-reading the disk beyond
     /// the single candidate load. Validation runs while the
-    /// cross-process transaction lock and the in-process write gate are
+    /// cross-process transaction lock and the publication mutex are
     /// held, so a rejected candidate never becomes visible; a failed
     /// validation preserves the current snapshot and its cache. A candidate
     /// equal to the live snapshot is not re-published (and not
     /// re-validated), so in-flight proofs issued against that snapshot
-    /// stay admitted.
+    /// stay admitted, and nothing waits for them.
     /// Only for blocking threads, like [`reload`](Self::reload).
     pub fn reload_with_validation(&self) -> Result<()> {
         let path = self
             .users_path
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("registry path is not set"))?;
-        let _file_lock = PathLock::acquire_bounded(path, persist_lock::CLI_LOCK_WAIT)?;
-        let _gate = self.gate.blocking_write();
+        let file_lock = PathLock::acquire_bounded(path, persist_lock::CLI_LOCK_WAIT)?;
+        let publication = self.publishing();
         let config = UsersConfig::load(path)?;
         let unchanged = self.users.read().expect("auth users lock poisoned").users == config.users;
         if unchanged {
             return Ok(());
         }
         self.validate_candidate(&config)?;
-        self.publish(config);
+        let (_, retired) = self.publish_and_retire(config);
+        drop(publication);
+        drop(file_lock);
+        drain(&retired);
         Ok(())
+    }
+
+    fn publishing(&self) -> MutexGuard<'_, ()> {
+        self.publication
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Publish a candidate through the single validation path. A rejected
@@ -541,34 +571,48 @@ impl AuthState {
 
     #[cfg(test)]
     fn replace_snapshot(&self, cfg: &UsersConfig) {
-        let _gate = self.gate.blocking_write();
-        self.publish(cfg.clone());
+        let publication = self.publishing();
+        let (_, retired) = self.publish_and_retire(cfg.clone());
+        drop(publication);
+        drain(&retired);
     }
 
+    /// Publish and keep the gate: dials already admitted stay counted until
+    /// the next reload.
     fn publish(&self, config: UsersConfig) -> Arc<()> {
+        let mut users = self.users.write().expect("auth users lock poisoned");
+        self.swap_snapshot(&mut users, config)
+    }
+
+    /// Publish and hand back the gate of the dials admitted so far.
+    fn publish_and_retire(&self, config: UsersConfig) -> (Arc<()>, Arc<AsyncRwLock<()>>) {
+        let mut users = self.users.write().expect("auth users lock poisoned");
+        let generation = self.swap_snapshot(&mut users, config);
+        let retired = std::mem::replace(&mut users.gate, Arc::new(AsyncRwLock::new(())));
+        (generation, retired)
+    }
+
+    fn swap_snapshot(&self, users: &mut Snapshot, config: UsersConfig) -> Arc<()> {
         let generation = Arc::new(());
-        let snapshot = Snapshot::new(config, generation.clone());
-        {
-            let mut users = self.users.write().expect("auth users lock poisoned");
-            // Under the write guard that swaps the snapshot: drop cache
-            // entries whose account is removed, disabled, or
-            // hash-rotated; unchanged entries stay warm.
-            self.cache.retain(|name, entry| {
-                snapshot
-                    .find(name)
-                    .is_some_and(|u| u.is_enabled && u.hash == entry.hash_snapshot)
-            });
-            *users = snapshot;
-        }
+        let snapshot = Snapshot::new(config, generation.clone(), users.gate.clone());
+        // Under the write guard that swaps the snapshot: drop cache
+        // entries whose account is removed, disabled, or
+        // hash-rotated; unchanged entries stay warm.
+        self.cache.retain(|name, entry| {
+            snapshot
+                .find(name)
+                .is_some_and(|u| u.is_enabled && u.hash == entry.hash_snapshot)
+        });
+        *users = snapshot;
         generation
     }
 
     /// Проверяет proof и выдаёт lease, удерживаемый до завершения dial.
-    /// Отмена ожидания освобождает очередь; сброс lease освобождает gate.
-    /// Публикация ждёт lease; после неё старый proof не допускается.
+    /// Допуск никогда не ждёт: ни подключений, ни публикации.
+    /// После публикации старый proof не допускается; перечитывание
+    /// возвращается после сброса выданных lease.
     /// Уже завершённые подключения публикация не отзывает.
     pub async fn admit(&self, proof: &CredentialProof) -> Option<AdmissionLease> {
-        let gate = self.gate.clone().read_owned().await;
         let snapshot = self.users.read().expect("auth users lock poisoned");
         if !Arc::ptr_eq(&proof.issuer, &self.issuer)
             || !Arc::ptr_eq(&proof.generation, &snapshot.generation)
@@ -576,6 +620,8 @@ impl AuthState {
             return None;
         }
         let user = snapshot.find(&proof.name).filter(|u| u.is_enabled)?;
+        // The current gate has no writer: retiring it needs the users lock.
+        let gate = snapshot.gate.clone().try_read_owned().ok()?;
         Some(AdmissionLease {
             _guard: gate,
             name: proof.name.clone(),
@@ -635,7 +681,7 @@ impl AuthState {
         }
     }
 
-    /// TOFU: PathLock, gate, users; только блокирующий поток.
+    /// TOFU: PathLock, publication, users; только блокирующий поток.
     fn resolve_init(
         &self,
         name: &str,
@@ -672,7 +718,7 @@ impl AuthState {
             }
             None => None,
         };
-        let gate = self.gate.blocking_write();
+        let publication = self.publishing();
         let mut current = match &self.users_path {
             Some(path) => match UsersConfig::load(path) {
                 Ok(config) => config,
@@ -711,7 +757,7 @@ impl AuthState {
                 let Ok(generation) = self.publish_validated(current) else {
                     return Ok(None);
                 };
-                drop(gate);
+                drop(publication);
                 drop(file_lock);
                 return Ok(self
                     .verify_with_cache(name, password, &hash)
@@ -743,7 +789,7 @@ impl AuthState {
             tracing::info!(name = %name, peer = ?peer, "auth: init account accepted (no persistence configured)");
         }
         let generation = self.publish(current);
-        drop(gate);
+        drop(publication);
         drop(file_lock);
         self.cache_if_current(name, &new_hash, self.hmac(name, password));
         Ok(Some(generation))

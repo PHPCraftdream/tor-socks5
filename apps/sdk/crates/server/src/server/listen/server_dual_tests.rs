@@ -588,26 +588,7 @@ async fn lease_blocks_reload_until_upstream_connect_is_cancelled() {
             reload_state.reload()
         });
         started_rx.await.unwrap();
-        // Pending нового читателя означает, что writer уже в очереди gate.
-        loop {
-            let mut admission = Box::pin(state.admit(&proof));
-            let queued = std::future::poll_fn(|cx| {
-                std::task::Poll::Ready(match admission.as_mut().poll(cx) {
-                    std::task::Poll::Pending => true,
-                    std::task::Poll::Ready(Some(lease)) => {
-                        drop(lease);
-                        false
-                    }
-                    std::task::Poll::Ready(None) => panic!("proof устарел до освобождения lease"),
-                })
-            })
-            .await;
-            drop(admission);
-            if queued {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        wait_until_published(&state, &proof).await;
         assert!(!publication.is_finished());
         handler.abort();
         assert!(handler.await.unwrap_err().is_cancelled());
@@ -725,25 +706,9 @@ impl Drop for AbortHandler {
     }
 }
 
-/// cancel-safe: yes — отмена удаляет ожидающего читателя из очереди.
-async fn observe_queued_writer(state: &AuthState, proof: &auth::CredentialProof) {
-    loop {
-        let mut admission = Box::pin(state.admit(proof));
-        let queued = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(match admission.as_mut().poll(cx) {
-                std::task::Poll::Pending => true,
-                std::task::Poll::Ready(Some(lease)) => {
-                    drop(lease);
-                    false
-                }
-                std::task::Poll::Ready(None) => panic!("proof устарел до освобождения lease"),
-            })
-        })
-        .await;
-        drop(admission);
-        if queued {
-            break;
-        }
+/// Новый снимок виден сразу, хотя reload ещё ждёт прежний lease.
+async fn wait_until_published(state: &AuthState, proof: &auth::CredentialProof) {
+    while state.admit(proof).await.is_some() {
         tokio::task::yield_now().await;
     }
 }
@@ -892,7 +857,7 @@ async fn tor_handler_routes_and_releases_admission_on_error_or_cancel() {
                         reload_state.reload()
                     });
                     started_rx.await.unwrap();
-                    observe_queued_writer(&state, &proof).await;
+                    wait_until_published(&state, &proof).await;
                     assert!(!publication.is_finished());
                     if cancel {
                         handler.0.abort();
