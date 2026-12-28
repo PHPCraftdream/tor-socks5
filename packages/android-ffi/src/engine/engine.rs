@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -455,7 +455,7 @@ async fn engine_async(
     // Create a shared callback that updates status AND emits to Java
     // Set once `engine_async` itself has declared the engine On (see the explicit
     // `set_final_status(EngineStatus::On(..))` below `verify_live_circuit`'s success), and
-    // checked inside `callback` below to suppress any later `Progress` event.
+    // checked by `bootstrap::event_sink` to suppress any later `Progress` event.
     //
     // Without this, a real, sustained bug follows: `forward_bootstrap_events`'s subscription
     // is documented to stop delivering once "ready" fires, but that stream and our own
@@ -473,47 +473,15 @@ async fn engine_async(
     // not depend on arti's internal directory-freshness bookkeeping fluctuating.
     let reached_ready = Arc::new(AtomicBool::new(false));
 
-    let callback: BootstrapEventCallback = Arc::new({
-        let cb = Arc::clone(&java_callback);
-        let failed_flag = Arc::clone(&failed_already_emitted);
-        let last_progress = Arc::new(AtomicU8::new(0));
-        let reached_ready = Arc::clone(&reached_ready);
-        move |event| {
-            if bootstrap::is_upkeep(&event, reached_ready.load(Ordering::SeqCst)) {
-                return;
-            }
-            // Update status based on event
-            match &event {
-                BootstrapEvent::Progress(fraction, _status_text) => {
-                    let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
-                    // Arti reports progress from several concurrent directory/guard tasks.
-                    // Their callbacks can arrive out of order (for example 80% handshake,
-                    // then a 15% consensus update). Never make the user-visible status go
-                    // backwards or overwrite a later stage with an older one.
-                    let previous = last_progress.fetch_max(pct, Ordering::SeqCst);
-                    if pct < previous {
-                        return;
-                    }
-                    set_final_status(EngineStatus::Starting(pct));
-                }
-                BootstrapEvent::Ready => {
-                    // Suppress the bootstrap watcher event; readiness is emitted after the listener is bound.
-                    return;
-                }
-                BootstrapEvent::Blocked(_) => {
-                    // Blocked is non-fatal, don't change status
-                }
-                BootstrapEvent::Failed(_) => {
-                    // bootstrap_with_notify already relayed this; tell
-                    // engine_main's catch-all not to emit a second onFailed
-                    // for the same error.
-                    failed_flag.store(true, Ordering::SeqCst);
-                }
-            }
-            // Emit to Java
-            cb.emit(event);
-        }
-    });
+    let callback = bootstrap::event_sink(
+        Arc::clone(&reached_ready),
+        Arc::clone(&failed_already_emitted),
+        set_final_status,
+        {
+            let java = Arc::clone(&java_callback);
+            move |event| java.emit(event)
+        },
+    );
 
     // Full, pristine set of configured bridges -- captured before the probe below narrows
     // `settings.bridges` down to just the ones alive at bootstrap time (see the reassignment

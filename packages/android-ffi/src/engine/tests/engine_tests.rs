@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::bridges::{accept_with_deadline, handle_connection_with_egress, EgressConnector};
+use super::relay::tests as relay_tests;
 use auth::{AuthState, User, UsersConfig};
 use proxy_config::{PoolOverride, ProxyPool, Socks5Endpoint};
 use resocks5_net::connect::HostPort;
@@ -717,4 +718,89 @@ async fn without_auth_no_account_setting_reaches_egress() {
     .await;
     assert!(result.is_err());
     assert_eq!(*seen.lock().unwrap(), Some(None));
+}
+
+/// Hands the handler a prepared upstream.
+struct ReadyConnector<S>(S);
+
+impl<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> EgressConnector
+    for ReadyConnector<S>
+{
+    async fn open_egress(
+        self,
+        _target: HostPort<'_>,
+        _account_post: Option<&PoolOverride>,
+    ) -> anyhow::Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static>
+    {
+        Ok(self.0)
+    }
+}
+
+#[tokio::test]
+async fn a_tunnel_delivers_the_whole_answer_when_the_client_sends_after_the_remote_ended() {
+    let (server, mut client) = tokio::io::duplex(64);
+    let answer = relay_tests::answer();
+    let upstream = relay_tests::TorStream::answered(&answer);
+    let handler = tokio::spawn(handle_connection_with_egress(
+        server,
+        loopback_peer(),
+        None,
+        false,
+        ReadyConnector(upstream),
+    ));
+    client
+        .write_all(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let established = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+    let mut reply = vec![0; established.len()];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, established);
+
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let mut received = Vec::new();
+    let exchange = async {
+        tokio::join!(
+            async {
+                client_write.write_all(&[7; 4096]).await?;
+                client_write.shutdown().await
+            },
+            client_read.read_to_end(&mut received)
+        )
+    };
+    let (sent, read) = tokio::time::timeout(Duration::from_secs(60), exchange)
+        .await
+        .expect("the tunnel ends");
+    sent.unwrap();
+    read.unwrap();
+    handler.await.unwrap().unwrap();
+    assert_eq!(received, answer);
+}
+
+#[tokio::test]
+async fn a_rejected_onion_destination_is_not_named_in_the_log() {
+    let (server, mut client) = tokio::io::duplex(1024);
+    client
+        .write_all(b"CONNECT hiddenservicename.onion:443 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let dialed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (log, _guard) = relay_tests::CapturedLog::start();
+    handle_connection_with_egress(
+        server,
+        loopback_peer(),
+        None,
+        true,
+        FailingConnector {
+            dialed: dialed.clone(),
+            expected: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!dialed.load(std::sync::atomic::Ordering::SeqCst));
+    let text = log.text();
+    assert!(text.contains("rejecting onion destination"), "{text}");
+    assert!(!text.contains("hiddenservicename"), "{text}");
 }

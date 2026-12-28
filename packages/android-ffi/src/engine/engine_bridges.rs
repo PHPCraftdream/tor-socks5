@@ -703,18 +703,7 @@ where
                 Ok(()) => {
                     debug!(%peer, "connection closed normally");
                 }
-                Err(e) => {
-                    // Classify and log at appropriate level
-                    let error_str = super::relay::log_text(&e);
-                    if error_str.contains("handshake")
-                        || error_str.contains("reset")
-                        || error_str.contains("broken pipe")
-                    {
-                        debug!(%peer, error = %error_str, "connection error (client-side)");
-                    } else {
-                        warn!(%peer, error = %error_str, "connection error");
-                    }
-                }
+                Err(e) => super::relay::log_failed_connection(peer, &e),
             }
         });
     }
