@@ -15,6 +15,7 @@ use tor_socks5::runtime::bind_child_processes_to_self;
 #[cfg(not(target_os = "android"))]
 use tor_socks5_server::ServerStatus;
 
+use super::apply::{serve_applying, Apply};
 use super::logging::init_tracing;
 use crate::config::{Config, Loaded};
 use tor_socks5_server::{DnsStartupPolicy, Server, ServerError};
@@ -186,7 +187,7 @@ const SAFE_STARTUP_CAUSES: [&str; 4] = [
 /// Secret-safe diagnostic string for a server error. For the retryable
 /// `Startup`/`Bind` variants the sanitized anyhow detail of the inner error
 /// is used; anything else keeps its top-level message only.
-fn server_detail(err: &ServerError) -> String {
+pub(super) fn server_detail(err: &ServerError) -> String {
     match err {
         ServerError::Startup(inner) | ServerError::Bind(inner) => diagnostic_detail(inner),
         _ => sanitize_line(&err.to_string()),
@@ -441,12 +442,20 @@ pub(crate) async fn run_server_process(
         no_upstream,
     );
 
-    let result = retry(shutdown, async |stop: Pin<&mut dyn Future<Output = ()>>| {
+    let apply = Apply::default();
+    let reload = || {
+        Config::load_with_override(Some(&config_path)).map(|loaded| match loaded {
+            Loaded::FromFile { config, .. } | Loaded::Defaults(config) => config,
+        })
+    };
+    // One start of the server; `retry` repeats it, a request to apply the saved
+    // configuration runs it with that one.
+    let attempt = async |config: &Config, stop: Pin<&mut dyn Future<Output = ()>>| {
         // The readiness watcher for this attempt is aborted on scope exit
         // (including the mcp-jack early return), so a never-`Running` attempt
         // never leaves a detached task holding the owner session alive.
         #[cfg(not(target_os = "android"))]
-        let mut readiness_watcher = ReadinessWatcherGuard(None);
+        let readiness_watcher;
 
         let builder = Server::builder(config.clone())
             .config_path(config_path.clone())
@@ -469,26 +478,29 @@ pub(crate) async fn run_server_process(
         // SDK reports `Running` with the actually bound listener addresses.
         // One publisher per process (first `Running` wins) across retries.
         #[cfg(not(target_os = "android"))]
-        if let Some(session) = &owner_session {
+        {
             static PUBLISHED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             let mut status_rx = builder.subscribe();
-            let session = session.clone();
-            readiness_watcher.0 = Some(tokio::spawn(async move {
+            let session = owner_session.clone();
+            let apply = apply.clone();
+            readiness_watcher = ReadinessWatcherGuard(Some(tokio::spawn(async move {
                 while status_rx.changed().await.is_ok() {
                     if let ServerStatus::Running { listen_addrs } =
                         status_rx.borrow_and_update().clone()
                     {
+                        apply.mark_running();
+                        let Some(session) = &session else { return };
                         if !PUBLISHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                             if let Some(addr) = listen_addrs.first() {
                                 let _ =
-                                    crate::lifecycle::publish_running(&session, &addr.to_string());
+                                    crate::lifecycle::publish_running(session, &addr.to_string());
                             }
                         }
                         return;
                     }
                 }
-            }));
+            })));
         }
 
         #[cfg(not(target_os = "android"))]
@@ -500,6 +512,7 @@ pub(crate) async fn run_server_process(
                 builder.subscribe(),
                 builder.subscribe_metrics(),
                 launch.clone(),
+                apply.clone(),
             )
             .await
             .map_err(mcp_jack_bind_error)?;
@@ -518,11 +531,27 @@ pub(crate) async fn run_server_process(
                 }
             };
             let result = builder.run_until(shutdown).await;
+            drop(readiness_watcher);
             return finish_mcp_jack_attempt(result, failure);
         }
 
-        builder.run_until(stop).await
-    })
+        let result = builder.run_until(stop).await;
+        #[cfg(not(target_os = "android"))]
+        drop(readiness_watcher);
+        result
+    };
+    let result = serve_applying(
+        config.clone(),
+        &apply,
+        shutdown,
+        reload,
+        async |config: &Config, stop: Pin<&mut dyn Future<Output = ()>>| {
+            retry(stop, async |stop: Pin<&mut dyn Future<Output = ()>>| {
+                attempt(config, stop).await
+            })
+            .await
+        },
+    )
     .await;
 
     // Lifecycle teardown (desktop only): release the graceful-stop hook —

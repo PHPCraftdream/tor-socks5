@@ -189,6 +189,7 @@ async fn non_admin_is_denied_every_management_tool() {
         "pool_list",
         "pool_quarantine",
         "pool_release",
+        "config_apply",
     ];
     for (nonce, name) in management.iter().enumerate() {
         let denied = send(
@@ -231,6 +232,52 @@ async fn pool_tools_refuse_bad_targets_and_a_server_that_is_not_running() {
         let text = refused["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with(reason), "{name}: {text}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_saved_configuration_is_applied_only_when_it_is_valid() {
+    let _serial = MANAGEMENT_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.ktav");
+    let audit = Arc::new(manage::Audit::new(tempfile::tempfile().unwrap()));
+    let (service, signer) = signed_fixture_with(true, path.clone(), audit);
+
+    let refused = |answer: Value| {
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("nothing was applied"), "{text}");
+    };
+    let apply = |nonce| request(call("config_apply"), &signer, nonce);
+    refused(send(&service, apply(1), StatusCode::OK).await);
+    std::fs::write(&path, "listen: 1\nno_such_key: secret-value\n").unwrap();
+    refused(send(&service, apply(2), StatusCode::OK).await);
+    tokio::time::sleep(tools::APPLY_DELAY * 2).await;
+    let status = send(
+        &service,
+        request(call("server_status"), &signer, 3),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(status["result"]["structuredContent"]
+        .get("config_apply")
+        .is_none());
+
+    std::fs::write(&path, "log.default: warn\n").unwrap();
+    let accepted = send(&service, apply(4), StatusCode::OK).await;
+    let answer = &accepted["result"]["structuredContent"];
+    assert_eq!(answer["applying"], true, "{accepted}");
+    assert_eq!(answer["needs_process_restart"], json!(["log"]));
+    tokio::time::sleep(tools::APPLY_DELAY * 2).await;
+    let status = send(
+        &service,
+        request(call("server_status"), &signer, 5),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        status["result"]["structuredContent"]["config_apply"],
+        "applying"
+    );
 }
 
 /// Every non-encrypted mutation tool must refuse a benign invalid request

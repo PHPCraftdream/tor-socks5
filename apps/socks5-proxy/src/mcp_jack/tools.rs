@@ -8,7 +8,10 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tor_socks5_server::{PoolHop, ServerMetrics, ServerStatus};
 
-use super::{logs, manage, snapshot, Config};
+use super::{logs, manage, snapshot, Apply, Config};
+
+/// Lets the answer leave before the listener closes.
+pub(super) const APPLY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 // Process-wide: replacing an endpoint cannot bypass the budget while an old
 // blocking read finishes. Never queue unbounded work on Tokio's blocking pool.
@@ -21,6 +24,7 @@ pub(super) struct Tools {
     config_path: std::path::PathBuf,
     audit: Arc<manage::Audit>,
     launch: manage::LaunchOverrides,
+    apply: Apply,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +55,7 @@ enum Tool {
     PoolList,
     PoolQuarantine,
     PoolRelease,
+    ConfigApply,
 }
 
 const TOOLS: &[Tool] = &[
@@ -80,6 +85,7 @@ const TOOLS: &[Tool] = &[
     Tool::PoolList,
     Tool::PoolQuarantine,
     Tool::PoolRelease,
+    Tool::ConfigApply,
 ];
 
 impl Tool {
@@ -111,6 +117,7 @@ impl Tool {
             Self::PoolList => "pool_list",
             Self::PoolQuarantine => "pool_quarantine",
             Self::PoolRelease => "pool_release",
+            Self::ConfigApply => "config_apply",
         }
     }
     fn allowed(self, identity: &VerifiedIdentity) -> bool {
@@ -138,6 +145,7 @@ impl Tool {
             Self::DnsOverridesSet => DnsOverridesSet,
             Self::McpJackSettingsSet => McpJackSettingsSet,
             Self::BridgeSettingsSet => BridgeSettingsSet,
+            Self::ConfigApply => ConfigApply,
             _ => return None,
         })
     }
@@ -169,6 +177,7 @@ impl Tool {
             Self::PoolList => "List the proxies of the pre and post pools in use with their health. No credentials.",
             Self::PoolQuarantine => "Take a pool proxy out of rotation now; background probes bring it back. Not persisted.",
             Self::PoolRelease => "Put a quarantined pool proxy back into rotation now. Not persisted.",
+            Self::ConfigApply => "Start the server again with the saved configuration, in the same process. Open connections close. A configuration that does not start is rolled back; see config_apply in server_status.",
         };
         let required: &[&str] = match self {
             Self::UserAdd | Self::UserSetPassword => &["name", "password"],
@@ -193,7 +202,8 @@ impl Tool {
             | Self::BridgeList
             | Self::Status
             | Self::Config
-            | Self::PoolList => {
+            | Self::PoolList
+            | Self::ConfigApply => {
                 json!({})
             }
             Self::PoolQuarantine | Self::PoolRelease => {
@@ -272,7 +282,13 @@ impl Tools {
             config_path,
             audit,
             launch: manage::LaunchOverrides::default(),
+            apply: Apply::default(),
         }
+    }
+
+    pub(super) fn with_apply(mut self, apply: Apply) -> Self {
+        self.apply = apply;
+        self
     }
 
     /// Captured once at bind time; applied to launch validation only.
@@ -311,7 +327,11 @@ impl Tools {
             Tool::Status => {
                 let status = self.status.borrow().clone();
                 let metrics = self.metrics.borrow().clone();
-                Ok(snapshot::status(&self.cfg, &status, metrics.as_ref()))
+                let mut value = snapshot::status(&self.cfg, &status, metrics.as_ref());
+                if let Some(outcome) = self.apply.outcome() {
+                    value["config_apply"] = json!(outcome);
+                }
+                Ok(value)
             }
             Tool::Config => Ok(snapshot::config(&self.cfg)),
             Tool::PoolList => match self.metrics.borrow().as_ref() {
@@ -326,6 +346,14 @@ impl Tools {
             }
             _ => self.manage(identity, tool, args).await,
         };
+        if matches!(tool, Tool::ConfigApply) && result.is_ok() {
+            let apply = self.apply.clone();
+            // Not tied to the connection: the client may be gone by then.
+            tokio::spawn(async move {
+                tokio::time::sleep(APPLY_DELAY).await;
+                apply.request();
+            });
+        }
         Ok(match result {
             Ok(value) => json!({
                 "content":[{"type":"text", "text":value.to_string()}],

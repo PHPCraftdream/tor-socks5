@@ -40,6 +40,7 @@ pub(super) enum Action {
     DnsOverridesSet,
     McpJackSettingsSet,
     BridgeSettingsSet,
+    ConfigApply,
 }
 
 #[derive(Serialize)]
@@ -142,5 +143,6 @@ pub(super) fn run(
             settings::run(path, action, args)
         }
         Action::BridgeSettingsSet => bridge_settings::run(path, args, launch),
+        Action::ConfigApply => launch::check_saved(path, startup, args, launch),
     }
 }

@@ -53,6 +53,48 @@ impl LaunchOverrides {
     }
 }
 
+/// Whether the saved configuration would start, with the validation of a
+/// start. Names what a running process cannot take over.
+pub(super) fn check_saved(
+    path: &std::path::Path,
+    startup: &crate::config::Config,
+    args: serde_json::Value,
+    launch: &LaunchOverrides,
+) -> Result<serde_json::Value, &'static str> {
+    use tor_socks5::auth::UsersConfig;
+    const UNREADABLE: &str = "The saved configuration cannot be read; nothing was applied";
+
+    if args.as_object().is_none_or(|fields| !fields.is_empty()) {
+        return Err("Unexpected arguments");
+    }
+    if !path.exists() {
+        return Err(UNREADABLE);
+    }
+    let cfg = crate::config::Config::load_with_override(Some(path))
+        .map_err(|_| UNREADABLE)?
+        .into_config();
+    let users = if cfg.auth.enabled {
+        UsersConfig::load(&startup_users_path(path, &cfg)).map_err(|_| UNREADABLE)?
+    } else {
+        UsersConfig::default()
+    };
+    launch
+        .validate(&cfg, &users, path)
+        .map_err(|_| "The saved configuration is not valid; nothing was applied")?;
+    // Logging is set up once per process.
+    let log = |cfg: &crate::config::Config| serde_json::to_value(&cfg.log).ok();
+    let needs_restart: &[&str] = if log(&cfg) == log(startup) {
+        &[]
+    } else {
+        &["log"]
+    };
+    Ok(serde_json::json!({
+        "success": true,
+        "applying": true,
+        "needs_process_restart": needs_restart,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::LaunchOverrides;

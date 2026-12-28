@@ -73,7 +73,7 @@ Admins can watch and steer the pre and post proxy pools of the running server. T
 
 ## Admin mutations
 
-Authenticated admins can call the following mutation tools. These tools make **persisted changes**; they make no live/runtime claim about the running proxy beyond what is stated per tool below. Configuration, bridge and onion changes **take effect after a restart**: `config_read` and the startup-derived portions of `server_status` continue to describe startup settings, not these changes, and a restart loads configuration from disk, so check the on-disk file and any required restart implications before relying on a change across restart. A bridge refresh may still occur naturally through the existing bridge-management path.
+Authenticated admins can call the following mutation tools. These tools make **persisted changes**; they make no live/runtime claim about the running proxy beyond what is stated per tool below. Configuration, bridge and onion changes **take effect after `config_apply` or a restart**: `config_read` and the startup-derived portions of `server_status` continue to describe startup settings, not these changes, and a restart loads configuration from disk, so check the on-disk file and any required restart implications before relying on a change across restart. A bridge refresh may still occur naturally through the existing bridge-management path.
 
 Bridge identifiers are process-local strings; they are not stable across restarts, so list the pool again after a restart before removing. `bridge_remove` requires an encrypted connection, as before.
 
@@ -99,6 +99,9 @@ User tools use the registry selected by `auth.users_file` at launch (the sibling
 | `onion_add` | Add an onion service (persisted) |
 | `onion_remove` | Refused remotely. Stop the proxy, then run `tor-socks5 onion remove <nickname> --yes` locally |
 | `onion_change` | Change an onion service (persisted) |
+| `config_apply` | Start the server again with everything saved, in the same process |
+
+`config_apply` replaces the restart that the changes above ask for. It first checks the saved files with the validation of a start and refuses when they are not valid. One second after the answer the server stops, reads the files again and starts in the same process, also under a service manager; open connections and mcp-jack sessions close, and Tor connects again. When the new configuration does not start, the server goes back to the last one that worked; the files keep the new one. `server_status` then has `config_apply`: `applying`, `applied` or `rolled_back`. `needs_process_restart` in the answer lists what a running process cannot take over (`log`).
 
 `config_set` accepts a `{"key": ..., "value": ...}` pair. If the key's leaf or its containing section is absent from the on-disk configuration, it is inserted. Supported keys:
 

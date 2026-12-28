@@ -32,6 +32,7 @@ use tower::util::BoxCloneService;
 use tower::{service_fn, Layer, ServiceExt};
 
 use crate::config::Config;
+use crate::process::Apply;
 
 // Jack operations guide: at most 32 concurrent calls with durable nonces.
 const MAX_CONNECTIONS: usize = 32;
@@ -52,6 +53,7 @@ pub(crate) async fn bind(
     status: watch::Receiver<ServerStatus>,
     metrics: watch::Receiver<Option<ServerMetrics>>,
     launch: LaunchOverrides,
+    apply: Apply,
 ) -> anyhow::Result<Endpoint> {
     anyhow::ensure!(cfg.mcp_jack.enabled, "mcp-jack listener is disabled");
     cfg.mcp_jack.validate()?;
@@ -60,7 +62,9 @@ pub(crate) async fn bind(
     let config_path = std::path::absolute(config_path)?;
     let service = signed_service(
         layer,
-        tools::Tools::new(cfg, status, metrics, config_path, audit).with_launch_overrides(launch),
+        tools::Tools::new(cfg, status, metrics, config_path, audit)
+            .with_launch_overrides(launch)
+            .with_apply(apply),
     );
     Ok(Endpoint { listener, service })
 }
