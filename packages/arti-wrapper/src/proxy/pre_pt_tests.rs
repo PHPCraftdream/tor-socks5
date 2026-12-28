@@ -132,8 +132,8 @@ async fn refusing_exchange(mut peer: tokio::net::TcpStream, target: std::net::So
     peer.read_exact(&mut len).await.unwrap();
     let mut password = vec![0; len[0] as usize];
     peer.read_exact(&mut password).await.unwrap();
-    assert!(user == b"warm-user", "неверное имя");
-    assert!(password == b"warm-secret", "неверный пароль");
+    assert!(user == b"warm-user%41", "неверное имя");
+    assert!(password == b"warm-secret%25%2F%", "неверный пароль");
     peer.write_all(&[1, 0]).await.unwrap();
     let mut request = [0u8; 4];
     peer.read_exact(&mut request).await.unwrap();
@@ -204,7 +204,7 @@ async fn no_bridge_direct_warm_fails_when_pre_proxy_refuses_connect() {
         disable_preemptive_circuits: true,
         pre_endpoint: Some(Socks5PreEndpoint::new(
             pre.local_addr().unwrap(),
-            Some(("warm-user".to_owned(), "warm-secret".to_owned())),
+            Some(("warm-user%41".to_owned(), "warm-secret%25%2F%".to_owned())),
         )),
         ..Default::default()
     };
@@ -321,7 +321,7 @@ async fn no_bridge_direct_warm_fails_when_pre_proxy_port_is_closed() {
         disable_preemptive_circuits: true,
         pre_endpoint: Some(Socks5PreEndpoint::new(
             pre_addr,
-            Some(("warm-user".to_owned(), "warm-secret".to_owned())),
+            Some(("warm-user%41".to_owned(), "warm-secret%25%2F%".to_owned())),
         )),
         ..Default::default()
     };
@@ -390,7 +390,7 @@ async fn bootstrap_fails_closed_when_pre_proxy_selects_anonymous_method() {
         disable_preemptive_circuits: true,
         pre_endpoint: Some(Socks5PreEndpoint::new(
             pre.local_addr().unwrap(),
-            Some(("warm-user".to_owned(), "warm-secret".to_owned())),
+            Some(("warm-user%41".to_owned(), "warm-secret%25%2F%".to_owned())),
         )),
         ..Default::default()
     };

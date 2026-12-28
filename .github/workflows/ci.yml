@@ -235,20 +235,17 @@ jobs:
         run: |
           set -euo pipefail
           command -v strace || { sudo apt-get update && sudo apt-get install --yes strace; }
+          command -v timeout
           cargo build --locked -p pt-helper --example managed_egress
-          trace="$(mktemp)"
-          trap 'rm -f -- "$trace"' EXIT
-          chmod 600 "$trace"
-          timeout 90s strace -f -s 0 -o "$trace" \
-            -e trace=connect,sendto,sendmsg,sendmmsg \
-            target/debug/examples/managed_egress >/dev/null 2>&1
-          # Positive control: a loopback TCP connect must be observed.
-          grep -qE 'connect\(.*sin_addr=inet_addr\("127\.0\.0\.1"\)' "$trace" >/dev/null
-          if sed -E 's/sa_family=AF_INET, sin_port=htons\([0-9]+\), sin_addr=inet_addr\("127\.0\.0\.1"\)//g' "$trace" | grep -E 'AF_INET|AF_UNIX|sun_path=' >/dev/null || grep -q 'htons(53)' "$trace"; then
-            echo "leak guard: non-loopback/AF_UNIX/DNS network activity detected" >&2
-            exit 1
-          fi
-          echo "leak guard: ok"
+          # Synthetic parser checks (nscd exemptions, port 53, loopback vs
+          # external/IPv6, abstract AF_UNIX, split & EOF-truncated calls).
+          python -I scripts/testing/egress/guard.py --self-test
+          # Negative control first: --dns-control must produce port-53 or
+          # systemd-resolver IPC traffic, not a mere failed nscd probe.
+          python -I scripts/testing/egress/guard.py --binary target/debug/examples/managed_egress --dns-control
+          # Positive run: harness success, loopback connect observed, and no
+          # non-127.0.0.1 / IPv6 / port-53 / AF_UNIX traffic at all.
+          python -I scripts/testing/egress/guard.py --binary target/debug/examples/managed_egress
       - name: Doctests
         shell: bash
         run: python -I -c 'import json,os,subprocess; p=json.loads(os.environ["PLAN"]); a=sum((["-p",n] for n in p["library_packages"]),[]); a and subprocess.run(["cargo","test","--doc","--locked",*a],check=True)'

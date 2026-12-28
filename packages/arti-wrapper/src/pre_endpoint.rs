@@ -255,9 +255,12 @@ impl Socks5PreEndpoint {
                 }
                 let mut url = url::Url::parse(&format!("{scheme}://{}", self.address))
                     .map_err(|_| EndpointError::InvalidAddress)?;
-                url.set_username(username)
+                // `Url` setters never escape '%'; pre-escape so a literal
+                // percent byte roundtrips through the userinfo field.
+                let pct_escape = |s: &str| s.replace('%', "%25");
+                url.set_username(&pct_escape(username))
                     .map_err(|_| EndpointError::InvalidCredentials)?;
-                url.set_password(Some(password))
+                url.set_password(Some(&pct_escape(password)))
                     .map_err(|_| EndpointError::InvalidCredentials)?;
                 Ok(url.to_string())
             }
@@ -337,6 +340,29 @@ mod tests {
             .with_protocol(EndpointProtocol::Https)
             .proxy_uri()
             .is_err());
+    }
+
+    /// A literal '%' in credentials must roundtrip as the byte 0x25 and stay
+    /// distinct from percent-looking lookalikes (%41 must not decode to 'A').
+    #[test]
+    fn proxy_uri_percent_bytes_roundtrip_exactly() {
+        let address: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+        let endpoint = Socks5PreEndpoint::new(
+            address,
+            Some(("u%41%25".to_owned(), "p%2F%25x%".to_owned())),
+        );
+        let uri = endpoint.proxy_uri().unwrap();
+        assert!(uri == "socks5://u%2541%2525:p%252F%2525x%25@127.0.0.1:9050");
+        // Reparse: identity is preserved through the rendered URI.
+        let proxy = uri.parse::<tor_chanmgr::ProxyProtocol>().unwrap();
+        assert!(proxy.to_string() == uri);
+        assert!(
+            proxy
+                .to_string()
+                .parse::<tor_chanmgr::ProxyProtocol>()
+                .unwrap()
+                == proxy
+        );
     }
 
     #[test]

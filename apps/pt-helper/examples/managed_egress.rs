@@ -19,9 +19,10 @@ use anyhow::Context;
 /// Pre-generated obfs4 client certificate (same fixture as tests/egress.rs).
 const OBFS4_CERT: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAADTSFvsGKxNFPBcGdOCBSgpEtJInG9zCYZezBPVBuBWag";
 
-/// RFC 1929 fixture credentials the fake proxy requires.
-const TRAP_USER: &str = "egress-user";
-const TRAP_PASS: &str = "egress-pass";
+/// RFC 1929 fixture credentials the fake proxy requires. Bare '%' and
+/// percent-looking bytes (%41 %25 %2F) exercise URI userinfo escaping.
+const TRAP_USER: &str = "egress-user%41";
+const TRAP_PASS: &str = "egress-pass%25%2F%";
 
 /// Controlled webtunnel URL hostname; never resolved locally.
 const CONTROLLED_HOST: &str = "egress.invalid";
@@ -30,6 +31,11 @@ const CONTROLLED_HOST: &str = "egress.invalid";
 const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--dns-control")) {
+        use std::net::ToSocketAddrs;
+        let _ = (CONTROLLED_HOST, 443).to_socket_addrs();
+        return Ok(());
+    }
     if std::env::var_os("TOR_PT_MANAGED_TRANSPORT_VER").is_some() {
         // Arti spawned this executable as a managed PT child.
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -133,7 +139,7 @@ fn free_loopback_port() -> u16 {
         .port()
 }
 
-/// obfs4 client handshake: a full NaCl-boxed key exchange.
+/// Observe the first carrier bytes, not handshake completion.
 fn is_obfs4_carrier(payload: &[u8]) -> bool {
     payload.len() >= 64 && !payload.iter().all(|b| *b == 0)
 }

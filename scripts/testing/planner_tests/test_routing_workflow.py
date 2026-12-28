@@ -123,6 +123,10 @@ class RoutingWorkflow(RoutingCase):
         with self.assertRaisesRegex(p.MappingError, "missing mapping"):
             self.route(".cargo/unknown")
 
+    def test_egress_guard_change_selects_the_guarded_package(self):
+        result = self.route("scripts/testing/egress/guard.py")
+        self.assertIn("arti-wrapper", result["command_packages"]["rust"])
+
     def test_guards_run_unconditionally_in_plan(self):
         path = ".github/workflows/ci.yml"
         text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
