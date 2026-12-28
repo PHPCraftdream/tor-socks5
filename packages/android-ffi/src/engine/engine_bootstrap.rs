@@ -1,3 +1,5 @@
+use std::sync::atomic::AtomicU8;
+
 use super::*;
 
 /// Once the engine is on, arti's own directory upkeep is no news: it keeps reporting progress and
@@ -5,6 +7,44 @@ use super::*;
 pub(super) fn is_upkeep(event: &arti_wrapper::BootstrapEvent, ready: bool) -> bool {
     use arti_wrapper::BootstrapEvent::{Blocked, Progress};
     ready && matches!(event, Progress(..) | Blocked(_))
+}
+
+/// What a bootstrap event does to the engine status and to the Java side.
+pub(super) fn event_sink(
+    reached_ready: Arc<AtomicBool>,
+    failed_already_emitted: Arc<AtomicBool>,
+    set_status: impl Fn(EngineStatus) + Send + Sync + 'static,
+    emit: impl Fn(BootstrapEvent) + Send + Sync + 'static,
+) -> BootstrapEventCallback {
+    let last_progress = AtomicU8::new(0);
+    Arc::new(move |event| {
+        if is_upkeep(&event, reached_ready.load(Ordering::SeqCst)) {
+            return;
+        }
+        match &event {
+            BootstrapEvent::Progress(fraction, _status_text) => {
+                let pct = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+                // Arti reports progress from several concurrent directory/guard tasks.
+                // Their callbacks can arrive out of order (for example 80% handshake,
+                // then a 15% consensus update). Never make the user-visible status go
+                // backwards or overwrite a later stage with an older one.
+                let previous = last_progress.fetch_max(pct, Ordering::SeqCst);
+                if pct < previous {
+                    return;
+                }
+                set_status(EngineStatus::Starting(pct));
+            }
+            // The bootstrap watcher's Ready is not the engine's: that one is emitted after
+            // the listener is bound.
+            BootstrapEvent::Ready => return,
+            // Non-fatal: the status stays.
+            BootstrapEvent::Blocked(_) => {}
+            // bootstrap_with_notify already relayed this; tell engine_main's catch-all not
+            // to emit a second onFailed for the same error.
+            BootstrapEvent::Failed(_) => failed_already_emitted.store(true, Ordering::SeqCst),
+        }
+        emit(event);
+    })
 }
 
 /// Bootstrap one bridge set while retaining a handle for the stall watchdog.
@@ -843,21 +883,5 @@ mod tests {
 }
 
 #[cfg(test)]
-mod upkeep_tests {
-    use arti_wrapper::BootstrapEvent;
-
-    use super::is_upkeep;
-
-    #[test]
-    fn blocked_and_progress_are_not_reported_once_ready() {
-        for event in [
-            BootstrapEvent::Blocked("no directory".to_owned()),
-            BootstrapEvent::Progress(0.5, "fetching".to_owned()),
-        ] {
-            assert!(!is_upkeep(&event, false), "{event:?}");
-            assert!(is_upkeep(&event, true), "{event:?}");
-        }
-        let failed = BootstrapEvent::Failed("gone".to_owned());
-        assert!(!is_upkeep(&failed, true));
-    }
-}
+#[path = "tests/bootstrap/event_tests.rs"]
+mod upkeep_tests;

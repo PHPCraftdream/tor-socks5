@@ -149,7 +149,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_log_text_of_a_failed_dial_names_no_destination() {
+    async fn the_log_of_a_failed_dial_names_no_destination() {
         let dir = tempfile::tempdir().unwrap();
         let egress = RoutedTor::new(tunnel(dir.path()), PostRouting::default());
         let target = HostPort::parse("secret.example:443").unwrap();
@@ -162,7 +162,9 @@ mod tests {
         };
         assert!(format!("{error:#}").contains("secret.example"));
 
-        let text = crate::engine::relay::log_text(&error);
+        let (log, _guard) = crate::engine::relay::tests::CapturedLog::start();
+        crate::engine::relay::log_failed_connection("127.0.0.1:50000".parse().unwrap(), &error);
+        let text = log.text();
         assert!(!text.contains("secret.example"), "{text}");
         assert!(text.contains("failed to connect through Tor"), "{text}");
     }
