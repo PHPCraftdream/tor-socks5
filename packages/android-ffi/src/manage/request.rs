@@ -20,6 +20,11 @@ fn default_timeout_ms() -> u64 {
 pub(super) enum Op {
     /// A key pair for a new server entry.
     NewKey,
+    /// The server entry of a credential file (tor-socks5 and netivri write
+    /// the same format).
+    ReadCredential {
+        text: String,
+    },
     /// Registers the key with a one-time invite.
     Enroll {
         server: Server,

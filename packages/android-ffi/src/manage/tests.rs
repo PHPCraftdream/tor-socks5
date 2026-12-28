@@ -148,6 +148,31 @@ fn a_new_key_enrolls_and_then_calls_encrypted() {
 }
 
 #[test]
+fn a_credential_file_gives_the_server_entry() {
+    use mcp_jack::user_key::{server::issue_user_key, ConnectionData};
+    let server_key = ServerSigningKey::from_seed(&[2; 32]).unwrap();
+    let url = "http://example.onion/mcp-jack";
+    let public_key = encode_b64url(&server_key.public_key());
+    let connection =
+        ConnectionData::new(url, AUDIENCE, public_key.clone(), server_key.kid()).unwrap();
+    let issued = issue_user_key(&connection, &mut |_| Ok(vec![5; 32])).unwrap();
+    let text = String::from_utf8(issued.credential_bytes()).unwrap();
+
+    let read = |text: &str| ask(json!({"op": "read_credential", "text": text}));
+    assert_eq!(
+        read(&format!("{text}\n"))["ok"],
+        json!({
+            "url": url, "audience": AUDIENCE, "public_key": public_key,
+            "key": encode_b64url(&[5; 32]),
+        })
+    );
+    let other_kid = text.replace(server_key.kid(), &"A".repeat(43));
+    for bad in ["", "{}", "not json", other_kid.as_str()] {
+        assert_eq!(read(bad)["error"]["kind"], "input", "{bad}");
+    }
+}
+
+#[test]
 fn the_session_is_reused() {
     let _turn = turn();
     let fixture = fixture();

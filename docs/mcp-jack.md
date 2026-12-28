@@ -38,6 +38,8 @@ tor-socks5 --config tor-socks5.ktav mcp-jack add operator --admin --out "$PWD/mc
 tor-socks5 --config tor-socks5.ktav mcp-jack add reader --out "$PWD/mcp-jack/reader.json"
 ```
 
+With `--url` these commands write one credential file, the transfer format of the mcp-jack SDKs, instead of the pair.
+
 `--admin` on `add` is optional; without it the identity is a non-admin reader. Point clients at the concrete configured `mcp-jack.listen` IP and port — for the loopback settings above that is `http://127.0.0.1:8765/mcp-jack` — never a wildcard or hostname alias: the listener checks `Host`, rejects `Origin` and accepts only signed `POST /mcp-jack` calls.
 
 If the admin key is lost, `tor-socks5 --config tor-socks5.ktav mcp-jack recover-admin <name> --out <file>` re-issues an admin credential, appending a fresh admin identity beside the existing ones. Use a new name and output path, then list identities and revoke the lost management key with the forwarded upstream commands:
@@ -50,6 +52,30 @@ tor-socks5 mcp-jack user-revoke --config "$PWD/mcp-jack/operator.json" --kid "$l
 Nonce history is untouched. As a client sanity check, `tor-socks5 mcp-jack whoami --config "$PWD/mcp-jack/reader.json"` confirms the reader identity. (`user_list` here is unrelated: that admin tool lists proxy users.)
 
 The embedded Rust server handles user administration natively for registered admins. There is no `mcp-jack.native_admin` switch or separate gateway to start. Transfer client configs to other people privately. After an uncertain result, check `whoami` or `user-list` before retrying.
+
+## Reach it through Tor
+
+An onion service of the same machine can lead to the listener, so no port is open to the internet and the server's address stays hidden:
+
+```ktav
+mcp-jack.enabled: true
+mcp-jack.listen: 127.0.0.1:8765
+mcp-jack.encryption: true
+```
+
+```sh
+tor-socks5 stop
+tor-socks5 onion new manage --port 80=127.0.0.1:8765
+tor-socks5 start
+```
+
+For the Android app, write one credential file with that address while the proxy is stopped, and open it on the phone. Whoever has the file can manage the server: delete it afterwards.
+
+```sh
+tor-socks5 mcp-jack add phone --admin --url "http://<address>.onion/mcp-jack" --out "$PWD/mcp-jack/phone.json"
+```
+
+The client uses `http://<address>.onion/mcp-jack` through a Tor SOCKS5 proxy, with the audience and server key of `mcp-jack info`. On a loopback address the listener accepts a valid v3 onion name as `Host`; everything else about the check stays, and every call still needs a registered key. Such a service can only be made on the machine: `onion_add` refuses the management port.
 
 ## What clients can read
 
@@ -73,7 +99,7 @@ Admins can watch and steer the pre and post proxy pools of the running server. T
 
 ## Admin mutations
 
-Authenticated admins can call the following mutation tools. These tools make **persisted changes**; they make no live/runtime claim about the running proxy beyond what is stated per tool below. Configuration, bridge and onion changes **take effect after a restart**: `config_read` and the startup-derived portions of `server_status` continue to describe startup settings, not these changes, and a restart loads configuration from disk, so check the on-disk file and any required restart implications before relying on a change across restart. A bridge refresh may still occur naturally through the existing bridge-management path.
+Authenticated admins can call the following mutation tools. These tools make **persisted changes**; they make no live/runtime claim about the running proxy beyond what is stated per tool below. Configuration, bridge and onion changes **take effect after `config_apply` or a restart**: `config_read` and the startup-derived portions of `server_status` continue to describe startup settings, not these changes, and a restart loads configuration from disk, so check the on-disk file and any required restart implications before relying on a change across restart. A bridge refresh may still occur naturally through the existing bridge-management path.
 
 Bridge identifiers are process-local strings; they are not stable across restarts, so list the pool again after a restart before removing. `bridge_remove` requires an encrypted connection, as before.
 
@@ -99,6 +125,9 @@ User tools use the registry selected by `auth.users_file` at launch (the sibling
 | `onion_add` | Add an onion service (persisted) |
 | `onion_remove` | Refused remotely. Stop the proxy, then run `tor-socks5 onion remove <nickname> --yes` locally |
 | `onion_change` | Change an onion service (persisted) |
+| `config_apply` | Start the server again with everything saved, in the same process |
+
+`config_apply` replaces the restart that the changes above ask for. It first checks the saved files with the validation of a start and refuses when they are not valid. One second after the answer the server stops, reads the files again and starts in the same process, also under a service manager; open connections and mcp-jack sessions close, and Tor connects again. When the new configuration does not start, the server goes back to the last one that worked; the files keep the new one. `server_status` then has `config_apply`: `applying`, `applied` or `rolled_back`. `needs_process_restart` in the answer lists what a running process cannot take over (`log`).
 
 `config_set` accepts a `{"key": ..., "value": ...}` pair. If the key's leaf or its containing section is absent from the on-disk configuration, it is inserted. Supported keys:
 

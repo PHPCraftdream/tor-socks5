@@ -223,6 +223,10 @@ pub(crate) enum McpJackLocal {
         /// Grant the new client the admin role (default: false).
         #[arg(long)]
         admin: bool,
+        /// Address the client will use: writes one credential file for an
+        /// app instead of the config and `.seed` pair.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
     /// Re-issue the mcp-jack server's admin credential (offline), appending
     /// a fresh admin config and sibling `.seed` file without replacing the
@@ -233,6 +237,9 @@ pub(crate) enum McpJackLocal {
         /// Invitation file to write (JSON; keep it private).
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
+        /// Address the client will use, as for `add`.
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
     },
 }
 
@@ -244,7 +251,8 @@ pub(crate) const MCP_JACK_LOCAL_HELP: &str = "Local commands handled by tor-sock
 init                              initialize the server credentials\n  \
 info                              show the server's public connection info\n  \
 add <name> --out <file> [--admin] add a client config + .seed file (offline)\n  \
-recover-admin <name> --out <file> append a fresh admin config + .seed (offline)\n";
+recover-admin <name> --out <file> append a fresh admin config + .seed (offline)\n  \
+add and recover-admin take --url <url>: one credential file for an app instead of the pair\n";
 
 #[derive(Subcommand)]
 pub(crate) enum BridgesAction {
@@ -304,7 +312,9 @@ mod tests {
             "alice.invite",
         ]);
         let Some(Command::McpJack {
-            local: Some(McpJackLocal::Add { name, out, admin }),
+            local: Some(McpJackLocal::Add {
+                name, out, admin, ..
+            }),
             ..
         }) = cli.command
         else {

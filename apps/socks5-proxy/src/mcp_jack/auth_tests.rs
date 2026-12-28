@@ -189,6 +189,7 @@ async fn non_admin_is_denied_every_management_tool() {
         "pool_list",
         "pool_quarantine",
         "pool_release",
+        "config_apply",
     ];
     for (nonce, name) in management.iter().enumerate() {
         let denied = send(
@@ -231,6 +232,52 @@ async fn pool_tools_refuse_bad_targets_and_a_server_that_is_not_running() {
         let text = refused["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with(reason), "{name}: {text}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_saved_configuration_is_applied_only_when_it_is_valid() {
+    let _serial = MANAGEMENT_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.ktav");
+    let audit = Arc::new(manage::Audit::new(tempfile::tempfile().unwrap()));
+    let (service, signer) = signed_fixture_with(true, path.clone(), audit);
+
+    let refused = |answer: Value| {
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("nothing was applied"), "{text}");
+    };
+    let apply = |nonce| request(call("config_apply"), &signer, nonce);
+    refused(send(&service, apply(1), StatusCode::OK).await);
+    std::fs::write(&path, "listen: 1\nno_such_key: secret-value\n").unwrap();
+    refused(send(&service, apply(2), StatusCode::OK).await);
+    tokio::time::sleep(tools::APPLY_DELAY * 2).await;
+    let status = send(
+        &service,
+        request(call("server_status"), &signer, 3),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(status["result"]["structuredContent"]
+        .get("config_apply")
+        .is_none());
+
+    std::fs::write(&path, "log.default: warn\n").unwrap();
+    let accepted = send(&service, apply(4), StatusCode::OK).await;
+    let answer = &accepted["result"]["structuredContent"];
+    assert_eq!(answer["applying"], true, "{accepted}");
+    assert_eq!(answer["needs_process_restart"], json!(["log"]));
+    tokio::time::sleep(tools::APPLY_DELAY * 2).await;
+    let status = send(
+        &service,
+        request(call("server_status"), &signer, 5),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        status["result"]["structuredContent"]["config_apply"],
+        "applying"
+    );
 }
 
 /// Every non-encrypted mutation tool must refuse a benign invalid request
@@ -671,6 +718,47 @@ async fn accepted_destinations_share_replay_state_and_only_http_allows_omitted_p
                 assert_eq!(reply["error"]["code"], "replayed_nonce");
             }
         }
+    }
+}
+
+#[cfg(feature = "onion-service")]
+#[tokio::test]
+async fn an_onion_name_is_a_destination_only_on_loopback() {
+    let (signed, signer) = signed_fixture(false);
+    let onion = tor_socks5::onion::address::onion_address(&[7; 32]);
+    let ping = json!({"jsonrpc":"2.0", "id":1, "method":"ping"});
+    let cases = [
+        ("127.0.0.1:8181", onion.clone(), StatusCode::OK),
+        ("[::1]:8181", format!("{onion}:8080"), StatusCode::OK),
+        ("192.0.2.1:8181", onion.clone(), StatusCode::FORBIDDEN),
+        (
+            "127.0.0.1:8181",
+            format!("www.{onion}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "127.0.0.1:8181",
+            format!("{onion}:port"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "127.0.0.1:8181",
+            "short.onion".into(),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "127.0.0.1:8181",
+            format!("{onion}.example"),
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (nonce, (local, host, expected)) in cases.into_iter().enumerate() {
+        let service = routed(signed.clone(), local.parse().unwrap());
+        let mut req = request(ping.clone(), &signer, (nonce + 1) as u8);
+        req.headers_mut()
+            .insert(header::HOST, host.parse().unwrap());
+        let status = service.oneshot(req).await.unwrap().status();
+        assert_eq!(status, expected, "{local} {host}");
     }
 }
 

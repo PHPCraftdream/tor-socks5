@@ -223,7 +223,7 @@ fn add_registers_key_and_writes_raw_seed_pair() -> Result<()> {
     // Local credential adds must never touch the durable nonce history.
     let nonces_before = fs::read(dir.join(NONCES))?;
     let out = dir.join("ci");
-    add(&cfg, "ci", &out, false)?;
+    add(&cfg, "ci", &out, false, None)?;
     let seed_path = dir.join("ci.seed");
     let client: serde_json::Value = serde_json::from_str(&fs::read_to_string(&out)?)?;
     let key = read_key(&dir)?;
@@ -272,13 +272,13 @@ fn add_registers_key_and_writes_raw_seed_pair() -> Result<()> {
     }
     assert!(!entry.admin);
     // A second add for the same name refuses and changes nothing.
-    assert!(add(&cfg, "ci", &out, false).is_err());
+    assert!(add(&cfg, "ci", &out, false, None).is_err());
     let state = FileState::open(dir.join(STATE))?;
     assert_eq!(state.view().keys.len(), 1);
     assert_eq!(fs::read(&seed_path)?.len(), 32);
     // A second distinct admin credential registers alongside the first,
     // which is preserved unchanged; neither add touches the nonces.
-    add(&cfg, "admin2", &dir.join("admin2"), true)?;
+    add(&cfg, "admin2", &dir.join("admin2"), true, None)?;
     let state = FileState::open(dir.join(STATE))?;
     let keys = state.view().keys;
     assert_eq!(keys.len(), 2);
@@ -292,6 +292,42 @@ fn add_registers_key_and_writes_raw_seed_pair() -> Result<()> {
 }
 
 #[test]
+fn add_with_an_address_writes_one_credential_the_sdk_accepts() -> Result<()> {
+    use mcp_jack::user_key::{client::import_credential, ExpectedIdentity};
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let dir = cfg.mcp_jack_dir();
+    let out = dir.join("phone");
+    let onion = tor_socks5::onion::address::onion_address(&[7; 32]);
+    let url = format!("http://{onion}{MCP_JACK_HTTP_PATH}");
+    add(&cfg, "phone", &out, true, Some(&url))?;
+    assert!(!dir.join("phone.seed").exists());
+
+    let key = read_key(&dir)?;
+    let imported = import_credential(
+        &fs::read(&out)?,
+        &ExpectedIdentity {
+            url,
+            aud: cfg.mcp_jack.audience.clone(),
+            server_public_key: encode_b64url(&key.public_key()),
+            server_kid: key.kid().to_owned(),
+        },
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    let state = FileState::open(dir.join(STATE))?;
+    let entry = state.view().keys[0].clone();
+    assert_eq!((entry.name.as_str(), entry.admin), ("phone", true));
+    assert_eq!(entry.kid, imported.signer.kid());
+
+    assert!(add(&cfg, "other", &dir.join("other"), false, Some("not a url")).is_err());
+    assert!(!dir.join("other").exists());
+    assert_eq!(FileState::open(dir.join(STATE))?.view().keys.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn add_refuses_live_server_and_owner_markers() -> Result<()> {
     // A serving epoch holds the deployment lock; local writes fail fast.
     let root = test_root()?;
@@ -300,9 +336,9 @@ fn add_refuses_live_server_and_owner_markers() -> Result<()> {
     let out = cfg.mcp_jack_dir().join("held");
     // Same clock as at init: the store refuses a clock behind its own.
     let (layer, _) = layer_with_clock(&cfg, || TS)?;
-    assert!(add(&cfg, "held", &out, false).is_err());
+    assert!(add(&cfg, "held", &out, false, None).is_err());
     drop(layer);
-    add(&cfg, "held", &out, false)?;
+    add(&cfg, "held", &out, false, None)?;
 
     // A crash leaves the nonce owner marker; while the store handle is
     // alive the marker is pinned and the deployment refuses the add.
@@ -316,7 +352,7 @@ fn add_refuses_live_server_and_owner_markers() -> Result<()> {
     )
     .map_err(|e| anyhow!("{e:?}"))?;
     assert!(fs::symlink_metadata(cfg.mcp_jack_dir().join(format!("{NONCES}.owner")))?.is_file());
-    assert!(add(&cfg, "m", &cfg.mcp_jack_dir().join("m"), false).is_err());
+    assert!(add(&cfg, "m", &cfg.mcp_jack_dir().join("m"), false, None).is_err());
     assert_eq!(
         fs::read(cfg.mcp_jack_dir().join(format!("{NONCES}.owner")))?[0],
         b'm'
@@ -331,6 +367,6 @@ fn add_refuses_live_server_and_owner_markers() -> Result<()> {
     drop(create_private(
         &cfg.mcp_jack_dir().join(format!("{STATE}.owner")),
     )?);
-    assert!(add(&cfg, "m", &cfg.mcp_jack_dir().join("m"), false).is_err());
+    assert!(add(&cfg, "m", &cfg.mcp_jack_dir().join("m"), false, None).is_err());
     Ok(())
 }
