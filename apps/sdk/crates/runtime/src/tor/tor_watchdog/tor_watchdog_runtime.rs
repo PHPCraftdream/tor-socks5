@@ -907,7 +907,7 @@ pub(crate) async fn route_bridge_count(
             }
             0
         }
-        Some(None) | None => live_bridge_count_off_worker(path).await,
+        Some(None) | None => live_bridge_count_off_worker(path, bridges).await,
     }
 }
 
@@ -929,17 +929,20 @@ pub(crate) async fn load_watchdog_config_off_worker(path: &Path) -> Option<Confi
     }
 }
 
-/// Number of bridges with proven reachability (`BridgeStore::alive_count`:
-/// answered a probe, no failure since, not retired), read off the on-disk
-/// health store on the blocking pool (H15/TS19): `route_bridge_count` runs
-/// on async paths. Best-effort: a missing/unreadable store yields 0 (the
-/// watchdog then declines to fire, leaving the bridge-maintenance loop to
-/// repopulate it).
-pub(crate) async fn live_bridge_count_off_worker(config_path: &Path) -> usize {
+/// Number of `bridges` (of all known ones when empty) with proven reachability
+/// (answered a probe, no failure since, not retired), read off the on-disk
+/// health store on the blocking pool (H15/TS19). Best-effort: a missing or
+/// unreadable store yields 0 and the watchdog then declines to fire.
+pub(crate) async fn live_bridge_count_off_worker(
+    config_path: &Path,
+    bridges: &[BridgeLine],
+) -> usize {
+    let bridges = bridges.to_vec();
     let path = BridgeStore::resolve_path(config_path);
-    crate::bridge_maintenance::run_blocking_at(Site::WatchdogStoreLoad, path, |path| {
+    crate::bridge_maintenance::run_blocking_at(Site::WatchdogStoreLoad, path, move |path| {
         match BridgeStore::load(path.to_path_buf()) {
-            Ok(store) => Ok(store.alive_count()),
+            Ok(store) if bridges.is_empty() => Ok(store.alive_count()),
+            Ok(store) => Ok(store.alive_among(&bridges)),
             Err(_) => Ok(0),
         }
     })

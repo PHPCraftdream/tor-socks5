@@ -241,8 +241,8 @@ is unchanged by expiry classification.
 History has no arbitrary top-N/popular-domain cap: disk usage grows with accepted
 `domain/type/class/second` cardinality within the rolling window. Expired-row
 `DELETE` permits SQLite free-page reuse; it does not physically compact the file,
-and it is **not a secure erase**: deleted rows can persist in free pages, in the
-`-wal`/`-shm` sidecars, and in any file-level backup or copy made earlier. Treat
+and it is **not a secure erase**: SQLite overwrites the rows it deletes, but they can
+persist in the `-wal`/`-shm` sidecars, in space freed by older versions, and in any file-level backup or copy made earlier. Treat
 old database files, sidecars and backups as containing query history even after
 the rows are gone; securely dispose of the whole set (or encrypt at the
 filesystem level) if that matters.
@@ -295,11 +295,9 @@ share the same TTL cache as ordinary answers.
 >
 > **Match-all masks:** the bare mask `*` matches every hostname (and `foo*` matches
 > any host starting with `foo`, whole-host, not per-label) — a single `*` entry
-> routes ALL names that reach override resolution outside the tunnel. There is no dedicated startup warning
-> for this: startup only logs per-entry conversion notices (empty mask skipped,
-> unusable `server` skipped, non-empty `server` on a `system` entry treated as
-> system). An over-broad mask silently widens the tunnel bypass; review
-> `dns_server.overrides` deliberately.
+> routes ALL names that reach override resolution outside the tunnel, and startup
+> warns about it. Any other over-broad mask silently widens the tunnel bypass;
+> review `dns_server.overrides` deliberately.
 
 ```ktav
 dns_server.overrides: [

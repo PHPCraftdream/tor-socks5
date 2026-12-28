@@ -772,26 +772,10 @@ fn tor_builder(
     Ok(builder)
 }
 
-// tor-socks5 local patch: structured marker emitted immediately before arti's
-// fatal protocol-mismatch shutdown. This process has no external supervisor to
-// notice the exit, so without this the event is silent until a human wonders
-// why the proxy stopped responding. `target = "arti_wrapper"` is already in
-// the app's tracing directive set (see `config.rs`), so this is captured by
-// the normal logging pipeline.
-fn fatal_protocol_error_hook(error: &arti_client::Error) {
-    use arti_client::HasKind as _;
-    tracing::error!(
-        target: "arti_wrapper",
-        error_kind = %error.kind(),
-        error = %error,
-        "arti is performing an intentional fatal shutdown: this build is missing a Tor \
-         subprotocol the live network consensus marks as required for clients (proposal 266). \
-         The process will exit shortly. Upgrade arti and restart the proxy to recover.",
-    );
-}
-
 #[path = "proxy/blame.rs"]
 mod blame;
+#[path = "client/fatal.rs"]
+mod fatal;
 mod post_endpoint;
 #[path = "proxy/post_pool.rs"]
 mod post_pool;
@@ -802,6 +786,8 @@ mod pre_endpoint;
 mod routed_stream;
 mod validate;
 pub use blame::{is_pre_path_failure, PostBlame, PostFailure};
+use fatal::fatal_protocol_error_hook;
+pub use fatal::set_fatal_shutdown_handler;
 pub use post_endpoint::{
     connect_post_proxy, connect_post_proxy_blamed, connect_post_proxy_blamed_isolated,
     connect_post_socks,

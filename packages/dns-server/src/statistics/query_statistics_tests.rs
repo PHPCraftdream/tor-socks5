@@ -141,6 +141,29 @@ fn strict_100_101_aggregates_all_types_and_classes_per_domain() {
     );
 }
 
+/// Would fail when expired rows stay readable in SQLite's free space.
+#[test]
+fn expired_names_are_overwritten_in_the_database_file() {
+    let fixture = Fixture::new();
+    let mut store = fixture.store();
+    let health = Health::default();
+    let gone = question("vanishing-name.test", RecordType::A, DNSClass::IN);
+    let kept = question("kept.test", RecordType::A, DNSClass::IN);
+    let holds = |name: &str, store: &store::Store| {
+        store
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let bytes = fs::read(&fixture.paths.database).unwrap();
+        bytes.windows(name.len()).any(|w| w == name.as_bytes())
+    };
+    save(&mut store, &health, &gone, 1, NOW, NOW);
+    assert!(holds("vanishing-name", &store));
+    let later = NOW + WINDOW_SECONDS + 1;
+    save(&mut store, &health, &kept, 1, later, later);
+    assert!(!holds("vanishing-name", &store));
+}
+
 /// Would fail with day buckets or a closed lower bound. Tests both entering
 /// and leaving, retaining an older generation to detect mutable snapshot rows.
 #[test]

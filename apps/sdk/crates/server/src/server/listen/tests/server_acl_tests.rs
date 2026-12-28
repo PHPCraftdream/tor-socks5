@@ -40,6 +40,7 @@ async fn spawn_loop_with_policy(
             client_access: ClientAccessConfig {
                 allowed_clients: policy,
             },
+            ..Default::default()
         },
     ));
     (permits, conn_health, handle)

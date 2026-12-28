@@ -391,8 +391,8 @@ The SOCKS5/HTTP CONNECT listeners retry `accept` immediately on `ConnectionReset
 set `TCP_NODELAY` and a 60-second TCP keepalive idle time on accepted sockets
 on a best-effort basis.
 
-All listeners share 256 handler slots. Before waiting for a slot, each listener
-reserves one of 192 connections per canonical non-loopback source IP. This counts
+All listeners share 256 handler slots (`security.max_connections`). Before waiting for
+a slot, each listener reserves one of 192 connections (three quarters) per canonical non-loopback source IP. This counts
 waiting sockets across listeners and groups IPv4-mapped IPv6 addresses with IPv4.
 The server closes excess per-IP connections before the handshake. Loopback skips
 only the per-IP check. Both limits share one warning interval across listeners

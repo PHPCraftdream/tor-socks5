@@ -18,7 +18,7 @@ fn post_request_carries_exact_headers_and_body() {
              Accept: application/dns-message\r\n\
              Content-Type: application/dns-message\r\n\
              Content-Length: {}\r\n\
-             User-Agent: tor-socks5/0.1\r\n\
+             User-Agent: Mozilla/5.0\r\n\
              Connection: keep-alive\r\n\
              \r\n",
         body.len()

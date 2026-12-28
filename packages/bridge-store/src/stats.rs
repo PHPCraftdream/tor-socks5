@@ -138,6 +138,15 @@ impl BridgeStore {
             .count()
     }
 
+    /// [`alive_count`](Self::alive_count) limited to `bridges`: the store also
+    /// remembers bridges that are no longer, or not yet, in use.
+    pub fn alive_among(&self, bridges: &[BridgeLine]) -> usize {
+        let keys: std::collections::HashSet<Key> = bridges.iter().map(key_of).collect();
+        keys.iter()
+            .filter(|key| self.entries.get(*key).is_some_and(|e| e.is_proven_alive()))
+            .count()
+    }
+
     /// Cumulative successful-probe count for a bridge (0 if unknown). This
     /// is the persistent stability signal used to order bridges for arti:
     /// a higher count means the bridge has proven reachable more often.

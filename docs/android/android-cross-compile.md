@@ -1,5 +1,15 @@
 # Android cross-compilation (NDK + cargo-ndk)
 
+> This page covers the `socks5-proxy` **program**. An app embeds the engine as the JNI
+> library `libtorsocks5.so` instead:
+>
+> ```powershell
+> cargo ndk -t arm64-v8a build -p android-ffi --release
+> ```
+>
+> The library lands in `<target dir>/aarch64-linux-android/release/`. Its contract is in
+> [embedding.md](embedding.md).
+
 ## Status
 
 All 4 ABIs build in release mode on Windows host (branch `android-ffi`).

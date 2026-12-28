@@ -30,18 +30,15 @@ use crate::error::FetchError;
 /// follows in `http.rs`. Verified reachable via DoH lookup on 2026-08-27;
 /// Fastly's GitHub Pages range (185.199.108-111.0/24) has been stable for
 /// years and is shared by millions of unrelated `*.github.io` sites.
-const KNOWN_HOST_PINS: &[(&str, &[&str])] = &[
-    (
-        "raw.githubusercontent.com",
-        &[
-            "185.199.108.133",
-            "185.199.109.133",
-            "185.199.110.133",
-            "185.199.111.133",
-        ],
-    ),
-    ("gitlab.torproject.org", &["204.8.99.149"]),
-];
+const KNOWN_HOST_PINS: &[(&str, &[&str])] = &[(
+    "raw.githubusercontent.com",
+    &[
+        "185.199.108.133",
+        "185.199.109.133",
+        "185.199.110.133",
+        "185.199.111.133",
+    ],
+)];
 
 /// Per-address connect attempt budget. Several candidates may need trying
 /// (pins, then DoH answers); keep each one short so a dead address does not
@@ -214,7 +211,6 @@ mod tests {
             4,
             "expected all four Fastly addresses"
         );
-        assert_eq!(pinned_addrs("gitlab.torproject.org", 443).len(), 1);
     }
 
     #[test]
@@ -349,7 +345,7 @@ mod tests {
             let live = live_addr;
             async move { Ok(vec![live]) }
         };
-        let stream = connect_dialing_pins("gitlab.torproject.org", vec![dead_addr], Some(resolver))
+        let stream = connect_dialing_pins("source.example", vec![dead_addr], Some(resolver))
             .await
             .expect("dynamic address dial succeeds after pin failure");
         assert_eq!(stream.peer_addr().unwrap().port(), live_addr.port());
@@ -374,7 +370,7 @@ mod tests {
         let res = tokio::time::timeout(
             Duration::from_secs(2),
             connect_dialing_pins(
-                "gitlab.torproject.org",
+                "source.example",
                 vec![dead_addr],
                 Some(std::future::pending::<Result<Vec<SocketAddr>, String>>),
             ),

@@ -483,6 +483,17 @@ async fn engine_async(
         },
     );
 
+    // Weak: the handler outlives this run and must not keep the callback alive.
+    let java = Arc::downgrade(&java_callback);
+    let failed = Arc::clone(&failed_already_emitted);
+    arti_wrapper::set_fatal_shutdown_handler(move || {
+        let Some(java) = java.upgrade() else { return };
+        failed.store(true, Ordering::SeqCst);
+        let msg = "the Tor network no longer supports this version; update the app".to_owned();
+        set_final_status(EngineStatus::Error(msg.clone()));
+        java.emit_detached(BootstrapEvent::Failed(msg), generation);
+    });
+
     // Full, pristine set of configured bridges -- captured before the probe below narrows
     // `settings.bridges` down to just the ones alive at bootstrap time (see the reassignment
     // a few lines down). `stall_watchdog`'s periodic re-probe (docs/plans/circuit-speed-plan.md's

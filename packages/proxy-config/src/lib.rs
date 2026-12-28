@@ -259,6 +259,14 @@ pub struct SecurityConfig {
     /// Сериализация пишет исходную строку, орфография оператора сохраняется
     /// при round-trip.
     pub client_access: ClientAccessConfig,
+    /// Connections served at once by all proxy listeners together, 16 to 4096.
+    /// One non-loopback client address can hold three quarters of them.
+    pub max_connections: u32,
+}
+
+impl SecurityConfig {
+    /// Default of [`max_connections`](Self::max_connections).
+    pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
 }
 
 impl Default for SecurityConfig {
@@ -266,6 +274,7 @@ impl Default for SecurityConfig {
         Self {
             block_onion: true,
             client_access: ClientAccessConfig::default(),
+            max_connections: Self::DEFAULT_MAX_CONNECTIONS,
         }
     }
 }

@@ -116,6 +116,17 @@ fn alive_count_requires_probe_proof_and_excludes_retired_or_failed() {
     );
 }
 #[test]
+fn alive_among_ignores_bridges_outside_the_list() {
+    let mut s = empty();
+    let (used, remembered) = (bridge(OBFS4_A), bridge(OBFS4_B));
+    let t0 = OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+    s.record_at(remembered.clone(), Duration::from_millis(5), t0);
+    assert_eq!(s.alive_among(std::slice::from_ref(&used)), 0);
+    s.record_at(used.clone(), Duration::from_millis(5), t0);
+    assert_eq!(s.alive_among(&[used.clone(), used]), 1);
+    assert_eq!(s.alive_count(), 2);
+}
+#[test]
 fn transport_summary_separates_reachable_from_channel_proven() {
     let mut s = empty();
     let reachable_only = bridge(OBFS4_A);

@@ -74,7 +74,20 @@ pub(crate) fn convert_custom_doh_providers(configs: &[DohProviderConfig]) -> Vec
 pub(crate) fn convert_dns_overrides(
     configs: &[DnsOverrideConfig],
 ) -> Vec<dns_server::overrides::DnsOverride> {
-    configs.iter().flat_map(convert_dns_override).collect()
+    let overrides: Vec<_> = configs.iter().flat_map(convert_dns_override).collect();
+    if bypasses_tor_for_every_name(&overrides) {
+        warn!(
+            "a dns_server.overrides mask matches every name: all of DNS leaves the Tor tunnel and is visible to the local network and ISP"
+        );
+    }
+    overrides
+}
+
+/// Only a mask of nothing but stars matches every name.
+fn bypasses_tor_for_every_name(overrides: &[DnsOverride]) -> bool {
+    overrides
+        .iter()
+        .any(|entry| !entry.pattern.is_empty() && entry.pattern.bytes().all(|b| b == b'*'))
 }
 
 /// One config entry becomes one runtime override per usable mask, in list
@@ -206,6 +219,20 @@ mod tests {
         let overrides = convert_dns_overrides(&configs);
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides[0].resolver, OverrideResolver::System);
+    }
+
+    #[test]
+    fn only_a_match_all_mask_is_reported_as_a_full_bypass() {
+        let convert = |mask: &str| {
+            convert_dns_overrides(&[DnsOverrideConfig {
+                patterns: vec!["ns.home.arpa".to_owned(), mask.to_owned()],
+                resolver: DnsOverrideKind::System,
+                server: String::new(),
+            }])
+        };
+        assert!(bypasses_tor_for_every_name(&convert("*")));
+        assert!(!bypasses_tor_for_every_name(&convert("*.lan")));
+        assert!(!bypasses_tor_for_every_name(&[]));
     }
 
     #[test]

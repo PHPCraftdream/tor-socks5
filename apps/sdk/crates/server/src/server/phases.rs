@@ -123,6 +123,9 @@ pub(super) async fn phase_recovery(ctx: &mut RunContext<'_>) -> Result<()> {
 pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     let cfg = ctx.cfg.clone();
     let source = format!("file: {}", ctx.config_path.display());
+    if !(16..=4096).contains(&cfg.security.max_connections) {
+        bail!("security.max_connections must be between 16 and 4096");
+    }
     let pre_socks = cfg.pre_proxies.clone().map(Arc::new);
     validate_pre_compatibility(
         pre_socks.is_some(),
@@ -717,15 +720,18 @@ pub(super) async fn phase_serve(
     // need explicit aborts. Every loop runs forever, so `next()` can only
     // ever complete via shutdown, never `None`.
     use futures::StreamExt;
-    let permits = Arc::new(tokio::sync::Semaphore::new(
-        super::MAX_CONCURRENT_CONNECTIONS,
-    ));
+    let permits = Arc::new(tokio::sync::Semaphore::new(usize::try_from(
+        ctx.cfg.security.max_connections,
+    )?));
     // Shared across all listeners so log-correlation conn_ids stay unique.
     let tracking = super::handlers::ConnectionTracking {
         conn_health,
         next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
     };
-    let handlers = Arc::new(super::handlers::HandlerTasks::new());
+    let handlers = Arc::new(
+        super::handlers::HandlerTasks::new()
+            .with_connection_limit(usize::try_from(ctx.cfg.security.max_connections)?),
+    );
     handlers.retain()?;
     ctx.handler_guard = Some(super::HandlerRunGuard(handlers.clone()));
     let mut handler_reap = tokio::time::interval(Duration::from_secs(1));
