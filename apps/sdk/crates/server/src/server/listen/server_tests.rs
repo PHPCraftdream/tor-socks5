@@ -454,6 +454,7 @@ async fn spawn_test_server_with_upstream(
             client_access: ClientAccessConfig {
                 allowed_clients: AllowedClients::default(),
             },
+            ..Default::default()
         },
     ));
     (addr, permits, handle)

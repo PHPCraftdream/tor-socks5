@@ -36,6 +36,7 @@ async fn exercise_listeners(listeners: Vec<TcpListener>) {
                     client_access: ClientAccessConfig {
                         allowed_clients: AllowedClients::default(),
                     },
+                    ..Default::default()
                 },
             )
         })

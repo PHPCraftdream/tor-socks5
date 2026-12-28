@@ -90,10 +90,7 @@ jobs:
           toolchain: ${{ matrix.musl && '1.100.0' || 'stable' }}
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-
+      # No build cache: nothing left by another run may reach a published binary.
       - name: Install musl tools
         if: matrix.musl == true
         run: sudo apt-get update && sudo apt-get install --yes musl-tools

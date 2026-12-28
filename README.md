@@ -1046,8 +1046,9 @@ to print them all. See [`docs/`](docs/) for the source:
 
 ## SOCKS5 and HTTP CONNECT limits
 
-All proxy listeners share **256 connection slots**. When all slots are busy,
-new connections wait. Each non-loopback source IP can have **192 connections**
+All proxy listeners share **256 connection slots**; `security.max_connections`
+(16 to 4096) changes that. When all slots are busy, new connections wait. Each
+non-loopback source IP can have three quarters of them, **192 connections** by default,
 across all listeners, including those waiting for a slot. IPv4 and its IPv4-mapped
 IPv6 form count as one address. Clients behind the same NAT share the limit.
 The server closes excess connections before the handshake. Loopback is exempt

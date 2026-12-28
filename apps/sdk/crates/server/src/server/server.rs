@@ -38,6 +38,7 @@ use tor_socks5_runtime::tor_watchdog::TorHandle;
 /// Maximum concurrent SOCKS5 connections. Each may run an Argon2id verify
 /// (~5 MiB working memory, 2 passes), so unbounded spawns risk resource
 /// exhaustion under connection floods.
+#[cfg(test)]
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
 
 /// Absolute deadline for the entire SOCKS5/HTTP CONNECT handshake, including

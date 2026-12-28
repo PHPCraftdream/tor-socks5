@@ -799,9 +799,11 @@ fn probe_keystore_lock(dir: &Path) -> LockProbe {
     match persist_lock::PathLock::acquire_bounded(dir, Duration::ZERO) {
         Ok(guard) => LockProbe::Acquired(guard),
         Err(error)
-            if error
-                .chain()
-                .any(|cause| cause.to_string().contains(" is busy:")) =>
+            if error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+            }) =>
         {
             LockProbe::Busy
         }

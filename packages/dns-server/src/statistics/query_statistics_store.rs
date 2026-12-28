@@ -200,7 +200,7 @@ impl Store {
         connection.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             PRAGMA cache_size=-2048; PRAGMA temp_store=FILE;
-            PRAGMA journal_size_limit=4194304;",
+            PRAGMA journal_size_limit=4194304; PRAGMA secure_delete=ON;",
         )?;
         // WAL/SHM siblings may be (re)created by these pragmas; SQLite gives
         // them the database file's mode, already owner-only.
@@ -430,17 +430,17 @@ impl Store {
             }
         }
         let tx = self.connection.transaction()?;
-        tx.execute(
-            "DELETE FROM query_seconds WHERE second<=?1 OR second>?2",
-            params![cutoff, highwater],
-        )?;
-        for ((domain, rr_type, class, second), count) in counts {
-            tx.execute(
+        tx.prepare_cached("DELETE FROM query_seconds WHERE second<=?1 OR second>?2")?
+            .execute(params![cutoff, highwater])?;
+        {
+            let mut insert = tx.prepare_cached(
                 "INSERT INTO query_seconds(domain,rr_type,class,second,count)
                 VALUES(?1,?2,?3,?4,?5) ON CONFLICT(domain,rr_type,class,second)
                 DO UPDATE SET count=count+excluded.count",
-                params![domain, rr_type, class, second, count],
             )?;
+            for ((domain, rr_type, class, second), count) in counts {
+                insert.execute(params![domain, rr_type, class, second, count])?;
+            }
         }
         // The consumer may commit before a producer increments accepted after
         // try_send. SQL floors accepted at completed saved+expired+unsaved, including

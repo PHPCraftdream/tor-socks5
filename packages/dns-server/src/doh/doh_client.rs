@@ -328,6 +328,8 @@ async fn exchange_on<S: AsyncRead + AsyncWrite + Unpin>(
     read_dns_body(io).await
 }
 
+/// The User-Agent says nothing about this program: providers must not be able
+/// to tell its users from others.
 fn build_post_request(hostname: &str, path: &str, dns_body: &[u8]) -> Vec<u8> {
     let mut request = format!(
         "POST {path} HTTP/1.1\r\n\
@@ -335,7 +337,7 @@ fn build_post_request(hostname: &str, path: &str, dns_body: &[u8]) -> Vec<u8> {
          Accept: application/dns-message\r\n\
          Content-Type: application/dns-message\r\n\
          Content-Length: {}\r\n\
-         User-Agent: tor-socks5/0.1\r\n\
+         User-Agent: Mozilla/5.0\r\n\
          Connection: keep-alive\r\n\r\n",
         dns_body.len()
     )

@@ -75,9 +75,11 @@ pub(super) struct ConnectionTracking {
     pub(super) next_conn_id: Arc<AtomicU64>,
 }
 
-// Leave 64 of the 256 global slots for other IPs. Local applications
+// Leave a quarter of the global slots for other IPs. Local applications
 // commonly multiplex all their connections through one loopback address.
-const MAX_PER_IP: usize = 192;
+const fn per_ip_limit(connections: usize) -> usize {
+    connections / 4 * 3
+}
 const SATURATION_WARN_INTERVAL: Duration = Duration::from_secs(30);
 
 fn accept_backoff(kind: ErrorKind) -> Option<Duration> {
@@ -121,6 +123,7 @@ impl Drop for PeerSlot {
 
 pub(super) struct HandlerTasks {
     peers: PeerCounts,
+    max_per_ip: usize,
     security: Arc<LoginSecurity>,
     last_warning: Mutex<Option<tokio::time::Instant>>,
     #[cfg(test)]
@@ -137,6 +140,7 @@ impl HandlerTasks {
     pub(super) fn with_security(security: Arc<LoginSecurity>) -> Self {
         Self {
             peers: PeerCounts::default(),
+            max_per_ip: per_ip_limit(256),
             security,
             last_warning: Mutex::new(None),
             #[cfg(test)]
@@ -146,6 +150,12 @@ impl HandlerTasks {
         }
     }
 
+    /// `connections`: the global slots the per-IP share is taken from.
+    pub(super) fn with_connection_limit(mut self, connections: usize) -> Self {
+        self.max_per_ip = per_ip_limit(connections);
+        self
+    }
+
     fn reserve_peer(&self, ip: IpAddr) -> std::result::Result<Option<PeerSlot>, ()> {
         let ip = ip.to_canonical();
         if ip.is_loopback() {
@@ -153,7 +163,7 @@ impl HandlerTasks {
         }
         let mut counts = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let count = counts.entry(ip).or_default();
-        if *count >= MAX_PER_IP {
+        if *count >= self.max_per_ip {
             return Err(());
         }
         *count += 1;
@@ -316,7 +326,7 @@ impl HandlerTasks {
                 let Ok(peer_slot) = self.reserve_peer(peer.ip()) else {
                     if self.warning_due(tokio::time::Instant::now()) {
                         warn!(
-                            limit = MAX_PER_IP,
+                            limit = self.max_per_ip,
                             "per-IP connection limit reached; rejecting client"
                         );
                     }
@@ -630,6 +640,21 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn the_per_ip_share_follows_the_connection_limit() {
+        let handlers = HandlerTasks::new().with_connection_limit(16);
+        let ip = IpAddr::from([192, 0, 2, 1]);
+        let slots: Vec<_> = (0..12)
+            .map(|_| handlers.reserve_peer(ip).unwrap().unwrap())
+            .collect();
+        assert!(handlers.reserve_peer(ip).is_err());
+        assert!(handlers
+            .reserve_peer(IpAddr::from([192, 0, 2, 2]))
+            .is_ok_and(|slot| slot.is_some()));
+        drop(slots);
+        assert_eq!(per_ip_limit(256), 192);
     }
 
     /// A permit released while its handler task still sits in the JoinSet must

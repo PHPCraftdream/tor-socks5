@@ -469,7 +469,7 @@ async fn watchdog_store_load_runs_off_the_async_worker() {
     let path = dir.path().join("ts19-watchdog-store.ktav");
     let store_path = BridgeStore::resolve_path(&path);
     let caller_thread = std::thread::current().id();
-    let count = live_bridge_count_off_worker(&path).await;
+    let count = live_bridge_count_off_worker(&path, &[]).await;
     assert_eq!(count, 0, "no health store exists yet");
     let ran_on =
         ran_on_thread(Site::WatchdogStoreLoad, &store_path).expect("the load must have run");
