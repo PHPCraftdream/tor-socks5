@@ -1,6 +1,6 @@
 //! Explicit allowlists only. Never serialize a config section, error, or Arti description.
 use serde_json::{json, Value};
-use tor_socks5_server::{ServerMetrics, ServerStatus};
+use tor_socks5_server::{PoolControl, PoolHop, ServerMetrics, ServerStatus};
 
 use crate::config::Config;
 
@@ -13,6 +13,32 @@ fn bridges(cfg: &Config) -> Value {
         "auto_fetch": cfg.bridges.auto_fetch,
         "min_alive": cfg.bridges.min_alive,
     })
+}
+
+/// Addresses and health only: a member's login never leaves the process.
+pub(super) fn pools(pools: &PoolControl) -> Value {
+    let hop = |hop| -> Vec<Value> {
+        pools
+            .health(hop)
+            .into_iter()
+            .map(|members| {
+                members
+                    .into_iter()
+                    .map(|member| {
+                        json!({
+                            "protocol": format!("{:?}", member.protocol).to_lowercase(),
+                            "address": member.address,
+                            "state": format!("{:?}", member.state).to_lowercase(),
+                            "remaining_secs": member.remaining.as_secs(),
+                            "quarantines": member.trips,
+                            "failures": member.failures,
+                        })
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    json!({ "pre": hop(PoolHop::Pre), "post": hop(PoolHop::Post) })
 }
 
 pub(super) fn status(

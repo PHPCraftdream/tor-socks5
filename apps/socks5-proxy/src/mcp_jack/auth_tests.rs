@@ -186,6 +186,9 @@ async fn non_admin_is_denied_every_management_tool() {
         "config_set",
         "dns_overrides_set",
         "mcp_jack_settings_set",
+        "pool_list",
+        "pool_quarantine",
+        "pool_release",
     ];
     for (nonce, name) in management.iter().enumerate() {
         let denied = send(
@@ -197,6 +200,36 @@ async fn non_admin_is_denied_every_management_tool() {
         assert_eq!(denied["error"]["code"], -32600, "tool {name}");
         assert_eq!(denied["error"]["message"], "Administrator required");
         assert!(denied.get("result").is_none());
+    }
+}
+
+#[tokio::test]
+async fn pool_tools_refuse_bad_targets_and_a_server_that_is_not_running() {
+    let (service, signer) = signed_fixture(true);
+    let cases = [
+        ("pool_list", json!({}), "Pools are unavailable"),
+        (
+            "pool_quarantine",
+            json!({"hop": "pre", "address": "192.0.2.1:1080"}),
+            "Pools are unavailable",
+        ),
+        (
+            "pool_release",
+            json!({"hop": "exit", "address": "192.0.2.1:1080"}),
+            "Expected hop",
+        ),
+        (
+            "pool_quarantine",
+            json!({"hop": "post", "address": "proxy.example:1080"}),
+            "Expected hop",
+        ),
+    ];
+    for (nonce, (name, arguments, reason)) in cases.into_iter().enumerate() {
+        let request = request(call_with(name, arguments), &signer, (nonce + 1) as u8);
+        let refused = send(&service, request, StatusCode::OK).await;
+        assert_eq!(refused["result"]["isError"], true, "{name}");
+        let text = refused["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(reason), "{name}: {text}");
     }
 }
 

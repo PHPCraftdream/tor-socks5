@@ -71,7 +71,7 @@ pub(crate) enum Ready {
 
 #[path = "metrics.rs"]
 mod metrics;
-pub use metrics::ServerMetrics;
+pub use metrics::{PoolControl, PoolHop, ServerMetrics};
 
 /// Latest server lifecycle snapshot. This is a watch value, not an event log:
 /// intermediate updates may be coalesced. Listener addresses are the actual
