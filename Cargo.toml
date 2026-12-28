@@ -108,7 +108,7 @@ proptest = "1"
 # system `sqlite3.lib`, which a Windows machine does not have.
 rusqlite = { version = "0.39", features = ["backup", "bundled"] }
 # Host-owned verification uses the cleartext-only policy added in SDK 0.5.1.
-resocks5-net = { version = "0.5.2", default-features = false }
+resocks5-net = { version = "0.6.0", default-features = false }
 
 [profile.release]
 lto = "thin"

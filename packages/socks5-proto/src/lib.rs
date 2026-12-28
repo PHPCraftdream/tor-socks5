@@ -491,7 +491,9 @@ mod tests {
                         head.push(client.read_u8().await.unwrap());
                     }
                     let head = String::from_utf8(head).unwrap();
-                    assert!(head.starts_with("HTTP/1.1 407 "));
+                    // Without a scheme to offer a 407 would carry no challenge.
+                    let status = if configured { 407 } else { 403 };
+                    assert!(head.starts_with(&format!("HTTP/1.1 {status} ")));
                     if !configured {
                         assert_eq!(challenges, 1);
                         assert!(head.contains("Connection: close"));
