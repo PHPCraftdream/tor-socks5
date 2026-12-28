@@ -51,6 +51,24 @@ Nonce history is untouched. As a client sanity check, `tor-socks5 mcp-jack whoam
 
 The embedded Rust server handles user administration natively for registered admins. There is no `mcp-jack.native_admin` switch or separate gateway to start. Transfer client configs to other people privately. After an uncertain result, check `whoami` or `user-list` before retrying.
 
+## Reach it through Tor
+
+An onion service of the same machine can lead to the listener, so no port is open to the internet and the server's address stays hidden:
+
+```ktav
+mcp-jack.enabled: true
+mcp-jack.listen: 127.0.0.1:8765
+mcp-jack.encryption: true
+```
+
+```sh
+tor-socks5 stop
+tor-socks5 onion new manage --port 80=127.0.0.1:8765
+tor-socks5 start
+```
+
+The client then uses `http://<address>.onion/mcp-jack` through a Tor SOCKS5 proxy, with the audience and server key of `mcp-jack info`. On a loopback address the listener accepts a valid v3 onion name as `Host`; everything else about the check stays, and every call still needs a registered key. Such a service can only be made on the machine: `onion_add` refuses the management port.
+
 ## What clients can read
 
 Every enrolled user can call `server_status`. Only admins can call `config_read` (redacted), `log_tail` and `log_search`. Set `log.output: file` and a nonempty `log.file` for logs. `log_tail` and `log_search` read only the configured `log.file` and its rotation slots (`.1` through `.6`), never caller-selected paths. The active file is scanned first, newest physical line first, then the slots; missing slots are skipped, so the archive stays usable while the active file is briefly absent. Paths that are symlinks or not regular files are refused, and the log directory must be a trusted one. Scans are best-effort during concurrent rotations: gaps are possible and offsets can shift on append or rotation.

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mcp-jack`: the management listener can be reached through an onion service of the same machine, so it needs no open port. See docs/mcp-jack.md (Reach it through Tor).
 - `mcp-jack`: `config_apply` puts saved changes of settings, bridges and onion services into effect without a new process. The files are validated first, and a configuration that does not start is rolled back to the last working one, so remote access is not lost. `server_status` reports the outcome.
 - `security.max_connections` (16 to 4096, default 256): connections served at once by all proxy listeners. One client address can hold three quarters of them.
 - Startup warns when a `dns_server.overrides` mask matches every name and so takes all of DNS out of the Tor tunnel.

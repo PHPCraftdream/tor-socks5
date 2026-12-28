@@ -128,7 +128,7 @@ where
 fn routed<B: Send + 'static>(signed: Service<B>, local: SocketAddr) -> Service<B> {
     let host = SocketAddr::new(local.ip().to_canonical(), local.port()).to_string();
     BoxCloneService::new(service_fn(move |req: Request<B>| {
-        let refusal = guard(&req, &host);
+        let refusal = guard(&req, &host, local.ip().to_canonical());
         let signed = signed.clone();
         async move {
             if let Some(status) = refusal {
@@ -145,7 +145,27 @@ fn routed<B: Send + 'static>(signed: Service<B>, local: SocketAddr) -> Service<B
     }))
 }
 
-fn guard<B>(req: &Request<B>, host: &str) -> Option<StatusCode> {
+/// An onion service of this machine forwards here under its own name. Unlike a
+/// DNS name, a web page cannot point an onion address at a local port.
+#[cfg(feature = "onion-service")]
+fn is_onion(authority: &[u8]) -> bool {
+    let Ok(authority) = std::str::from_utf8(authority) else {
+        return false;
+    };
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    tor_socks5::onion::address::parse_onion_address(host).is_ok()
+}
+
+#[cfg(not(feature = "onion-service"))]
+fn is_onion(_: &[u8]) -> bool {
+    false
+}
+
+fn guard<B>(req: &Request<B>, host: &str, local: std::net::IpAddr) -> Option<StatusCode> {
     if req.uri() != "/mcp-jack" || req.uri().authority().is_some() {
         return Some(StatusCode::NOT_FOUND);
     }
@@ -158,7 +178,8 @@ fn guard<B>(req: &Request<B>, host: &str) -> Option<StatusCode> {
     let matches = authority == Some(host.as_bytes())
         || host
             .strip_suffix(":80")
-            .is_some_and(|ip| authority == Some(ip.as_bytes()));
+            .is_some_and(|ip| authority == Some(ip.as_bytes()))
+        || (local.is_loopback() && authority.is_some_and(is_onion));
     if !matches || hosts.next().is_some() || req.headers().contains_key(header::ORIGIN) {
         return Some(StatusCode::FORBIDDEN);
     }
