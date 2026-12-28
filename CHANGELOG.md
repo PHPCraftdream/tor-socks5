@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Android: `nativeManage` calls the management server (mcp-jack) of a tor-socks5 or netivri installation, directly or through Tor: it makes and enrolls a key, lists the tools and calls them, always encrypted. See docs/android/embedding.md.
 - `security.max_connections` (16 to 4096, default 256): connections served at once by all proxy listeners. One client address can hold three quarters of them.
 - Startup warns when a `dns_server.overrides` mask matches every name and so takes all of DNS out of the Tor tunnel.
 - `mcp-jack`: `pool_list`, `pool_quarantine` and `pool_release` let an administrator see the health of the pre and post pool proxies of the running server and take one out of rotation or put it back. No credentials are shown and nothing is persisted.
