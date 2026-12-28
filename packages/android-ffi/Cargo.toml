@@ -39,6 +39,16 @@ tracing-subscriber = { workspace = true }
 rustls = { workspace = true }
 time = { workspace = true }
 jni = "0.21"
+# Client of a management server; the connection is ours, so that it can go
+# through Tor.
+mcp-jack = { version = "0.1", default-features = false }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url.workspace = true
+getrandom.workspace = true
 persist-lock = { path = "../persist-lock", version = "0.2.0" }
 
 # Android-only: backs the logcat sink in `android_log.rs`, which declares
@@ -50,4 +60,8 @@ libc = "0.2"
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"
+mcp-jack = { version = "0.1", features = ["http"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
+tower = { version = "0.5", features = ["util"] }
 rustls.workspace = true

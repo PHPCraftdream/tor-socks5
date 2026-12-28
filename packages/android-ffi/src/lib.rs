@@ -81,6 +81,15 @@
 //! - **Behavior:** Returns a status string as described below. Returns `null` on error.
 //! - **Error Signaling:** Does not throw. Returns `null` and logs the error.
 //!
+//! ### `nativeManage`
+//!
+//! ```java
+//! public static native String nativeManage(String request);
+//! ```
+//!
+//! One call to a management server (mcp-jack), JSON in and JSON out; blocks for network I/O and
+//! works without a running engine. See docs/android/embedding.md.
+//!
 //! ### `nativeNotifyNetworkEvent` and `nativeGetHealth`
 //!
 //! ```java
@@ -405,13 +414,17 @@ mod jni_bridges;
 mod jni_engine;
 #[path = "jni/health/jni_health.rs"]
 mod jni_health;
+#[path = "jni/manage/jni_manage.rs"]
+mod jni_manage;
 #[path = "jni/jni_verify.rs"]
 mod jni_verify;
+mod manage;
 mod pt_reap;
 
 pub use jni_bridges::*;
 pub use jni_engine::*;
 pub use jni_health::*;
+pub use jni_manage::*;
 pub use jni_verify::*;
 
 #[cfg(test)]

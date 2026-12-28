@@ -31,6 +31,7 @@ public static native String nativeProbeBridgeTransport(String configPath, String
 public static native String nativeGetDnsHints(String bridgeLines);
 public static native void nativeVerifyBridges(String configPath, String bridgeLines, String ptBinaryPath, BridgeCheckCallback callback);
 public static native void nativeCancelVerify();
+public static native String nativeManage(String request);
 ```
 
 `nativeStart` performs synchronous config/auth file reads and setup before spawning the engine thread, so it is not purely nonblocking; call it off the main thread. Bootstrap `onReady` and terminal `onFailed` run on separate detached callback threads; delivery of `onFailed` waits for the failed engine thread to join. During detached `Ready` or `Failed` delivery of the current generation, a `nativeStart` from another thread throws `IllegalStateException`; a reentrant start from the callback's own thread is allowed (notably retry from `onFailed`). A reentrant `nativeStop` is allowed on the current generation; a stale callback thread's stop is ignored so it cannot stop a newer engine. `onProgress` and `onBlocked` are non-terminal and must not block or stop the engine. Use the service worker for JNI calls and callback handling.
@@ -58,6 +59,25 @@ Pruned and auto-fetched bridge queues are independently persisted per config pat
   change resets at once; after a reset probes repeat for 40 s before `"failed"`.
   The engine also detects its own sleep (over 60 s) and treats it as a wake-up;
   a recovery that sleep interrupted starts over.
+- `nativeManage(request)` makes one call to the management server (mcp-jack, see
+  [mcp-jack.md](../mcp-jack.md)) of a tor-socks5 or netivri installation. It
+  blocks for the network and needs no running engine. The request is JSON:
+  - `{"op": "new_key"}` makes a key pair: `key` (private), `public_key`, `kid`;
+  - `{"op": "enroll", "server": …, "invite": …, "name": …}` registers the key
+    with a one-time invite;
+  - `{"op": "whoami" | "tools", "server": …}`;
+  - `{"op": "call", "server": …, "tool": …, "arguments": {…}}`.
+
+  `server` holds `url` (`http://host:port/mcp-jack`), `audience`, `public_key` of
+  the server, the private `key`, and `route`: `"direct"` or
+  `{"socks5": {"port", "username", "password"}}` for Tor's local proxy, which
+  also resolves the name. There is no default route and no fallback from one to
+  the other. `timeout_ms` (default 30000) limits each round trip. Calls are
+  always encrypted end to end.
+  The answer is `{"ok": …}` or `{"error": {"kind", "message"}}`, with the kinds
+  `input`, `unreachable`, `not_admitted`, `untrusted` (not the pinned server, or a
+  wrong clock), `refused`, `tool`, `failed` and `internal`. The caller stores the
+  private key; the library never logs it.
 - `nativeGetStatus`, `nativeRefreshBridges`, and `nativeGetDnsHints` use process-local
   state. They are not shared across Android processes. Bridge-store getters (healthy,
   active, stats, proven, and source stats) read config-adjacent files and work cross-process.
