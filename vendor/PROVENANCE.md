@@ -77,7 +77,7 @@ configuration; source diffs identify divergence, not its author or license.
 | Crate | Vendor-only paths | Differing paths |
 |---|---|---|
 | `arti-client` | `.cargo-ok`, `src/client/stream_retry.rs` | `Cargo.toml`, `src/builder.rs`, `src/client.rs`, `src/config.rs`, `src/lib.rs`, `src/status.rs` |
-| `tor-chanmgr` | `.cargo-ok` | `Cargo.toml`, `src/builder.rs`, `src/config.rs`, `src/lib.rs`, `src/mgr/select.rs`, `src/mgr/state.rs`, `src/mgr.rs` |
+| `tor-chanmgr` | `.cargo-ok` | `Cargo.toml`, `src/builder.rs`, `src/config.rs`, `src/lib.rs`, `src/mgr/select.rs`, `src/mgr/state.rs`, `src/mgr.rs`, `src/transport/default.rs`, `src/transport/proxied.rs` |
 | `tor-circmgr` | `.cargo-ok` | `Cargo.toml`, `src/config.rs`, `src/hspool/pool.rs`, `src/hspool.rs`, `src/lib.rs`, `src/mocks.rs`, `src/path/exitpath.rs`, `src/path/hspath.rs`, `src/path.rs`, `src/timeouts/pareto.rs` |
 | `tor-dirclient` | `.cargo-ok`, `src/local_test.rs` | `Cargo.toml`, `src/err.rs`, `src/lib.rs` |
 | `tor-dirmgr` | `.cargo-ok`, `src/time_arith.rs` | `Cargo.toml`, `src/bridgedesc.rs`, `src/err.rs`, `src/lib.rs`, `src/shared_ref.rs`, `src/state.rs`, `src/storage/sqlite.rs` |

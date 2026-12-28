@@ -44,8 +44,79 @@ pub(crate) fn checked_raw(config: TorClientConfig) -> crate::Result<TorClientCon
     Ok(config)
 }
 
-/// Require the trusted bundled executable and supported PT protocols.
-pub(crate) fn validate_stock_pt(settings: &crate::Settings) -> crate::Result<()> {
+/// File names under which the shipped Android PT helper (`apps/pt-helper`)
+/// reaches the APK's `nativeLibraryDir`.
+#[cfg(any(target_os = "android", test))]
+const SHIPPED_PT_HELPER: &str = "pt-helper";
+#[cfg(any(target_os = "android", test))]
+const SHIPPED_PT_HELPER_JNILIBS: &str = "libpt-helper.so";
+
+/// Canonicalize to a regular file, or `None` (fail closed) on any doubt.
+pub(crate) fn canonical_regular_file(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    canonical.is_file().then_some(canonical)
+}
+
+/// Canonicalize to a directory, or `None` on any doubt.
+#[cfg(any(target_os = "android", test))]
+fn canonical_dir(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let canonical = path.canonicalize().ok()?;
+    canonical.is_dir().then_some(canonical)
+}
+
+/// Whether `helper` is a shipped helper name installed in `dir`. Pure so
+/// regression tests can exercise the Android path on every host.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn packaged_helper_in(dir: Option<&std::path::Path>, helper: &std::path::Path) -> bool {
+    let Some(dir) = dir.and_then(canonical_dir) else {
+        return false;
+    };
+    helper.parent() == Some(dir.as_path())
+        && matches!(
+            helper.file_name(),
+            Some(name) if name == std::ffi::OsStr::new(SHIPPED_PT_HELPER)
+                || name == std::ffi::OsStr::new(SHIPPED_PT_HELPER_JNILIBS)
+        )
+}
+
+/// The app's installed native library directory: Android installs all
+/// packaged native artifacts into the directory where this crate's own
+/// cdylib (`libtorsocks5.so`) is mapped.
+#[cfg(target_os = "android")]
+fn android_native_lib_dir() -> Option<std::path::PathBuf> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines()
+        .filter_map(|line| line.split_whitespace().next_back())
+        .find_map(|path| {
+            let path = std::path::Path::new(path);
+            (path.file_name() == Some(std::ffi::OsStr::new("libtorsocks5.so")))
+                .then_some(path.parent()?.to_path_buf())
+        })
+}
+
+/// Canonical path of the trusted PT helper (desktop: this binary; Android:
+/// shipped `pt-helper` in the app's native lib dir), or `None` if unprovable
+/// (fail closed). Returns the validated canonical path to avoid TOCTOU on the
+/// raw setting.
+fn trusted_pt_binary(settings: &crate::Settings) -> Option<std::path::PathBuf> {
+    let binary = settings.pt_binary.as_ref()?;
+    let helper = canonical_regular_file(binary)?;
+    #[cfg(target_os = "android")]
+    return packaged_helper_in(android_native_lib_dir().as_deref(), &helper).then_some(helper);
+    #[cfg(not(target_os = "android"))]
+    {
+        let current = std::env::current_exe()
+            .ok()
+            .and_then(|path| canonical_regular_file(&path));
+        (Some(&helper) == current.as_ref()).then_some(helper)
+    }
+}
+
+/// Canonical trusted PT helper path, or an error when PT can't be routed
+/// safely through the pre endpoint. `Ok(None)` when no PT is in play.
+pub(crate) fn validate_stock_pt(
+    settings: &crate::Settings,
+) -> crate::Result<Option<std::path::PathBuf>> {
     let protocols: Vec<&str> = settings
         .bridges
         .iter()
@@ -53,18 +124,11 @@ pub(crate) fn validate_stock_pt(settings: &crate::Settings) -> crate::Result<()>
         .chain(settings.extra_pt_protocols.iter().map(String::as_str))
         .collect();
     if protocols.is_empty() && settings.pt_binary.is_none() {
-        return Ok(());
+        return Ok(None);
     }
-    let current = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.canonicalize().ok());
-    let binary = settings
-        .pt_binary
-        .as_ref()
-        .and_then(|p| p.canonicalize().ok());
+    let helper = trusted_pt_binary(settings);
     if !settings.stock_pt_proxy
-        || current.is_none()
-        || current != binary
+        || helper.is_none()
         || protocols
             .iter()
             .any(|p| !matches!(*p, "obfs4" | "webtunnel"))
@@ -73,24 +137,25 @@ pub(crate) fn validate_stock_pt(settings: &crate::Settings) -> crate::Result<()>
             "pre proxy endpoint cannot guarantee routing for pluggable transports".to_owned(),
         ));
     }
-    Ok(())
+    Ok(helper)
 }
 
 impl crate::Settings {
     /// Validate whether this configuration supports a bundled PT pre route.
     pub fn validate_stock_pt_proxy(&self) -> crate::Result<()> {
-        validate_stock_pt(self)
+        validate_stock_pt(self).map(|_| ())
     }
 }
 
+/// Canonical trusted `pt_binary` when the stock PT pre route is in play.
 pub(crate) fn configure_pre_endpoint(
     builder: &mut TorClientConfigBuilder,
     settings: &crate::Settings,
-) -> crate::Result<()> {
+) -> crate::Result<Option<std::path::PathBuf>> {
     let Some(endpoint) = settings.pre_endpoint.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
-    validate_stock_pt(settings)?;
+    let trusted_helper = validate_stock_pt(settings)?;
     let uri = endpoint.proxy_uri().map_err(|_| {
         crate::TorError::BuildConfig("invalid pre proxy endpoint (details redacted)".to_owned())
     })?;
@@ -106,7 +171,7 @@ pub(crate) fn configure_pre_endpoint(
         ));
     }
     builder.channel().outbound_proxy(Some(proxy));
-    Ok(())
+    Ok(trusted_helper)
 }
 
 pub(crate) fn channel_proves_endpoint(actual: &ChannelMethod, requested: &ChannelMethod) -> bool {
@@ -190,9 +255,12 @@ impl Socks5PreEndpoint {
                 }
                 let mut url = url::Url::parse(&format!("{scheme}://{}", self.address))
                     .map_err(|_| EndpointError::InvalidAddress)?;
-                url.set_username(username)
+                // `Url` setters never escape '%'; pre-escape so a literal
+                // percent byte roundtrips through the userinfo field.
+                let pct_escape = |s: &str| s.replace('%', "%25");
+                url.set_username(&pct_escape(username))
                     .map_err(|_| EndpointError::InvalidCredentials)?;
-                url.set_password(Some(password))
+                url.set_password(Some(&pct_escape(password)))
                     .map_err(|_| EndpointError::InvalidCredentials)?;
                 Ok(url.to_string())
             }
@@ -226,6 +294,35 @@ impl crate::TorTunnel {
 mod tests {
     use super::*;
 
+    /// Canonicalize to the same trusted file the transport is handed — no
+    /// re-read of the raw setting.
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn validated_helper_path_is_canonical_across_alias() {
+        let exe = std::env::current_exe().unwrap();
+        let canonical = canonical_regular_file(&exe).unwrap();
+        let alias = exe
+            .parent()
+            .unwrap()
+            .join(".")
+            .join(exe.file_name().unwrap());
+        let mut settings = crate::Settings {
+            pre_endpoint: Some(Socks5PreEndpoint::new(
+                "127.0.0.1:9050".parse().unwrap(),
+                None,
+            )),
+            pt_binary: Some(alias),
+            stock_pt_proxy: true,
+            extra_pt_protocols: vec!["obfs4".to_owned()],
+            ..Default::default()
+        };
+        settings.bridges = vec!["192.0.2.1:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01"
+            .parse()
+            .unwrap()];
+        let trusted = configure_pre_endpoint(&mut TorClientConfig::builder(), &settings).unwrap();
+        assert_eq!(trusted.as_deref(), Some(canonical.as_path()));
+    }
+
     #[test]
     fn http_pre_preserves_protocol_identity_and_default_port() {
         let address: SocketAddr = "192.0.2.1:80".parse().unwrap();
@@ -243,6 +340,29 @@ mod tests {
             .with_protocol(EndpointProtocol::Https)
             .proxy_uri()
             .is_err());
+    }
+
+    /// A literal '%' in credentials must roundtrip as the byte 0x25 and stay
+    /// distinct from percent-looking lookalikes (%41 must not decode to 'A').
+    #[test]
+    fn proxy_uri_percent_bytes_roundtrip_exactly() {
+        let address: SocketAddr = "127.0.0.1:9050".parse().unwrap();
+        let endpoint = Socks5PreEndpoint::new(
+            address,
+            Some(("u%41%25".to_owned(), "p%2F%25x%".to_owned())),
+        );
+        let uri = endpoint.proxy_uri().unwrap();
+        assert!(uri == "socks5://u%2541%2525:p%252F%2525x%25@127.0.0.1:9050");
+        // Reparse: identity is preserved through the rendered URI.
+        let proxy = uri.parse::<tor_chanmgr::ProxyProtocol>().unwrap();
+        assert!(proxy.to_string() == uri);
+        assert!(
+            proxy
+                .to_string()
+                .parse::<tor_chanmgr::ProxyProtocol>()
+                .unwrap()
+                == proxy
+        );
     }
 
     #[test]

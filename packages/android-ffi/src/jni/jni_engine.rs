@@ -15,28 +15,11 @@ mod diagnostics;
 pub(crate) use diagnostics::load_bridge_store_logged;
 use diagnostics::native_start_listen_addr_with_throw;
 
-/// Build the settings used by the Android MAIN engine. Keeping this in one
-/// helper makes startup and any future in-process reconfiguration share the
-/// same stream-open policy; bridge verifiers do not call it.
-pub(crate) fn main_engine_settings(
-    bridges: Vec<bridge_line::BridgeLine>,
-    pt_binary: Option<std::path::PathBuf>,
-    state_dir: std::path::PathBuf,
-    obfs4_iat_mode: Option<u8>,
-    circuit_hops: u8,
-    pre_endpoint: Option<arti_wrapper::Socks5PreEndpoint>,
-) -> arti_wrapper::Settings {
-    arti_wrapper::Settings {
-        bridges,
-        pt_binary,
-        state_dir: Some(state_dir),
-        obfs4_iat_mode,
-        circuit_hops,
-        pre_endpoint,
-        initial_connect_timeout: Some(Duration::from_secs(4)),
-        ..Default::default()
-    }
-}
+// Shared verbatim with the CI managed-egress harness (`#[path]` from
+// apps/pt-helper/examples/managed_egress.rs).
+#[path = "settings/main.rs"]
+mod settings_main;
+pub(crate) use settings_main::main_engine_settings;
 
 #[cfg(test)]
 #[path = "jni_engine_guard_tests.rs"]

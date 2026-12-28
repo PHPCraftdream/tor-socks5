@@ -223,6 +223,29 @@ jobs:
       - name: Nextest
         shell: bash
         run: python -I -c 'import json,os,subprocess; p=json.loads(os.environ["PLAN"]); a=sum((["-p",n] for n in p["command_packages"]["rust"]),[]); subprocess.run(["cargo","nextest","run","--locked","--profile","ci",*a],check=True)'
+      # CI-only guard: strace the managed-egress example and assert traffic
+      # stays on 127.0.0.1, never port 53, never AF_UNIX.
+      - name: DNS leak guard (strace, Linux, pt-helper/android-ffi/arti-wrapper)
+        if: >-
+          runner.os == 'Linux' && (
+            contains(fromJSON(needs.plan.outputs.plan).command_packages.rust, 'pt-helper') ||
+            contains(fromJSON(needs.plan.outputs.plan).command_packages.rust, 'android-ffi') ||
+            contains(fromJSON(needs.plan.outputs.plan).command_packages.rust, 'arti-wrapper'))
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v strace || { sudo apt-get update && sudo apt-get install --yes strace; }
+          command -v timeout
+          cargo build --locked -p pt-helper --example managed_egress
+          # Synthetic parser checks (nscd exemptions, port 53, loopback vs
+          # external/IPv6, abstract AF_UNIX, split & EOF-truncated calls).
+          python -I scripts/testing/egress/guard.py --self-test
+          # Negative control first: --dns-control must produce port-53 or
+          # systemd-resolver IPC traffic, not a mere failed nscd probe.
+          python -I scripts/testing/egress/guard.py --binary target/debug/examples/managed_egress --dns-control
+          # Positive run: harness success, loopback connect observed, and no
+          # non-127.0.0.1 / IPv6 / port-53 / AF_UNIX traffic at all.
+          python -I scripts/testing/egress/guard.py --binary target/debug/examples/managed_egress
       - name: Doctests
         shell: bash
         run: python -I -c 'import json,os,subprocess; p=json.loads(os.environ["PLAN"]); a=sum((["-p",n] for n in p["library_packages"]),[]); a and subprocess.run(["cargo","test","--doc","--locked",*a],check=True)'

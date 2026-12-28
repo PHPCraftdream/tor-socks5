@@ -188,12 +188,14 @@ publish a new policy snapshot: routes and ACLs come from the admitted credential
 proof, never an unverified request username. A failed or incompatible reload
 preserves the active route; pre protocol/endpoint/credential changes require a
 restart. Android serves the post side the same way (global and per-account post
-pools, from the admitted account). For pre it serves one global endpoint only
-(see [the Android note](../../README.md#prepost-proxy-pools)); per-account pre
-routes, pools of several endpoints and pre with transport bridges are refused at
-start instead of going direct.
+pools, from the admitted account). For pre it serves one global endpoint only —
+a single loopback proxy with `bridges.auto_fetch` off, using public relays or
+explicit plain bridges, or obfs4/WebTunnel bridges through the packaged PT
+helper (see [the Android note](../../README.md#prepost-proxy-pools)); per-account
+pre routes and pools of several endpoints are refused at start instead of going
+direct. The explicit-bridge requirement with pre routes applies to the CLI only.
 
-Pre routes require explicitly configured usable bridges and support only the
+For the CLI, pre routes require explicitly configured usable bridges and support only the
 trusted bundled obfs4/WebTunnel PT. Discovery, seed bridges, direct probes, the
 warm pool and alternative-owner automatic recovery are restricted; see the
 [global pre routing limitations](../../README.md#global-pre_proxies-routing).

@@ -70,7 +70,9 @@ pub type BootstrapEventCallback = Arc<dyn Fn(BootstrapEvent) + Send + Sync>;
 pub struct Settings {
     /// Optional SOCKS5 pre-transport endpoint for owner-level routing. Credentials are redacted in Debug output.
     pub pre_endpoint: Option<Socks5PreEndpoint>,
-    /// Allow the bundled PT to use the owner's SOCKS5 pre route.
+    /// Route the bundled PT (desktop: this binary; Android: the shipped
+    /// `pt-helper` in the app's native library directory) through the
+    /// owner's SOCKS5 pre route.
     pub stock_pt_proxy: bool,
     /// Bridges to use. When non-empty, the client will go through these
     /// instead of public guards.
@@ -845,7 +847,7 @@ fn build_config(settings: &Settings) -> Result<TorClientConfig> {
 
     let mut builder: TorClientConfigBuilder = TorClientConfig::builder();
 
-    pre_endpoint::configure_pre_endpoint(&mut builder, settings)?;
+    let validated_pt_binary = pre_endpoint::configure_pre_endpoint(&mut builder, settings)?;
     builder
         .stream_timeouts()
         .initial_connect_timeout(settings.initial_connect_timeout);
@@ -931,12 +933,15 @@ fn build_config(settings: &Settings) -> Result<TorClientConfig> {
             .collect();
 
         if !transports.is_empty() {
-            let pt_binary = settings.pt_binary.as_ref().ok_or_else(|| {
-                TorError::InvalidPt(format!(
-                    "bridges use pluggable transport(s) {transports:?} but pt_binary is not set"
-                ))
-            })?;
-            if !pt_binary.exists() {
+            let pt_binary = validated_pt_binary
+                .as_ref()
+                .or(settings.pt_binary.as_ref())
+                .ok_or_else(|| {
+                    TorError::InvalidPt(format!(
+                        "bridges use pluggable transport(s) {transports:?} but pt_binary is not set"
+                    ))
+                })?;
+            if validated_pt_binary.is_none() && !pt_binary.exists() {
                 return Err(TorError::InvalidPt(format!(
                     "pt_binary {pt_binary:?} does not exist (build it with `cargo build --bin lyrebird`)"
                 )));
@@ -952,7 +957,11 @@ fn build_config(settings: &Settings) -> Result<TorClientConfig> {
             }
             transport
                 .protocols(protocols)
-                .path(CfgPath::new(pt_binary.to_string_lossy().into_owned()))
+                .path(if validated_pt_binary.is_some() {
+                    CfgPath::new_literal(pt_binary)
+                } else {
+                    CfgPath::new(pt_binary.to_string_lossy().into_owned())
+                })
                 .run_on_startup(true);
             builder.bridges().transports().push(transport);
 

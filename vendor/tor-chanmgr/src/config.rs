@@ -249,7 +249,14 @@ impl std::fmt::Display for ProxyProtocol {
                             Some((user_encoded, _)) => {
                                 write!(f, "{}://{}@{}", version, user_encoded, addr)
                             }
-                            None => write!(f, "{}://{}@{}", version, user, addr),
+                            // Fallback must never serialize raw credentials.
+                            None => write!(
+                                f,
+                                "{}://{}@{}",
+                                version,
+                                percent_encode_userinfo(&user),
+                                addr
+                            ),
                         }
                     }
                     SocksAuth::Username(user, pass) => {
@@ -265,7 +272,17 @@ impl std::fmt::Display for ProxyProtocol {
                                     version, user_encoded, pass_encoded, addr
                                 )
                             }
-                            None => write!(f, "{}://{}:{}@{}", version, user, pass, addr),
+                            None => {
+                                // Fallback must never serialize raw credentials.
+                                write!(
+                                    f,
+                                    "{}://{}:{}@{}",
+                                    version,
+                                    percent_encode_userinfo(&user),
+                                    percent_encode_userinfo(&pass),
+                                    addr
+                                )
+                            }
                         }
                     }
                     // Handle potential future auth types
@@ -279,12 +296,7 @@ impl std::fmt::Display for ProxyProtocol {
                     let (user_encoded, pass_encoded) =
                         encode_userinfo_http(*addr, &auth.username, auth.password.as_deref())
                             .unwrap_or_else(|| {
-                                // Fallback: use url crate to percent-encode directly
-                                debug_assert!(
-                                    false,
-                                    "encode_userinfo_http failed for addr={}, user={}",
-                                    addr, auth.username
-                                );
+                                // Fallback: percent-encode directly; never raw.
                                 let encoded_user = percent_encode_userinfo(&auth.username);
                                 let encoded_pass =
                                     auth.password.as_ref().map(|p| percent_encode_userinfo(p));
@@ -325,7 +337,8 @@ const USERINFO_ENCODE_SET: &AsciiSet = &CONTROLS
     .add(b'?')
     .add(b'#')
     .add(b'[')
-    .add(b']');
+    .add(b']')
+    .add(b'%');
 
 /// Percent-encode a string for use in URI userinfo (username or password).
 fn percent_encode_userinfo(s: &str) -> String {
@@ -344,10 +357,17 @@ fn encode_userinfo_with_scheme(
 ) -> Option<(String, Option<String>)> {
     let url_str = format!("{}://{}", scheme, addr);
     let mut url = Url::parse(&url_str).ok()?;
-    if url.set_username(username).is_err() {
+    // `Url::set_username/set_password` never escape '%', so a literal percent
+    // byte would corrupt the userinfo; pre-escape it to preserve the bytes.
+    let pct_escape = |s: &str| s.replace('%', "%25");
+    if url.set_username(&pct_escape(username)).is_err() {
         return None;
     }
-    if url.set_password(password).is_err() {
+    if url
+        // Temporary Option<String> lives through the call; safe to borrow.
+        .set_password(password.map(pct_escape).as_deref())
+        .is_err()
+    {
         return None;
     }
     let user_encoded = url.username().to_string();

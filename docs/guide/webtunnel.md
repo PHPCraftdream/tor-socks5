@@ -101,8 +101,11 @@ Post proxy negotiation happens inside a Tor-opened application stream, after
 WebTunnel and Tor are established. Pre/post may use different proxy protocols.
 See [CLI account routing](auth.md#cli-prepost-routing) for inheritance and explicit
 `none`, and [build prerequisites](../../README.md#build) for dependency details.
-On Android post pools are supported, and pre only as one global endpoint with plain
-bridges; a pre route together with WebTunnel (or any transport) is refused at start.
+On Android post pools are supported, and pre only as one global endpoint — a
+single loopback proxy with `bridges.auto_fetch` off, against public relays or
+explicit plain bridges, or obfs4/WebTunnel bridges through the packaged PT
+helper; a CLI pre route together with a transport still requires explicitly
+configured usable bridges and is refused at start otherwise.
 
 ## Startup and bootstrap
 

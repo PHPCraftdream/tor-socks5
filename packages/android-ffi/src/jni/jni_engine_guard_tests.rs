@@ -70,6 +70,11 @@ fn other_pool() -> ProxyPool {
     endpoint("127.0.0.1:9051").into()
 }
 
+/// An authenticated loopback upstream: the documented chain-egress shape.
+fn authed_pool() -> ProxyPool {
+    endpoint("socks5://127.0.0.1:9050|svc:torsvc").into()
+}
+
 fn plain_bridge() -> BridgeLine {
     "192.0.2.1:443 ABCDEF0123456789ABCDEF0123456789ABCDEF01"
         .parse()
@@ -136,16 +141,56 @@ fn a_pool_of_several_endpoints_is_refused() {
 }
 
 #[test]
-fn a_global_pre_without_explicit_bridges_is_refused() {
-    let error = global_pre_endpoint(&pre_config(), &[]).unwrap_err();
-    assert!(error.contains("at least one"), "{error}");
+fn an_authenticated_loopback_upstream_is_served() {
+    let mut config = pre_config();
+    config.pre_proxies = Some(authed_pool());
+    let served = global_pre_endpoint(&config, &[plain_bridge()]);
+    assert_eq!(
+        served,
+        Ok(Some(endpoint("socks5://127.0.0.1:9050|svc:torsvc")))
+    );
 }
 
 #[test]
-fn a_pluggable_transport_bridge_behind_a_pre_proxy_is_refused() {
-    let error =
-        global_pre_endpoint(&pre_config(), &[plain_bridge(), transport_bridge()]).unwrap_err();
-    assert!(error.contains("pluggable-transport"), "{error}");
+fn a_non_loopback_upstream_is_refused() {
+    let mut config = pre_config();
+    config.pre_proxies = Some(endpoint("192.0.2.10:9050").into());
+    let error = global_pre_endpoint(&config, &[plain_bridge()]).unwrap_err();
+    assert!(error.contains("loopback"), "{error}");
+}
+
+#[test]
+fn a_global_pre_without_explicit_bridges_is_served() {
+    assert_eq!(
+        global_pre_endpoint(&pre_config(), &[]),
+        Ok(Some(endpoint("127.0.0.1:9050")))
+    );
+}
+
+#[test]
+fn a_pluggable_transport_bridge_behind_a_pre_proxy_is_served() {
+    assert_eq!(
+        global_pre_endpoint(&pre_config(), &[plain_bridge(), transport_bridge()]),
+        Ok(Some(endpoint("127.0.0.1:9050")))
+    );
+}
+
+#[test]
+fn a_webtunnel_bridge_behind_a_pre_proxy_is_served() {
+    let mut webtunnel = transport_bridge();
+    webtunnel.transport = Some("webtunnel".to_owned());
+    assert_eq!(
+        global_pre_endpoint(&pre_config(), &[webtunnel]),
+        Ok(Some(endpoint("127.0.0.1:9050")))
+    );
+}
+
+#[test]
+fn an_unknown_transport_bridge_behind_a_pre_proxy_is_refused() {
+    let mut unknown = transport_bridge();
+    unknown.transport = Some("snowflake".to_owned());
+    let error = global_pre_endpoint(&pre_config(), &[unknown]).unwrap_err();
+    assert!(error.contains("obfs4"), "{error}");
 }
 
 #[test]

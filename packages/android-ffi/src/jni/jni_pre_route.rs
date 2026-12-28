@@ -3,15 +3,14 @@
 use auth::UsersConfig;
 use bridge_line::BridgeLine;
 use proxy_config::{resolve_pool, Config, ProxyPool, Socks5Endpoint};
+use resocks5_net::types::ProxyProtocol;
 
 /// The one global pre proxy the Android engine can serve, if the config has it.
 ///
 /// The engine runs a single Tor client, so a pre route is possible only when
-/// every connection uses the same endpoint. Anything else is refused at start,
-/// never carried out as a direct connection: a pool of several endpoints (one
-/// client per member), pluggable-transport bridges (Android runs the transport
-/// as a separate helper that cannot be shown to honour the proxy), no explicit
-/// bridge, and `auto_fetch` (which the pre mode does not run).
+/// every connection uses the same endpoint. Refused at start: multiple
+/// endpoints, PT bridges other than obfs4/webtunnel, `auto_fetch`, a
+/// non-loopback endpoint, and the https wire protocol.
 pub(super) fn global_pre_endpoint(
     config: &Config,
     bridges: &[BridgeLine],
@@ -22,13 +21,26 @@ pub(super) fn global_pre_endpoint(
     let member = pool.sole_member().ok_or_else(|| {
         "Android runs one Tor client, so global pre_proxies must be a single endpoint".to_owned()
     })?;
-    if bridges.is_empty() {
+    if !member.address().ip().is_loopback() {
+        // A local chain-egress hop (docs/android/multi-instance.md); a remote
+        // endpoint would carry credentials and Tor channel traffic off-device.
         return Err(
-            "global pre_proxies needs at least one explicitly configured bridge".to_owned(),
+            "the Android pre proxy must be a loopback endpoint; a remote upstream is refused"
+                .to_owned(),
         );
     }
-    if bridges.iter().any(|bridge| bridge.transport.is_some()) {
-        return Err("Android cannot route pluggable-transport bridges through a pre proxy; use plain bridges or remove pre_proxies".to_owned());
+    if matches!(member.protocol(), ProxyProtocol::Https) {
+        return Err(
+            "the Android pre proxy protocol must be socks5 or http; https is refused".to_owned(),
+        );
+    }
+    if bridges.iter().any(|bridge| {
+        matches!(
+            bridge.transport.as_deref(),
+            Some(transport) if transport != "obfs4" && transport != "webtunnel"
+        )
+    }) {
+        return Err("Android cannot route pluggable-transport bridges other than obfs4 or webtunnel through a pre proxy; use obfs4, webtunnel or plain bridges, or remove pre_proxies".to_owned());
     }
     if config.bridges.auto_fetch {
         return Err("global pre_proxies requires bridges.auto_fetch to be disabled".to_owned());

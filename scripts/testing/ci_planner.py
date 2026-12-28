@@ -595,6 +595,8 @@ def plan(graph, paths, blobs, mode="affected", capabilities=None, event="pull_re
             add("tor", path)
         elif path.startswith(("scripts/testing/lint_tests/", "scripts/testing/planner_lib/", "scripts/testing/planner_tests/")):
             add("fast", path)
+        elif path.startswith("scripts/testing/egress/"):
+            seed(graph.named({"arti-wrapper"}), path)  # runs the egress guard step
         elif path.startswith("scripts/testing/"):
             raise MappingError("missing mapping: " + path)
         elif path == "scripts/build-android.ps1":
