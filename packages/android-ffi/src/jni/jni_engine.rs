@@ -25,6 +25,14 @@ pub(crate) use settings_main::main_engine_settings;
 #[path = "jni_engine_guard_tests.rs"]
 mod tests;
 
+/// The generation moves before `Starting` shows, so a late writer of the
+/// previous run cannot overwrite the new status.
+pub(crate) fn begin_generation(next: impl FnOnce() -> u64, publish: impl FnOnce()) -> u64 {
+    let generation = next();
+    publish();
+    generation
+}
+
 /// First phase of `nativeStop`, run under the ENGINE lock. Pure state
 /// transition — no status writes, no waiting (side-effect-free so it is
 /// directly unit-testable).
@@ -396,19 +404,16 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         let health_stop_rx = stop_rx.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-        // 12. Set status to Starting
-        set_status(EngineStatus::Starting(0));
+        // 12. Set status to Starting, under the new generation.
+        let generation = begin_generation(crate::next_engine_generation, || {
+            set_status(EngineStatus::Starting(0))
+        });
 
         // Clear stale UI state before a new engine can observe startup.
         crate::set_active_bridges(Some(std::path::Path::new(&config_path_str)), &[]);
 
-        // 13. Spawn engine thread. The generation is bumped strictly BEFORE
-        // the spawn: bumping after would leave a window where the fresh
-        // thread's early teardown sees a stale global generation and wrongly
-        // skips its own error status. If the spawn fails the bump is simply
-        // unused — harmless (the slot is `Idle`, no live engine exists to be
-        // affected).
-        let generation = crate::next_engine_generation();
+        // 13. Spawn engine thread. A failed spawn leaves the generation unused,
+        // which is harmless: the slot is `Idle`.
         let thread = match std::thread::Builder::new()
             .name("torsocks5-engine".into())
             .spawn(move || {
@@ -499,7 +504,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             }
             let handoff = begin_engine_stop(&mut guard);
             if matches!(handoff, StopHandoff::Idle) {
-                set_status(EngineStatus::Off);
+                engine::set_status_preserving_fatal(EngineStatus::Off);
             }
             handoff
         };
@@ -512,7 +517,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             }
             StopHandoff::Checkout(handle) => {
                 // Set status to Stopping
-                set_status(EngineStatus::Stopping);
+                engine::set_status_preserving_fatal(EngineStatus::Stopping);
 
                 // Signal the engine thread to stop (ignore errors if already
                 // exited; re-sending on a re-attempt is harmless — same
@@ -536,13 +541,13 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
                 let _ = handle.thread.join();
                 let mut engine_guard = get_engine().lock().unwrap_or_else(|p| p.into_inner());
                 *engine_guard = EngineSlot::Idle;
-                set_status(EngineStatus::Off);
+                engine::set_status_preserving_fatal(EngineStatus::Off);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 // Thread is wedged. Dropping the parker returns the handle to
                 // the slot as `Stopping(Some(_))` — it is NOT lost; a repeated
                 // `nativeStop` re-waits on it and `nativeStart` stays refused.
-                publish_timeout(parker, set_status);
+                publish_timeout(parker, engine::set_status_preserving_fatal);
                 error!("nativeStop timed out waiting for engine thread to exit");
                 let _ = env.throw_new(
                     "java/lang/RuntimeException",
@@ -555,7 +560,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
                 let _ = handle.thread.join();
                 let mut engine_guard = get_engine().lock().unwrap_or_else(|p| p.into_inner());
                 *engine_guard = EngineSlot::Idle;
-                set_status(EngineStatus::Error(
+                engine::set_status_preserving_fatal(EngineStatus::Error(
                     "engine thread terminated abnormally".into(),
                 ));
             }

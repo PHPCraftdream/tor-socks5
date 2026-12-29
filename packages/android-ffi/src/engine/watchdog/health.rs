@@ -107,12 +107,18 @@ impl Monitor {
     /// The engine saw its own suspend. A recovery it interrupted starts over:
     /// the channels rebuilt before the sleep are stale again. Returns as `wake`.
     pub(super) fn slept(&mut self, now: Duration) -> bool {
-        if self.health != Health::Recovering {
-            return self.wake(now);
+        if self.health == Health::Recovering {
+            self.resets = 0;
+            self.reset_due = true;
+            return true;
         }
-        self.resets = 0;
-        self.reset_due = true;
-        true
+        // App wake notifications coalesce while the first wake probe is running,
+        // but a measured suspend means that probe's channels are stale.
+        if self.health == Health::Checking && self.threshold == 1 {
+            self.probe_at = now;
+            return true;
+        }
+        self.wake(now)
     }
 
     /// The default network changed. Returns whether a probe in flight must be dropped.
@@ -127,7 +133,7 @@ impl Monitor {
         }
         self.reset_due = true;
         self.health = Health::Recovering;
-        self.gap_left(now).is_none()
+        true
     }
 
     fn gap_left(&self, now: Duration) -> Option<Duration> {

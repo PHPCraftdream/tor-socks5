@@ -7,5 +7,5 @@ mod link;
 mod sleep;
 
 pub(super) use driver::run;
-pub(super) use link::register;
 pub(crate) use link::{health, notify};
+pub(super) use link::{register, Registration};

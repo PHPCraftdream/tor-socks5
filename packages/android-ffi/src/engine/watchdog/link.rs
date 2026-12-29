@@ -31,12 +31,30 @@ const STATES: [Health; 4] = [
 ];
 
 impl Link {
+    fn new() -> Self {
+        Self {
+            pending: AtomicU8::new(0),
+            health: AtomicU8::new(Health::Ok as u8),
+            notify: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self::new()
+    }
+
     pub(super) fn take(&self) -> u8 {
         self.pending.swap(0, Ordering::SeqCst)
     }
 
     pub(super) fn publish(&self, health: Health) {
         self.health.store(health as u8, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn health(&self) -> Health {
+        STATES[usize::from(self.health.load(Ordering::SeqCst))]
     }
 }
 
@@ -53,11 +71,7 @@ impl Drop for Registration {
 }
 
 pub(crate) fn register() -> Registration {
-    let link = Arc::new(Link {
-        pending: AtomicU8::new(0),
-        health: AtomicU8::new(Health::Ok as u8),
-        notify: Notify::new(),
-    });
+    let link = Arc::new(Link::new());
     *slot() = Some(Arc::clone(&link));
     Registration(link)
 }
