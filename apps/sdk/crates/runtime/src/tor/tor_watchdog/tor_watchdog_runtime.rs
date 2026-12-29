@@ -24,18 +24,15 @@ pub(super) const MIN_ATTEMPTS_TO_TRIGGER: u64 = 3;
 
 /// Once this many heal attempts (terminate-then-reconnect) fail in a row
 /// (terminate error, or the client still doesn't reconnect within
-/// [`VERIFY_TIMEOUT`]), the watchdog backs off to
-/// [`EXTENDED_REBUILD_COOLDOWN`] instead of the configured
-/// `rebuild_cooldown_secs`: a persistently blocked network does not merit
+/// [`VERIFY_TIMEOUT`]), the cooldown is raised to at least
+/// [`EXTENDED_REBUILD_COOLDOWN`]: a persistently blocked network does not merit
 /// retrying every few minutes. Field/constant names still say "rebuild" —
 /// that's the configured `[watchdog]` key (`rebuild_cooldown_secs`) this
 /// mirrors, kept stable across the rebuild-slot → in-place-heal switch so
 /// existing config files do not need to change.
 pub(super) const CONSECUTIVE_FAILURES_BEFORE_BACKOFF: u32 = 3;
 
-/// Fixed cooldown applied once [`CONSECUTIVE_FAILURES_BEFORE_BACKOFF`] is
-/// reached. Deliberately not derived from config: 30 min is "leave it
-/// alone for a while", independent of how aggressive the normal cooldown is.
+/// Minimum cooldown once the consecutive failure threshold is reached.
 pub(super) const EXTENDED_REBUILD_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 /// How many consecutive ticks must pass with all three trigger conditions
@@ -56,7 +53,7 @@ pub(super) const GATED_TICKS_BEFORE_OVERRIDE: u32 = 2;
 /// cooldown that will actually apply, without duplicating the threshold.
 pub(super) fn next_cooldown(consecutive_failures: u32, normal: Duration) -> Duration {
     if consecutive_failures >= CONSECUTIVE_FAILURES_BEFORE_BACKOFF {
-        EXTENDED_REBUILD_COOLDOWN
+        normal.max(EXTENDED_REBUILD_COOLDOWN)
     } else {
         normal
     }
@@ -476,7 +473,7 @@ pub fn spawn_tor_watchdog(
     let interval = Duration::from_secs(cfg.check_interval_secs);
     let stale = Duration::from_secs(cfg.stale_after_secs);
     let cooldown = Duration::from_secs(cfg.rebuild_cooldown_secs);
-    let started_secs = unix_secs();
+    let started = tokio::time::Instant::now();
 
     info!(
         check_secs = cfg.check_interval_secs,
@@ -492,7 +489,8 @@ pub fn spawn_tor_watchdog(
             ticker.tick().await; // consume the immediate first tick
 
             let mut prev_attempts = handle.health().attempt_count();
-            let mut prev_last_success = handle.health().last_success_secs();
+            let mut cursor = 0;
+            let mut prev_generation = handle.health().success_snapshot().generation;
             // Consecutive ticks during which conditions 1-3 held but the signature
             // gate declined the heal (see `step_gated_ticks` /
             // `should_override_decline`). Reset by any success or any performed heal.
@@ -503,7 +501,7 @@ pub fn spawn_tor_watchdog(
             let mut prev_remote_timeout = handle.health().remote_timeout_count();
             let mut prev_access_failed = handle.health().access_failed_count();
             let mut prev_net_timeout = handle.health().net_timeout_count();
-            let mut last_rebuild: Option<Instant> = None;
+            let mut last_rebuild: Option<tokio::time::Instant> = None;
             // Consecutive failed heal attempts (post-termination reconnect
             // verification timed out or never succeeded). Once it crosses
             // [`CONSECUTIVE_FAILURES_BEFORE_BACKOFF`] the cooldown stretches to
@@ -524,14 +522,13 @@ pub fn spawn_tor_watchdog(
                 checks_started += 1;
 
                 let health = handle.health();
-                let now_secs = unix_secs();
-                let last_success = health.last_success_secs();
+                let last_success = health.success_snapshot();
                 // Any successful connect since the previous tick restarts the gate
                 // escalation — even if this tick exits early below, the outage was
                 // demonstrably interrupted.
-                let success_since_prev_tick = last_success != prev_last_success;
+                let success_since_prev_tick = last_success.generation != prev_generation;
                 gated_ticks = reset_gated_ticks_on_success(gated_ticks, success_since_prev_tick);
-                prev_last_success = last_success;
+                prev_generation = last_success.generation;
                 // A fresh successful connect observed on the hot path is real
                 // evidence of recovery — the only thing besides a verified
                 // (canary-checked) heal that may clear the backoff counter.
@@ -571,20 +568,8 @@ pub fn spawn_tor_watchdog(
                 let new_net_timeout = net_timeout.saturating_sub(prev_net_timeout);
                 prev_net_timeout = net_timeout;
 
-                // Anchor the stale window on the last success, or — before the
-                // first one — on the watchdog start. This both gives the freshly
-                // bootstrapped client a warm-up grace period and covers the
-                // "bootstrap ok, network changed, first connect fails" case,
-                // where `last_success` is still 0.
-                let anchor = if last_success != 0 {
-                    last_success
-                } else {
-                    started_secs
-                };
-                let since_anchor = now_secs.saturating_sub(anchor);
-
-                // Condition 1: no successful circuit within the stale window.
-                if Duration::from_secs(since_anchor) < stale {
+                let since_anchor = readiness::success_age(started, last_success.instant);
+                if since_anchor < stale {
                     continue;
                 }
                 // Condition 2: attempts were made in this tick — silence here
@@ -594,8 +579,10 @@ pub fn spawn_tor_watchdog(
                 if new_attempts < MIN_ATTEMPTS_TO_TRIGGER {
                     continue;
                 }
-                // Канал pre может быть повторно использован и не доказывает свежую достижимость.
-                // Его наличие лишь разрешает попытку сброса при остальных условиях.
+                let effective_cooldown = next_cooldown(consecutive_failures, cooldown);
+                if last_rebuild.is_some_and(|last| last.elapsed() < effective_cooldown) {
+                    continue;
+                }
                 let tor = tokio::select! {
                     biased;
                     _ = token.cancelled() => break,
@@ -604,11 +591,26 @@ pub fn spawn_tor_watchdog(
                 let Some(tor) = tor else {
                     continue;
                 };
-                let alive =
-                    route_bridge_count(&tor, &handle.active_bridges(), config_path.as_path()).await;
-                if alive == 0 {
-                    continue;
-                }
+                let active = handle.active_bridges();
+                let alive = match readiness::check(
+                    &tor,
+                    &active,
+                    &config_path,
+                    &mut cursor,
+                    &token,
+                    #[cfg(test)]
+                    health.pending_pre.get(),
+                )
+                .await
+                {
+                    readiness::Outcome::Ready(n) => n,
+                    readiness::Outcome::Cancelled => break,
+                    readiness::Outcome::UnsupportedPtOnly => {
+                        warn!("watchdog: pre readiness unsupported for PT-only bridges; skipping heal");
+                        continue;
+                    }
+                    readiness::Outcome::NotReady => continue,
+                };
                 // Condition 4 (signature gate): the first three conditions only
                 // tell us "circuits are failing while attempts and bridges are
                 // both fine" — they cannot tell a stale channel from a healthy
@@ -659,25 +661,8 @@ pub fn spawn_tor_watchdog(
                         continue;
                     }
                 }
-                // Cooldown: never act more often than configured, even when it
-                // cannot help (a real network block). After a run of consecutive
-                // failures we stretch it further (see [`EXTENDED_REBUILD_COOLDOWN`])
-                // so a fully-blocked network is not hammered every
-                // `rebuild_cooldown_secs`.
-                let effective_cooldown =
-                    if consecutive_failures >= CONSECUTIVE_FAILURES_BEFORE_BACKOFF {
-                        EXTENDED_REBUILD_COOLDOWN
-                    } else {
-                        cooldown
-                    };
-                if let Some(last) = last_rebuild {
-                    if last.elapsed() < effective_cooldown {
-                        continue;
-                    }
-                }
-
                 warn!(
-                    stale_secs = since_anchor,
+                    stale_secs = since_anchor.as_secs(),
                     attempts = new_attempts,
                     alive_bridges = alive,
                     threshold_secs = stale.as_secs(),
@@ -688,27 +673,23 @@ pub fn spawn_tor_watchdog(
                  possibly stale channels from a network change"
                 );
 
-                let canary_target = handle.health().last_success_target();
-                let tor = tokio::select! {
-                    biased;
-                    _ = token.cancelled() => break,
-                    tor = handle.tunnel() => tor,
-                };
-                let Some(tor) = tor else {
-                    // Slot already drained (shutdown in progress) — nothing to
-                    // heal. Leave the cooldown/failure counters untouched, same
-                    // as the signature-gate decline above: this is not a failed
-                    // attempt, just nothing to do.
-                    continue;
-                };
+                let canary_target = health.last_success_target();
                 let heal_result = tokio::select! {
                     biased;
                     _ = token.cancelled() => break,
-                    result = heal(&tor, canary_target) => result,
+                    result = readiness::guarded_heal(
+                        health,
+                        last_success.generation,
+                        || handle.still_current(&tor) && handle.active_bridges() == active,
+                        || heal(&tor, canary_target),
+                    ) => result,
+                };
+                let Some(heal_result) = heal_result else {
+                    continue;
                 };
                 match &heal_result {
                     HealResult::Healed => {
-                        last_rebuild = Some(Instant::now());
+                        last_rebuild = Some(tokio::time::Instant::now());
                         if consecutive_failures > 0 {
                             info!(
                             prior_consecutive_failures = consecutive_failures,
@@ -723,7 +704,7 @@ pub fn spawn_tor_watchdog(
                     }
                     HealResult::StillUnhealthy => {
                         consecutive_failures = consecutive_failures.saturating_add(1);
-                        last_rebuild = Some(Instant::now());
+                        last_rebuild = Some(tokio::time::Instant::now());
                         warn!(
                             verify_timeout_secs = VERIFY_TIMEOUT.as_secs(),
                             consecutive_failures,
@@ -746,7 +727,7 @@ pub fn spawn_tor_watchdog(
                         // published without actual evidence. Real recovery
                         // shows up as a fresh `last_success` on the hot
                         // path, which resets the counter above.
-                        last_rebuild = Some(Instant::now());
+                        last_rebuild = Some(tokio::time::Instant::now());
                         warn!(
                             consecutive_failures,
                             threshold = CONSECUTIVE_FAILURES_BEFORE_BACKOFF,
@@ -763,7 +744,7 @@ pub fn spawn_tor_watchdog(
                         // trigger a retry storm. `next_cooldown` reports what
                         // will gate the *next* attempt after this bump.
                         consecutive_failures = consecutive_failures.saturating_add(1);
-                        last_rebuild = Some(Instant::now());
+                        last_rebuild = Some(tokio::time::Instant::now());
                         warn!(
                             error = format!("{e:#}"),
                             consecutive_failures,
@@ -893,21 +874,26 @@ pub(super) async fn verify_usable(tor: &TorTunnel, target: Option<(String, u16)>
     )
 }
 
+#[cfg(test)]
 pub(crate) async fn route_bridge_count(
     tor: &TorTunnel,
     bridges: &[BridgeLine],
     path: &Path,
 ) -> usize {
-    match tor.configured_pre_endpoint() {
-        Some(Some(_)) => {
-            for bridge in bridges.iter().take(8) {
-                if crate::bridge_maintenance::pre_channel_ready(tor, bridge).await {
-                    return 1;
-                }
-            }
-            0
-        }
-        Some(None) | None => live_bridge_count_off_worker(path, bridges).await,
+    let mut cursor = 0;
+    match readiness::check(
+        tor,
+        bridges,
+        path,
+        &mut cursor,
+        &CancellationToken::new(),
+        #[cfg(test)]
+        None,
+    )
+    .await
+    {
+        readiness::Outcome::Ready(n) => n,
+        _ => 0,
     }
 }
 
@@ -988,9 +974,7 @@ pub(super) fn log_bridge_event(bridge: &BridgeLine, event: BridgeLogEvent) {
     }
 }
 
-/// Current wall-clock time in Unix seconds. `SystemTime` rather than
-/// `Instant` because the value is compared against `last_success`, which is
-/// stamped on the SOCKS5 hot path with the same clock.
+/// Wall-clock timestamp for public status only.
 pub(super) fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
