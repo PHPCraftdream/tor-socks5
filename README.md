@@ -504,6 +504,10 @@ tor-socks5 disable   # remove that registration
   with its own means. Liveness is proven by an OS file lock, never by the
   recorded PID.
 
+For per-config lifecycle ownership, Unix state is stored under `$XDG_DATA_HOME/tor-socks5/lifecycle` (or `$HOME/.local/share/tor-socks5/lifecycle` when `XDG_DATA_HOME` is unset). `XDG_DATA_HOME` and `HOME` (by convention) must be absolute. `XDG_RUNTIME_DIR` is intentionally ignored because it may be session-scoped, unavailable to service processes, or changed across logins. The state directory is owner-only (`0700`) and must be a real directory owned by the current user; inaccessible or unsafe paths fail closed rather than being treated as absent.
+
+On Unix the command socket normally resides in that private state directory. When its encoded pathname exceeds the Unix-domain socket byte limit, lifecycle uses a short socket name in a per-user `0700` directory under the fixed `/tmp` root, creating that directory if it is missing (canonicalised to `/private/tmp` on macOS). The root must be a real, root-owned directory with sticky mode `1777`; the per-user fallback must be a real, current-user-owned `0700` directory, whether it existed beforehand or was created for this socket. Unsafe permissions fail closed; lifecycle never chmods an existing fallback directory.
+
 ### Publishing a release by tag
 
 Tags in the formats `vX.Y.Z` (stable) and `vX.Y.Z-rc.N` (prerelease) are supported;

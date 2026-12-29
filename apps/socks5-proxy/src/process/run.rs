@@ -12,8 +12,6 @@ use tracing_appender::non_blocking::WorkerGuard;
 
 use tor_socks5::install_crypto_provider;
 use tor_socks5::runtime::bind_child_processes_to_self;
-#[cfg(not(target_os = "android"))]
-use tor_socks5_server::ServerStatus;
 
 use super::apply::{serve_applying, Apply};
 use super::logging::init_tracing;
@@ -158,23 +156,9 @@ async fn join_command_listener(
     outcome
 }
 
-/// Aborts the per-attempt readiness watcher on drop, so a watcher spawned
-/// for an attempt that never reaches `Running` (or for the final attempt
-/// before shutdown) never outlives the attempt as a detached task holding
-/// the owner session alive.
 #[cfg(not(target_os = "android"))]
-struct ReadinessWatcherGuard(Option<tokio::task::JoinHandle<()>>);
+use super::readiness::attach as attach_readiness;
 
-#[cfg(not(target_os = "android"))]
-impl Drop for ReadinessWatcherGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-/// Fixed allowlist of SDK startup-cause messages safe to echo verbatim;
 /// everything else in the chain collapses to `FALLBACK_CAUSE` so config,
 /// bridge or credential text is never reproduced.
 const SAFE_STARTUP_CAUSES: [&str; 4] = [
@@ -231,7 +215,7 @@ pub(crate) fn diagnostic_detail(err: &anyhow::Error) -> String {
 /// `attempt` receives the stop signal as `Pin<&mut dyn Future<Output = ()>>`
 /// so a single pinned shutdown can be reborrowed per attempt without
 /// re-pinning.
-async fn retry(
+pub(super) async fn retry(
     shutdown: impl Future<Output = ()>,
     mut attempt: impl AsyncFnMut(Pin<&mut dyn Future<Output = ()>>) -> Result<(), ServerError>,
 ) -> Result<(), ServerError> {
@@ -451,11 +435,8 @@ pub(crate) async fn run_server_process(
     // One start of the server; `retry` repeats it, a request to apply the saved
     // configuration runs it with that one.
     let attempt = async |config: &Config, stop: Pin<&mut dyn Future<Output = ()>>| {
-        // The readiness watcher for this attempt is aborted on scope exit
-        // (including the mcp-jack early return), so a never-`Running` attempt
-        // never leaves a detached task holding the owner session alive.
-        #[cfg(not(target_os = "android"))]
-        let readiness_watcher;
+        #[cfg(target_os = "android")]
+        let _apply_attempt = apply.begin_attempt();
 
         let builder = Server::builder(config.clone())
             .config_path(config_path.clone())
@@ -474,39 +455,15 @@ pub(crate) async fn run_server_process(
         #[cfg(not(target_os = "android"))]
         let builder = builder.cancellation_token(cancel_token.clone());
 
-        // SDK readiness hook: publish the lifecycle readiness record once the
-        // SDK reports `Running` with the actually bound listener addresses.
-        // One publisher per process (first `Running` wins) across retries.
         #[cfg(not(target_os = "android"))]
-        {
-            static PUBLISHED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            let mut status_rx = builder.subscribe();
-            let session = owner_session.clone();
-            let apply = apply.clone();
-            readiness_watcher = ReadinessWatcherGuard(Some(tokio::spawn(async move {
-                while status_rx.changed().await.is_ok() {
-                    if let ServerStatus::Running { listen_addrs } =
-                        status_rx.borrow_and_update().clone()
-                    {
-                        apply.mark_running();
-                        let Some(session) = &session else { return };
-                        if !PUBLISHED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            if let Some(addr) = listen_addrs.first() {
-                                let _ =
-                                    crate::lifecycle::publish_running(session, &addr.to_string());
-                            }
-                        }
-                        return;
-                    }
-                }
-            })));
-        }
+        let _readiness_watcher =
+            attach_readiness(&apply, owner_session.clone(), builder.subscribe())
+                .map_err(ServerError::Startup)?;
 
         #[cfg(not(target_os = "android"))]
         if config.mcp_jack.enabled {
             // Each attempt owns a new listener and the matching SDK watches.
-            let endpoint = crate::mcp_jack::bind(
+            let endpoint = match crate::mcp_jack::bind(
                 config.clone(),
                 config_path.clone(),
                 builder.subscribe(),
@@ -515,7 +472,12 @@ pub(crate) async fn run_server_process(
                 apply.clone(),
             )
             .await
-            .map_err(mcp_jack_bind_error)?;
+            {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    return Err(mcp_jack_bind_error(error));
+                }
+            };
             let mut failure = None;
             // Race only the stop signals: run_until must finish worker cleanup.
             let shutdown = async {
@@ -531,14 +493,10 @@ pub(crate) async fn run_server_process(
                 }
             };
             let result = builder.run_until(shutdown).await;
-            drop(readiness_watcher);
             return finish_mcp_jack_attempt(result, failure);
         }
 
-        let result = builder.run_until(stop).await;
-        #[cfg(not(target_os = "android"))]
-        drop(readiness_watcher);
-        result
+        builder.run_until(stop).await
     };
     let result = serve_applying(
         config.clone(),
@@ -584,10 +542,8 @@ pub(crate) async fn run_server_process(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    use std::future::pending;
-
     use anyhow::anyhow;
+    use std::future::pending;
 
     fn bind_err(msg: &'static str) -> ServerError {
         ServerError::Bind(anyhow!(msg))
