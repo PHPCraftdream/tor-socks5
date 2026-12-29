@@ -9,12 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.3.0] - 2026-12-29
 
-**Upgrading from 0.2.0:** onion services moved out of the main config into their own
-file. Stop the service and run `tor-socks5 config migrate --config <path>` once; the old
-file is kept as a backup. Rename `pre_socks5` and `post_socks5` to `pre_proxies` and
-`post_proxies` and write their values as lists. A config that needs either change is
-refused at start with a message that says so.
-
 ### Added
 
 - `mcp-jack import --enable` prepares the management and turns it on, so no config has to be edited. With `--onion` it also makes an onion service that leads to it: no address to enter and no open port. See docs/mcp-jack.md (One command).
@@ -26,6 +20,7 @@ refused at start with a message that says so.
 - `mcp-jack`: the management listener can be reached through an onion service of the same machine, so it needs no open port. See docs/mcp-jack.md (Reach it through Tor).
 - `mcp-jack`: `config_apply` puts saved changes of settings, bridges and onion services into effect without a new process. The files are validated first, and a configuration that does not start is rolled back to the last working one, so remote access is not lost. `server_status` reports the outcome.
 - Android: `nativeChains` runs proxy chains on the chain engine of `resocks5-net`: a local SOCKS5 listener whose login selects a chain of steps, each a group of SOCKS5, HTTP or HTTPS proxies. A failing proxy is blamed by its step and rested; a chain without a working path fails instead of going direct. See docs/android/embedding.md.
+- Android: an account with `allowed_onion` reaches onion addresses while `security.block_onion` is on, as on the server; the app manages servers through such an account.
 - Android: `nativeManage` calls the management server (mcp-jack) of a tor-socks5, netivri or resocks5 installation, directly or through Tor: it makes and enrolls a key or reads a credential file (for resocks5 its `client.json` and key file), lists the tools and calls them, always encrypted. See docs/android/embedding.md.
 - `security.max_connections` (16 to 4096, default 256): connections served at once by all proxy listeners. One client address can hold three quarters of them.
 - Startup warns when a `dns_server.overrides` mask matches every name and so takes all of DNS out of the Tor tunnel.

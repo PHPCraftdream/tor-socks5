@@ -783,7 +783,9 @@ where
         }
     };
     let target = HostPort::parse(req.target()).context("invalid SDK target authority")?;
-    if !onion_destination_allowed(target.host, block_onion) {
+    // As on the server: an account may have the permission for itself.
+    let exempt = lease.as_ref().is_some_and(|lease| lease.allowed_onion());
+    if !onion_destination_allowed(target.host, block_onion && !exempt) {
         info!("rejecting onion destination by local policy");
         req.reply(&mut client, Reply::Forbidden)
             .await

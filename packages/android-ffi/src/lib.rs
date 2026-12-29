@@ -210,7 +210,7 @@
 //! and handed to `socks5_proto::accept` through `AuthStateVerifier`. The same port also
 //! accepts HTTP CONNECT, using Basic credentials when users are configured. One absolute
 //! 30-second deadline covers detection, authentication and framing for both protocols;
-//! global `block_onion` applies before egress, and tunnel success follows a real Tor connect.
+//! global `block_onion` applies before egress, except to accounts with `allowed_onion`, and tunnel success follows a real Tor connect.
 
 mod android_log;
 mod callback;
