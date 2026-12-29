@@ -60,12 +60,15 @@ Pruned and auto-fetched bridge queues are independently persisted per config pat
   The engine also detects its own sleep (over 60 s) and treats it as a wake-up;
   a recovery that sleep interrupted starts over.
 - `nativeManage(request)` makes one call to the management server (mcp-jack, see
-  [mcp-jack.md](../mcp-jack.md)) of a tor-socks5 or netivri installation. It
+  [mcp-jack.md](../mcp-jack.md)) of a tor-socks5, netivri or resocks5 installation. It
   blocks for the network and needs no running engine. The request is JSON:
   - `{"op": "new_key"}` makes a key pair: `key` (private), `public_key`, `kid`;
   - `{"op": "read_credential", "text": …}` reads a credential file of
     `tor-socks5 mcp-jack add --url` or `netivri mcp-jack add` and gives `url`,
-    `audience`, `public_key` and `key`;
+    `audience`, `public_key` and `key`. With `"key"`, a private
+    key from `new_key`, `text` is instead the answer of `mcp-jack import`, which
+    registers the public key on the server and holds no secret; the `client.json`
+    of resocks5 with the content of its key file is read the same way;
   - `{"op": "enroll", "server": …, "invite": …, "name": …}` registers the key
     with a one-time invite;
   - `{"op": "whoami" | "tools", "server": …}`;

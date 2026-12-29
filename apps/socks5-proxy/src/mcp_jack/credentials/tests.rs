@@ -328,6 +328,52 @@ fn add_with_an_address_writes_one_credential_the_sdk_accepts() -> Result<()> {
 }
 
 #[test]
+fn import_registers_a_key_made_elsewhere() -> Result<()> {
+    use super::import::register_public;
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let state = || -> Result<_> { Ok(FileState::open(cfg.mcp_jack_dir().join(STATE))?.view()) };
+    let phone = IssuedClientKey::generate().map_err(|e| anyhow!("{e}"))?;
+    let public_key = encode_b64url(&phone.public_key());
+    let url = "http://192.0.2.1:8765/mcp-jack";
+
+    let answer = register_public(&cfg, "phone", &public_key, true, Some(url))?;
+    let server = read_key(&cfg.mcp_jack_dir())?;
+    assert_eq!(answer["url"], url);
+    assert_eq!(answer["audience"], cfg.mcp_jack.audience.as_str());
+    assert_eq!(answer["server_kid"], server.kid());
+    assert_eq!(
+        answer["server_public_key"],
+        encode_b64url(&server.public_key())
+    );
+    let entry = state()?.keys[0].clone();
+    assert_eq!((entry.name.as_str(), entry.admin), ("phone", true));
+    assert_eq!(entry.kid, phone.kid());
+    assert_eq!(entry.public_key, public_key);
+
+    let other = IssuedClientKey::generate().map_err(|e| anyhow!("{e}"))?;
+    let other = encode_b64url(&other.public_key());
+    let own = encode_b64url(&server.public_key());
+    for (name, key, url) in [
+        ("phone", other.as_str(), Some(url)),
+        ("again", public_key.as_str(), Some(url)),
+        ("bad name", other.as_str(), Some(url)),
+        ("short", "AAAA", Some(url)),
+        ("server", own.as_str(), Some(url)),
+        ("where", other.as_str(), Some("not a url")),
+    ] {
+        assert!(
+            register_public(&cfg, name, key, false, url).is_err(),
+            "{name}"
+        );
+    }
+    assert_eq!(state()?.keys.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn add_refuses_live_server_and_owner_markers() -> Result<()> {
     // A serving epoch holds the deployment lock; local writes fail fast.
     let root = test_root()?;

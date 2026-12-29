@@ -26,6 +26,9 @@ use zeroize::Zeroizing;
 
 use crate::config::Config;
 
+mod import;
+pub(crate) use import::import;
+
 const SEED: &str = "server.seed";
 const STATE: &str = "state.json";
 const INVITE: &str = "admin.invite";
@@ -425,33 +428,14 @@ pub(crate) fn add(
         None => write_pair(&client_path, &client, &seed_path, &seed[..]),
     };
     written.map_err(|error| error.context(format!("write the credential files for {name}")))?;
-    state
-        .update(&mut |edit| {
-            if edit.key_by_name(name).is_some() {
-                Err(JackError::new(
-                    0,
-                    "name_in_use",
-                    format!("credential {name} is already registered"),
-                ))
-            } else if edit.key(&entry.kid).is_some() {
-                Err(JackError::new(
-                    0,
-                    "kid_registered",
-                    "generated key id is already registered; retry",
-                ))
-            } else {
-                edit.put_key(entry.clone());
-                Ok(())
-            }
-        })
-        .map_err(|e| {
-            anyhow!(
-                "register {name} in the mcp-jack registry: {e}; the client \
+    register(&state, &entry).map_err(|e| {
+        anyhow!(
+            "register {name} in the mcp-jack registry: {e}; the client \
                  files at {} and {} are retained for inspection",
-                client_path.display(),
-                seed_path.display()
-            )
-        })?;
+            client_path.display(),
+            seed_path.display()
+        )
+    })?;
     drop(lock);
     // Never print the seed.
     let mut out_io = io::stdout().lock();
@@ -466,6 +450,29 @@ pub(crate) fn add(
     }
     client_info(cfg, &server, &mut out_io)?;
     Ok(())
+}
+
+/// Adds a key under a free name.
+fn register(state: &FileState, entry: &RegistryEntry) -> Result<(), JackError> {
+    let name = &entry.name;
+    state.update(&mut |edit| {
+        if edit.key_by_name(name).is_some() {
+            Err(JackError::new(
+                0,
+                "name_in_use",
+                format!("credential {name} is already registered"),
+            ))
+        } else if edit.key(&entry.kid).is_some() {
+            Err(JackError::new(
+                0,
+                "kid_registered",
+                "this key is already registered",
+            ))
+        } else {
+            edit.put_key(entry.clone());
+            Ok(())
+        }
+    })
 }
 
 /// Resolves the credential pair paths: both live directly inside the verified

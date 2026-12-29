@@ -15,7 +15,7 @@ Only `mcp-jack.enabled` opens the listener, on normal proxy startup. Use a liter
 
 ## Bootstrap once
 
-Run these POSIX examples from the config directory as the service account, under trusted ancestors. Relative `mcp-jack.directory` resolves beside the config, not against the launch directory. Use an absent or empty directory. Stop the proxy before any credential-writing command (`init`, `add`, `recover-admin`) and start (or restart) it afterwards.
+Run these POSIX examples from the config directory as the service account, under trusted ancestors. Relative `mcp-jack.directory` resolves beside the config, not against the launch directory. Use an absent or empty directory. Stop the proxy before any credential-writing command (`init`, `add`, `import`, `recover-admin`) and start (or restart) it afterwards.
 
 ```sh
 tor-socks5 --config tor-socks5.ktav mcp-jack init
@@ -40,7 +40,13 @@ tor-socks5 --config tor-socks5.ktav mcp-jack add reader --out "$PWD/mcp-jack/rea
 
 With `--url` these commands write one credential file, the transfer format of the mcp-jack SDKs, instead of the pair.
 
-`--admin` on `add` is optional; without it the identity is a non-admin reader. Point clients at the concrete configured `mcp-jack.listen` IP and port — for the loopback settings above that is `http://127.0.0.1:8765/mcp-jack` — never a wildcard or hostname alias: the listener checks `Host`, rejects `Origin` and accepts only signed `POST /mcp-jack` calls.
+A client that makes its own key, like the Android app, keeps the private half to itself: give the server only the public one. `import` prints the connection data for the client as JSON; none of it is secret.
+
+```sh
+tor-socks5 --config tor-socks5.ktav mcp-jack import phone --admin --public-key "$public_key" --url "http://<address>/mcp-jack"
+```
+
+`--admin` on `add` and `import` is optional; without it the identity is a non-admin reader. Point clients at the concrete configured `mcp-jack.listen` IP and port — for the loopback settings above that is `http://127.0.0.1:8765/mcp-jack` — never a wildcard or hostname alias: the listener checks `Host`, rejects `Origin` and accepts only signed `POST /mcp-jack` calls.
 
 If the admin key is lost, `tor-socks5 --config tor-socks5.ktav mcp-jack recover-admin <name> --out <file>` re-issues an admin credential, appending a fresh admin identity beside the existing ones. Use a new name and output path, then list identities and revoke the lost management key with the forwarded upstream commands:
 
@@ -69,7 +75,7 @@ tor-socks5 onion new manage --port 80=127.0.0.1:8765
 tor-socks5 start
 ```
 
-For the Android app, write one credential file with that address while the proxy is stopped, and open it on the phone. Whoever has the file can manage the server: delete it afterwards.
+For the Android app, register the key the app shows with `mcp-jack import` and that address. Or write one credential file while the proxy is stopped, and open it on the phone. Whoever has the file can manage the server: delete it afterwards.
 
 ```sh
 tor-socks5 mcp-jack add phone --admin --url "http://<address>.onion/mcp-jack" --out "$PWD/mcp-jack/phone.json"

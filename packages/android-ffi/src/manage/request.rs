@@ -21,9 +21,11 @@ pub(super) enum Op {
     /// A key pair for a new server entry.
     NewKey,
     /// The server entry of a credential file (tor-socks5 and netivri write
-    /// the same format).
+    /// the same format), or with `key` of connection data without a secret.
     ReadCredential {
         text: String,
+        /// The private key that belongs to it, base64url.
+        key: Option<String>,
     },
     /// Registers the key with a one-time invite.
     Enroll {
