@@ -116,7 +116,7 @@ one at a time; where a lossless edit does not exist, that part is replaced as a 
 
 ### Security
 
-- `curve25519-dalek` 5.1.1 (RUSTSEC-2026-0620). One copy of `resocks5-net` (0.6.1) instead of two: `ptrs-gesher` 0.10.1 uses it as well.
+- `ed25519-dalek` 3 for onion keys, so `curve25519-dalek` is only 5.1.1 (RUSTSEC-2026-0620). The keys and addresses stay the same. One copy of `resocks5-net` (0.6.1) instead of two: `ptrs-gesher` 0.10.1 uses it as well.
 
 ### Fixed
 

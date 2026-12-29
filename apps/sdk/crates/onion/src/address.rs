@@ -300,6 +300,22 @@ mod tests {
         ));
     }
 
+    /// RFC 8032, 7.1, TEST 1: a seed must keep giving the same address.
+    #[test]
+    fn seed_known_vector() {
+        let decode = |hex: &[u8]| -> [u8; 32] {
+            let bytes = data_encoding::HEXLOWER.decode(hex).unwrap();
+            bytes.try_into().unwrap()
+        };
+        let kp = generate_from_seed(&decode(
+            b"9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        ));
+        assert_eq!(
+            *kp.pubkey(),
+            decode(b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+        );
+    }
+
     #[test]
     fn expanded_secret_roundtrips_to_pubkey() {
         let kp = generate_from_seed(&[11u8; 32]);
