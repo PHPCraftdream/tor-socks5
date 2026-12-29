@@ -391,6 +391,172 @@ fn add_with_an_address_writes_one_credential_the_sdk_accepts() -> Result<()> {
 }
 
 #[test]
+fn transfer_credential_import_writes_private_pair_after_sdk_validation() -> Result<()> {
+    use mcp_jack::user_key::{client::import_credential as sdk_import, ExpectedIdentity};
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    // Unix resolves symlinked parents (macOS `/var`): the client document
+    // carries the real path.
+    #[cfg(unix)]
+    let dir = cfg.mcp_jack_dir().canonicalize()?;
+    #[cfg(not(unix))]
+    let dir = cfg.mcp_jack_dir();
+    let transfer = dir.join("transfer.json");
+    let server = read_key(&dir)?;
+    let url = "http://127.0.0.1:8765/mcp-jack";
+    add(&cfg, "transfer-source", &transfer, true, Some(url))?;
+    let output = dir.join("imported.json");
+    import_credential(&transfer, &output)?;
+
+    let seed_path = dir.join("imported.json.seed");
+    let text = Zeroizing::new(fs::read(&transfer)?);
+    let transfer_json: Value = serde_json::from_slice(&text)?;
+    let imported = sdk_import(
+        &text,
+        &ExpectedIdentity {
+            url: url.to_owned(),
+            aud: cfg.mcp_jack.audience.clone(),
+            server_public_key: encode_b64url(&server.public_key()),
+            server_kid: server.kid().to_owned(),
+        },
+    )
+    .map_err(|e| anyhow!("{e}"))?;
+    let expected_seed = mcp_jack::encoding::decode_b64url_fixed(
+        serde_json::from_str::<Value>(transfer_json["client_key"].as_str().unwrap())?["d"]
+            .as_str()
+            .context("transfer client seed")?,
+        32,
+    )
+    .map_err(|e| anyhow!("{e:?}"))?;
+    let derived = mcp_jack::user_key::ClientSigningKey::from_seed(&expected_seed)
+        .map_err(|e| anyhow!("{e:?}"))?;
+    assert_eq!(imported.signer.kid(), derived.kid());
+    let client: Value = serde_json::from_slice(&fs::read(&output)?)?;
+    assert_eq!(client["endpoint"], url);
+    assert_eq!(client["aud"], cfg.mcp_jack.audience);
+    assert_eq!(client["server_kid"], server.kid());
+    assert_eq!(client["key_file"], seed_path.display().to_string());
+    assert_eq!(fs::read(&seed_path)?, expected_seed);
+    assert!(!String::from_utf8_lossy(&fs::read(&output)?).contains("client_key"));
+    assert!(super::import_credential(&transfer, &output).is_err());
+    assert_eq!(fs::read(&seed_path)?, expected_seed);
+
+    let mismatched = dir.join("mismatched.json");
+    let mut broken = transfer_json.clone();
+    broken["server_kid"] = serde_json::json!("A".repeat(43));
+    fs::write(&mismatched, broken.to_string())?;
+    let refused = dir.join("refused.json");
+    assert!(super::import_credential(&mismatched, &refused).is_err());
+    assert!(!refused.exists() && !dir.join("refused.json.seed").exists());
+
+    let mut one_key = transfer_json;
+    one_key["server_public_key"] = serde_json::json!(encode_b64url(&imported.signer.public_key()));
+    one_key["server_kid"] = serde_json::json!(imported.signer.kid());
+    fs::write(&mismatched, one_key.to_string())?;
+    assert!(super::import_credential(&mismatched, &refused).is_err());
+    assert!(!refused.exists() && !dir.join("refused.json.seed").exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn import_refuses_a_directory_the_client_would_refuse() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let dir = cfg.mcp_jack_dir().canonicalize()?;
+    let transfer = dir.join("transfer.json");
+    let url = "http://127.0.0.1:8765/mcp-jack";
+    add(&cfg, "source", &transfer, true, Some(url))?;
+    let loose = dir.join("loose");
+    let inner = loose.join("inner");
+    fs::create_dir_all(&inner)?;
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&loose, fs::Permissions::from_mode(0o770))?;
+    let out = inner.join("client.json");
+    assert!(super::import_credential(&transfer, &out).is_err());
+    assert!(!out.exists() && !inner.join("client.json.seed").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn imported_transfer_credentials_work_with_both_encryption_settings() -> Result<()> {
+    for encrypted in [false, true] {
+        let root = test_root()?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let mut cfg = config(root.path());
+        cfg.mcp_jack.enabled = true;
+        cfg.mcp_jack.encryption = encrypted;
+        cfg.mcp_jack.listen = address;
+        init(&cfg)?;
+
+        // Unix resolves symlinked parents (macOS `/var`): the transfer URL
+        // and imported config must keep the listener's actual path.
+        #[cfg(unix)]
+        let dir = cfg.mcp_jack_dir().canonicalize()?;
+        #[cfg(not(unix))]
+        let dir = cfg.mcp_jack_dir();
+        let url = format!("http://{address}{MCP_JACK_HTTP_PATH}");
+        let transfer = dir.join("reader-transfer.json");
+        add(&cfg, "reader", &transfer, false, Some(&url))?;
+        let imported = dir.join("reader.json");
+        import_credential(&transfer, &imported)?;
+        let state = FileState::open(dir.join(STATE))?;
+        let identity = state
+            .view()
+            .keys
+            .into_iter()
+            .find(|entry| entry.name == "reader")
+            .context("reader credential not registered")?;
+
+        let (layer, audit) = layer(&cfg)?;
+        let status = tokio::sync::watch::channel(tor_socks5_server::ServerStatus::Starting).1;
+        let metrics =
+            tokio::sync::watch::channel::<Option<tor_socks5_server::ServerMetrics>>(None).1;
+        let tools = crate::mcp_jack::tools::Tools::new(
+            cfg.clone(),
+            status,
+            metrics,
+            root.path().join("proxy.ktav"),
+            audit,
+        );
+        let endpoint = crate::mcp_jack::Endpoint {
+            listener,
+            service: crate::mcp_jack::signed_service(layer, tools),
+            quiet: std::time::Duration::ZERO,
+        };
+        let server = tokio::spawn(endpoint.serve());
+
+        let args = vec![
+            "whoami".to_owned(),
+            "--config".to_owned(),
+            imported.display().to_string(),
+        ];
+        let command = tokio::task::spawn_blocking(move || {
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let status =
+                ::mcp_jack::commands::run(&args, "tor-socks5 mcp-jack", &mut stdout, &mut stderr);
+            (status, stdout, stderr)
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+        let (status, stdout, stderr) = command?;
+        assert_eq!(status, 0, "{}", String::from_utf8_lossy(&stderr));
+        let whoami: Value = serde_json::from_slice(&stdout)?;
+        assert_eq!(whoami["name"], identity.name);
+        assert_eq!(whoami["kid"], identity.kid);
+        assert_eq!(whoami["admin"], false);
+    }
+    Ok(())
+}
+
+#[test]
 fn import_registers_a_key_made_elsewhere() -> Result<()> {
     use super::import::register_public;
 

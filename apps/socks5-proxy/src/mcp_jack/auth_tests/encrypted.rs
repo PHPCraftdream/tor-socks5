@@ -65,6 +65,72 @@ async fn expect_refusal(
 }
 
 #[tokio::test]
+async fn encrypted_admin_can_read_whole_config_file_without_audit_contents() {
+    let _serial = MANAGEMENT_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.ktav");
+    let fixture = concat!(
+        "listen: 127.0.0.1:1080\n",
+        "# synthetic_public_marker: keep-this-exact\n",
+        "# synthetic_secret_marker: fixture-secret-value\n",
+    );
+    std::fs::write(&config_path, fixture).unwrap();
+    let audit_dir = tempfile::tempdir().unwrap();
+    let audit_path = audit_dir.path().join("audit.jsonl");
+    let audit = Arc::new(manage::Audit::new(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(&audit_path)
+            .unwrap(),
+    ));
+    let (service, signer) =
+        signed_fixture_with_encryption(true, config_path, audit, Encryption::Required);
+    let actor = signer.kid().to_owned();
+    let server_key = mcp_jack::user_key::ServerSigningKey::from_seed(&[2; 32])
+        .unwrap()
+        .verifying_key()
+        .to_bytes();
+    let mut signing = SigningTransport::new(
+        Loopback::new(service),
+        AUD,
+        std::sync::Arc::new(signer),
+        server_key,
+    );
+    signing.now = std::sync::Arc::new(|| NOW);
+    let encrypted = std::sync::Arc::new(EncryptingTransport::new(signing, Encryption::Required));
+
+    let answer = call_encrypted(&encrypted, "config_file_read", json!({"file":"main"})).await;
+    let result = &answer["result"];
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["structuredContent"]["text"], fixture);
+    let rendered: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap())
+        .expect("whole-file result is structured JSON");
+    assert_eq!(rendered, result["structuredContent"]);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    for (event, phase, status) in [
+        (&events[0], "intent", "pending"),
+        (&events[1], "outcome", "success"),
+    ] {
+        assert_eq!(event["actor_kid"], actor);
+        assert_eq!(event["tool"], "config_file_read");
+        assert_eq!(event["phase"], phase);
+        assert_eq!(event["status"], status);
+        assert_eq!(event.as_object().unwrap().len(), 5);
+    }
+    for marker in ["synthetic_public_marker", "fixture-secret-value"] {
+        assert!(!audit_text.contains(marker), "audit leaked {marker}");
+    }
+}
+
+#[tokio::test]
 async fn encrypted_transport_credential_mutations_persist_audit_and_reject_empty_passwords() {
     let _serial = MANAGEMENT_TEST.lock().await;
     let dir = tempfile::tempdir().unwrap();

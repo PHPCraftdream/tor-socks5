@@ -90,6 +90,10 @@ fn main() -> Result<ExitCode> {
     // proxy configuration; SDK help and management must work without it.
     #[cfg(not(target_os = "android"))]
     if let Some(Command::McpJack { local, args }) = cli.command {
+        if let Some(cli::McpJackLocal::ImportCredential { file, out }) = &local {
+            mcp_jack::credentials::import_credential(file, out)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         if let Some(action) = local {
             let config = config::Config::load_with_override(cli.config.as_deref())?.into_config();
             match action {
@@ -124,6 +128,7 @@ fn main() -> Result<ExitCode> {
                         enable,
                     )?;
                 }
+                cli::McpJackLocal::ImportCredential { .. } => unreachable!("dispatched above"),
                 // recover-admin is always an admin credential.
                 cli::McpJackLocal::RecoverAdmin { name, out, url } => {
                     mcp_jack::credentials::add(&config, &name, &out, true, url.as_deref())?

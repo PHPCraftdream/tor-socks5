@@ -11,6 +11,7 @@ use mcp_jack::server::verify::VerifierBuilder;
 use mcp_jack::user_key::ServerSigningKey;
 
 mod encrypted;
+mod logs;
 mod transport;
 
 const NOW: i64 = 1_800_000_000;
@@ -34,6 +35,16 @@ fn signed_fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
 
 fn signed_fixture_with_encryption(
     admin: bool,
+    config_path: std::path::PathBuf,
+    audit: Arc<manage::Audit>,
+    encryption: mcp_jack::encryption::Encryption,
+) -> (Service<Body>, InMemorySigner) {
+    signed_fixture_with_config(admin, Config::default(), config_path, audit, encryption)
+}
+
+fn signed_fixture_with_config(
+    admin: bool,
+    cfg: Config,
     config_path: std::path::PathBuf,
     audit: Arc<manage::Audit>,
     encryption: mcp_jack::encryption::Encryption,
@@ -64,13 +75,7 @@ fn signed_fixture_with_encryption(
     .encryption(encryption)
     .build();
     let (_, status) = watch::channel(ServerStatus::Starting);
-    let tools = tools::Tools::new(
-        Config::default(),
-        status,
-        watch::channel(None).1,
-        config_path,
-        audit,
-    );
+    let tools = tools::Tools::new(cfg, status, watch::channel(None).1, config_path, audit);
     (signed_service(layer, tools), signer)
 }
 
@@ -475,7 +480,13 @@ async fn unencrypted_transport_rejects_credential_tools_without_touching_files()
         ]
     };
 
-    let attempts: [(&str, Value); 5] = [
+    let attempts: [(&str, Value); 8] = [
+        ("config_get", json!({})),
+        ("config_file_read", json!({"file": "main"})),
+        (
+            "config_file_write",
+            json!({"file": "main", "text": "listen: 127.0.0.1:1080\n"}),
+        ),
         (
             "user_add",
             json!({"name": "newuser", "password": "passphrase-value"}),
@@ -694,8 +705,33 @@ async fn stateless_handshake_and_role_filtered_discovery() {
         let tools = response["result"]["tools"].as_array().unwrap();
         let has = |name: &str| tools.iter().any(|tool| tool["name"] == name);
         assert!(has("server_status"));
-        for name in ["config_read", "log_tail", "log_search"] {
+        for name in [
+            "config_read",
+            "log_tail",
+            "log_search",
+            "config_get",
+            "config_file_read",
+            "config_file_write",
+        ] {
             assert_eq!(has(name), admin);
+        }
+        if admin {
+            let description = |name: &str| {
+                tools.iter().find(|tool| tool["name"] == name).unwrap()["description"]
+                    .as_str()
+                    .unwrap()
+            };
+            for name in ["log_tail", "log_search"] {
+                assert!(description(name).contains("partial"));
+                assert!(description(name).contains("sensitive"));
+            }
+            assert!(description("log_search").contains("checked after masking"));
+            assert!(description("config_get").contains("encrypted session"));
+            assert!(description("config_get").contains("config_read"));
+            assert!(description("config_file_read").contains("encrypted session"));
+            assert!(description("config_file_read").contains("config_read"));
+            assert!(description("config_file_write").contains("encrypted session"));
+            assert!(description("config_file_write").contains("config_read"));
         }
     }
 }

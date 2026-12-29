@@ -463,6 +463,117 @@ pub(crate) fn add(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct TransferCredential {
+    url: String,
+    aud: String,
+    server_public_key: String,
+    server_kid: String,
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    client_key: Zeroizing<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TransferClientKey {
+    #[serde(deserialize_with = "deserialize_zeroizing_string")]
+    d: Zeroizing<String>,
+}
+
+fn deserialize_zeroizing_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Zeroizing<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    String::deserialize(deserializer).map(Zeroizing::new)
+}
+
+/// Converts an SDK transfer credential into the local config + raw-seed pair.
+/// The transfer is validated by the SDK against the identity it carries before
+/// either private output file is reserved.
+pub(crate) fn import_credential(input: &Path, out: &Path) -> Result<()> {
+    use mcp_jack::user_key::{client::import_credential, ClientSigningKey, ExpectedIdentity};
+
+    let (config_path, seed_path) = output_paths_private(out)?;
+    let metadata = fs::symlink_metadata(input)
+        .with_context(|| format!("read transfer credential {}", input.display()))?;
+    ensure!(
+        metadata.is_file(),
+        "transfer credential is not a regular file"
+    );
+    ensure!(
+        metadata.len() <= 64 * 1024,
+        "transfer credential is too large"
+    );
+    let bytes = Zeroizing::new(fs::read(input).context("read transfer credential")?);
+    let document: TransferCredential =
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("invalid SDK transfer credential"))?;
+    let TransferCredential {
+        url,
+        aud,
+        server_public_key,
+        server_kid,
+        client_key,
+    } = document;
+    let identity = ExpectedIdentity {
+        url,
+        aud,
+        server_public_key,
+        server_kid,
+    };
+    let imported = import_credential(bytes.as_slice(), &identity)
+        .map_err(|_| anyhow!("SDK transfer credential is invalid or inconsistent"))?;
+    let expected_key_id = imported.signer.kid().to_owned();
+    let client_key: TransferClientKey = serde_json::from_str(client_key.as_str())
+        .map_err(|_| anyhow!("SDK transfer credential is invalid or inconsistent"))?;
+    let encoded_seed = client_key.d;
+    let seed = Zeroizing::new(
+        mcp_jack::encoding::decode_b64url_fixed(encoded_seed.as_str(), 32)
+            .map_err(|_| anyhow!("SDK transfer credential is invalid or inconsistent"))?,
+    );
+    let signer = ClientSigningKey::from_seed(&seed[..])
+        .map_err(|_| anyhow!("SDK transfer credential is invalid or inconsistent"))?;
+    ensure!(
+        signer.kid() == expected_key_id,
+        "SDK transfer credential is invalid or inconsistent"
+    );
+    ensure!(
+        expected_key_id != identity.server_kid,
+        "SDK transfer credential uses one key for the client and the server"
+    );
+    // Transfer credentials have no mode; URL validation tells us whether optional is permitted.
+    let encryption = if mcp_jack::client::url::validate_base_url(&identity.url).is_ok() {
+        "optional"
+    } else {
+        "required"
+    };
+    let client = Zeroizing::new(
+        serde_json::to_string(&serde_json::json!({
+            "version": 1,
+            "endpoint": identity.url,
+            "aud": identity.aud,
+            "server_public_key": identity.server_public_key,
+            "server_kid": identity.server_kid,
+            "key_file": seed_path.display().to_string(),
+            "key_format": "raw-seed",
+            "call_timeout_ms": CALL_TIMEOUT_MS,
+            "encryption": encryption,
+        }))
+        .context("serialize client config")?,
+    );
+    ensure!(
+        !config_path.try_exists()? && !seed_path.try_exists()?,
+        "credential files already exist: {}",
+        config_path.display()
+    );
+    write_pair(&config_path, &client, &seed_path, &seed[..])?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "client config: {}", config_path.display())?;
+    writeln!(stdout, "client seed: {}", seed_path.display())?;
+    Ok(())
+}
+
 /// Adds a key under a free name.
 fn register(state: &FileState, entry: &RegistryEntry) -> Result<(), JackError> {
     let name = &entry.name;
@@ -484,6 +595,80 @@ fn register(state: &FileState, entry: &RegistryEntry) -> Result<(), JackError> {
             Ok(())
         }
     })
+}
+
+/// The rules the SDK applies before it loads the pair.
+#[cfg(unix)]
+fn trusted_ancestors(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    let user = unsafe { geteuid() };
+    for (depth, directory) in dir.ancestors().enumerate() {
+        let metadata = fs::symlink_metadata(directory)
+            .with_context(|| format!("stat {}", directory.display()))?;
+        let (mode, owner) = (metadata.mode(), metadata.uid());
+        ensure!(
+            (owner == user || (owner == 0 && depth > 0))
+                && (mode & 0o022 == 0 || (owner == 0 && mode & 0o1000 != 0)),
+            "the client would refuse files here: {} must be yours or root's and closed to others",
+            directory.display()
+        );
+    }
+    Ok(())
+}
+
+/// Resolves the output pair in an existing private directory. This command
+/// deliberately has no main-config input; the output parent defines its scope.
+fn output_paths_private(out: &Path) -> Result<(PathBuf, PathBuf)> {
+    let client = std::path::absolute(out)
+        .with_context(|| format!("resolve credential output path {}", out.display()))?;
+    ensure!(
+        client.components().all(|component| matches!(
+            component,
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_)
+        )),
+        "credential output path must be normalized (no . or ..): {}",
+        client.display()
+    );
+    let file_name = client
+        .file_name()
+        .context("credential output has no file name")?
+        .to_os_string();
+    let parent = client.parent().context("credential output has no parent")?;
+    #[cfg(unix)]
+    let dir = parent
+        .canonicalize()
+        .with_context(|| format!("resolve {}", parent.display()))?;
+    #[cfg(windows)]
+    let dir = parent.to_owned();
+    let metadata = fs::symlink_metadata(&dir)
+        .with_context(|| format!("stat credential output directory {}", dir.display()))?;
+    ensure!(
+        metadata.is_dir(),
+        "credential output parent is not a directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            metadata.permissions().mode() & 0o7777 == 0o700,
+            "credential output directory must be private (0700)"
+        );
+        trusted_ancestors(&dir)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "credential output directory is a reparse point"
+        );
+        windows_permissions(&dir, false)?;
+    }
+    output_paths(&dir, &dir.join(file_name))
 }
 
 /// Resolves the credential pair paths: both live directly inside the verified
