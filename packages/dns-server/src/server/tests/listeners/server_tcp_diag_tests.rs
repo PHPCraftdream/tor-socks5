@@ -187,7 +187,7 @@ async fn tcp_diag_deny_emits_accepted_then_denied_without_handler() {
 #[tokio::test]
 async fn tcp_diag_allowed_flow_emits_enqueued_start_and_eof() {
     timeout(CASE_BUDGET, async {
-        let (udp, tcp) = bind_pair("0.0.0.0:0").await.unwrap();
+        let (udp, tcp) = crate::server::tests::wildcard::ipv4_pair().unwrap();
         let bound = udp.local_addr().unwrap();
         let addr = SocketAddr::from(([127, 0, 0, 1], bound.port()));
         let ctx = diag_ctx(vec![addr], localhost_only());
