@@ -6,7 +6,7 @@ name = "tor-socks5-dns"
 # Not published: the release artifact is the single `tor-socks5` package;
 # workspace crates are its internal modules (docs/project/sdk-package-design.md).
 publish = false
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 description = "Local DNS server (plain UDP/TCP wire format) answering queries through public DoH providers reached over the Tor tunnel, with TTL-aware on-disk answer caching."
@@ -29,13 +29,13 @@ rustdoc-args = ["--cfg", "docsrs"]
 name = "dns_server"
 
 [dependencies]
-arti-wrapper = { path = "../arti-wrapper", version = "0.2.0" }
-persist-lock = { path = "../persist-lock", version = "0.2.0" }
+arti-wrapper = { path = "../arti-wrapper", version = "0.3.0" }
+persist-lock = { path = "../persist-lock", version = "0.3.0" }
 hickory-proto = "0.26.1"
 socket2 = "=0.6.5"
 hickory-resolver.workspace = true
 anyhow.workspace = true
-client-acl = { path = "../proxy-config/client-acl", version = "0.2.0", package = "tor-socks5-client-acl" }
+client-acl = { path = "../proxy-config/client-acl", version = "0.3.0", package = "tor-socks5-client-acl" }
 futures.workspace = true
 httparse.workspace = true
 rusqlite.workspace = true

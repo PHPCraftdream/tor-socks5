@@ -3,7 +3,7 @@ name = "socks5-proxy"
 # Not published: the release artifact is the single `tor-socks5` package;
 # workspace crates are its internal modules (docs/project/sdk-package-design.md).
 publish = false
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 description = "Local SOCKS5 proxy with embedded Tor (arti) and self-managed obfs4/webtunnel bridges."
@@ -32,11 +32,11 @@ onion-service = [
 # Facade over the SDK crates. `pt` implies `runtime` (tor + config + bridges);
 # `auth` covers the users CLI. `config`, `persist`, onion address/vanity/keys
 # and `host` come through `runtime`/`auth` and the `onion-service` feature.
-tor-socks5 = { path = "../../apps/sdk", version = "0.2.0", default-features = false, features = [
+tor-socks5 = { path = "../../apps/sdk", version = "0.3.0", default-features = false, features = [
     "pt",
     "auth",
 ] }
-tor-socks5-server = { path = "../../apps/sdk/crates/server", version = "0.2.0", default-features = false }
+tor-socks5-server = { path = "../../apps/sdk/crates/server", version = "0.3.0", default-features = false }
 
 service-manager.workspace = true
 clap.workspace = true
@@ -54,13 +54,13 @@ tracing-appender.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 bridge-line.workspace = true
-bridge-fetcher = { path = "../../packages/bridge-fetcher", version = "0.2.0" }
+bridge-fetcher = { path = "../../packages/bridge-fetcher", version = "0.3.0" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
-tor-socks5-runtime = { path = "../../apps/sdk/crates/runtime", version = "0.2.0", features = ["test-seams"] }
+tor-socks5-runtime = { path = "../../apps/sdk/crates/runtime", version = "0.3.0", features = ["test-seams"] }
 # `fresh_identity` (R10: the test-seams feature is enabled only by a
 # dev-dependency on tor-socks5-onion).
-tor-socks5-onion = { path = "../../apps/sdk/crates/onion", version = "0.2.0", features = ["keys", "test-seams"] }
+tor-socks5-onion = { path = "../../apps/sdk/crates/onion", version = "0.3.0", features = ["keys", "test-seams"] }
 
 [[bench]]
 name = "socks5_bench"
@@ -68,7 +68,7 @@ harness = false
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 mcp-jack = { version = "0.1", features = ["http", "commands"] }
-persist-lock = { path = "../../packages/persist-lock", version = "0.2.0" }
+persist-lock = { path = "../../packages/persist-lock", version = "0.3.0" }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower = { version = "0.5", features = ["util"] }
