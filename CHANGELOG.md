@@ -7,14 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 
+- `mcp-jack import --enable` prepares the management and turns it on, so no config has to be edited. With `--onion` it also makes an onion service that leads to it: no address to enter and no open port. See docs/mcp-jack.md (One command).
+- `mcp-jack`: `config_get` lists every setting with its value, for clients that show the settings as a form.
+- `mcp-jack`: a listener of the network accepts any host name, so a DNS name or a router may lead to it. On loopback the check stays strict.
 - `mcp-jack`: an administrator key now gives full control. `config_set` takes any setting of the main config, `config_file_read` and `config_file_write` read and replace the main, bridges and onion files, and `onion_remove` works remotely. A change the server would not start with is refused before anything is written.
 - `mcp-jack import NAME --public-key KEY [--admin] [--url URL]` registers a key that its owner made, so the private half never leaves the client. It prints the connection data as JSON, as netivri does; the Android app reads it.
 - `mcp-jack add` and `recover-admin` take `--url`: they then write one credential file with the address, the server key and the client key, which the Android app (and any mcp-jack client) imports. netivri writes the same format.
 - `mcp-jack`: the management listener can be reached through an onion service of the same machine, so it needs no open port. See docs/mcp-jack.md (Reach it through Tor).
 - `mcp-jack`: `config_apply` puts saved changes of settings, bridges and onion services into effect without a new process. The files are validated first, and a configuration that does not start is rolled back to the last working one, so remote access is not lost. `server_status` reports the outcome.
 - Android: `nativeChains` runs proxy chains on the chain engine of `resocks5-net`: a local SOCKS5 listener whose login selects a chain of steps, each a group of SOCKS5, HTTP or HTTPS proxies. A failing proxy is blamed by its step and rested; a chain without a working path fails instead of going direct. See docs/android/embedding.md.
+- Android: an account with `allowed_onion` reaches onion addresses while `security.block_onion` is on, as on the server; the app manages servers through such an account.
 - Android: `nativeManage` calls the management server (mcp-jack) of a tor-socks5, netivri or resocks5 installation, directly or through Tor: it makes and enrolls a key or reads a credential file (for resocks5 its `client.json` and key file), lists the tools and calls them, always encrypted. See docs/android/embedding.md.
 - `security.max_connections` (16 to 4096, default 256): connections served at once by all proxy listeners. One client address can hold three quarters of them.
 - Startup warns when a `dns_server.overrides` mask matches every name and so takes all of DNS out of the Tor tunnel.
@@ -108,8 +114,15 @@ one at a time; where a lossless edit does not exist, that part is replaced as a 
 - Android: one global pre proxy (SOCKS5 or HTTP CONNECT) through `pre_proxies` with a single member, for plain bridges. The engine makes no connection of its own to bridges in this mode: it skips the reachability probes, the rescue fetch, the warm-up and the background re-probe and circuit verifier, and the app's bridge probe and bridge check refuse to run. A pool of several endpoints, per-account pre routes (another endpoint or `none` next to a global one), pre with pluggable-transport bridges, no explicit bridge, or `bridges.auto_fetch: true` stop the start instead of going direct.
 - CI now checks the vendored Arti crates against their pristine crates.io archives (`.github/license/check_vendor_notices.py`, new `vendor-notices` job): archive checksums, that no copyright, license, holder or author line was removed or changed, that every modified or added file carries a change notice, and the blob ids of the delivered `LICENSE-MIT`/`LICENSE-APACHE`. Changes under `vendor/` and to `vendor/PROVENANCE.md` select that job.
 
+### Security
+
+- `ed25519-dalek` 3 for onion keys, so `curve25519-dalek` is only 5.1.1 (RUSTSEC-2026-0620). The keys and addresses stay the same. One copy of `resocks5-net` (0.6.1) instead of two: `ptrs-gesher` 0.10.1 uses it as well.
+
 ### Fixed
 
+- Windows: `tor-socks5 stop`, `restart` and `status` work every time; before, the running server understood only the first command after its start.
+- With `mcp-jack` on, the proxy starts again after a crash or a power loss. Before, it refused to start until its files were repaired by hand.
+- Windows: a program that reads the output of `tor-socks5 start` no longer waits until the server exits.
 - The watchdog counts only bridges in use as alive; a remembered bridge outside the working list no longer makes it reset channels.
 - DNS queries no longer name this program to the provider, and expired DNS history is overwritten in the database instead of staying in its free pages.
 - Android: `onFailed` is called before arti ends the process because the Tor network requires a newer version.

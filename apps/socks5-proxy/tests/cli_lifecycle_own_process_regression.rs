@@ -11,15 +11,22 @@ struct Case {
 
 impl Case {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "tor-socks5-cli-lifecycle-{name}-{}-{}",
+        // Short: the path of a Unix socket below it may have about 100 bytes.
+        let temp = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = temp.join(format!(
+            "ts5-{:x}-{:x}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir(&root).unwrap_or_else(|e| panic!("создание корня {root:?}: {e}"));
+        std::fs::create_dir(&root)
+            .unwrap_or_else(|e| panic!("{name}: создание корня {root:?}: {e}"));
         let (node, home) = (root.join("node"), root.join("home"));
         std::fs::create_dir(&node).unwrap();
         std::fs::create_dir(&home).unwrap();
@@ -87,6 +94,47 @@ fn fresh_stop_is_a_noop_success_and_creates_nothing() {
         "stop должен сообщить «nothing to stop» и посоветовать `tor-socks5 service stop`: {stdout}"
     );
     assert_no_template(&case);
+}
+
+/// Stops the background instance even when the test fails.
+struct Started<'a>(&'a Case);
+
+impl Drop for Started<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.command(&["stop"]).output();
+    }
+}
+
+#[test]
+fn a_reader_of_the_start_output_does_not_wait_for_the_server() {
+    use std::io::Read;
+
+    let case = Case::new("start-pipe");
+    // Without Tor: the server only has to run.
+    std::fs::write(
+        case.cwd_default(),
+        "listen: 127.0.0.1:0\nupstream.enabled: true\nupstream.address: 127.0.0.1:9\n",
+    )
+    .unwrap();
+    let _started = Started(&case);
+    let mut child = case
+        .command(&["start"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = output.read_to_string(&mut text);
+        let _ = done.send(text);
+    });
+    let status = child.wait().unwrap();
+    let text = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the server holds the output pipe of `start`");
+    assert!(status.success(), "{text}");
+    assert!(run(&mut case.command(&["status"])).status.success());
 }
 
 #[test]

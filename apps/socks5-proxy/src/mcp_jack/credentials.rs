@@ -26,8 +26,12 @@ use zeroize::Zeroizing;
 
 use crate::config::Config;
 
+mod enable;
 mod import;
+mod recover;
+pub(crate) use enable::Enable;
 pub(crate) use import::import;
+pub(crate) use recover::recover;
 
 const SEED: &str = "server.seed";
 const STATE: &str = "state.json";
@@ -287,8 +291,8 @@ fn refuse_owner_markers(dir: &Path) -> Result<()> {
         match fs::symlink_metadata(&marker) {
             Ok(_) => anyhow::bail!(
                 "owner marker {} exists; a process owns this deployment or a \
-                 previous one did not close cleanly — investigate it, never \
-                 delete the marker",
+                 previous one did not close cleanly; in that case start the \
+                 proxy once, it recovers by itself",
                 marker.display()
             ),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -305,6 +309,20 @@ pub(crate) fn init(cfg: &Config) -> Result<()> {
 }
 
 fn init_with_clock(cfg: &Config, clock: fn() -> i64) -> Result<()> {
+    let (dir, key) = create(cfg, clock)?;
+    let mut out = io::stdout().lock();
+    client_info(cfg, &key, &mut out)?;
+    writeln!(
+        out,
+        "One-time admin invite (valid for 15 minutes): {}",
+        dir.join(INVITE).display()
+    )?;
+    Ok(())
+}
+
+/// Creates the private directory with the server key, the registry and an
+/// administrator invite.
+fn create(cfg: &Config, clock: fn() -> i64) -> Result<(PathBuf, ServerSigningKey)> {
     let dir = directory(cfg, true)?;
     // Serialize against a concurrent credential command; a second init
     // refuses instead of waiting.
@@ -330,14 +348,7 @@ fn init_with_clock(cfg: &Config, clock: fn() -> i64) -> Result<()> {
     write_private(&dir.join(INVITE), invite.as_bytes())?;
     #[cfg(unix)]
     File::open(&dir)?.sync_all()?;
-    let mut out = io::stdout().lock();
-    client_info(cfg, &key, &mut out)?;
-    writeln!(
-        out,
-        "One-time admin invite (valid for 15 minutes): {}",
-        dir.join(INVITE).display()
-    )?;
-    Ok(())
+    Ok((dir, key))
 }
 
 fn client_info(cfg: &Config, key: &ServerSigningKey, out: &mut impl Write) -> Result<()> {

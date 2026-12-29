@@ -45,6 +45,8 @@ type Service<B> = BoxCloneService<Request<B>, Response<Body>, Infallible>;
 pub(crate) struct Endpoint {
     listener: TcpListener,
     service: Service<hyper::body::Incoming>,
+    /// After a crash: no call is answered until those before it have expired.
+    quiet: Duration,
 }
 
 pub(crate) async fn bind(
@@ -57,6 +59,7 @@ pub(crate) async fn bind(
 ) -> anyhow::Result<Endpoint> {
     anyhow::ensure!(cfg.mcp_jack.enabled, "mcp-jack listener is disabled");
     cfg.mcp_jack.validate()?;
+    let quiet = credentials::recover(&cfg)?;
     let (layer, audit) = credentials::layer(&cfg)?;
     let listener = TcpListener::bind(cfg.mcp_jack.listen).await?;
     let config_path = std::path::absolute(config_path)?;
@@ -66,13 +69,24 @@ pub(crate) async fn bind(
             .with_launch_overrides(launch)
             .with_apply(apply),
     );
-    Ok(Endpoint { listener, service })
+    Ok(Endpoint {
+        listener,
+        service,
+        quiet,
+    })
 }
 
 impl Endpoint {
     /// Cancel-safe: dropping the future closes the listener and aborts the
     /// owned connection set. Already running blocking reads retain their slot.
     pub(crate) async fn serve(self) -> anyhow::Result<()> {
+        if !self.quiet.is_zero() {
+            tracing::warn!(
+                seconds = self.quiet.as_secs(),
+                "the previous run did not stop cleanly; remote management starts after a pause"
+            );
+            tokio::time::sleep(self.quiet).await;
+        }
         let mut connections = JoinSet::new();
         loop {
             tokio::select! {
@@ -172,14 +186,17 @@ fn guard<B>(req: &Request<B>, host: &str, local: std::net::IpAddr) -> Option<Sta
     if req.method() != Method::POST {
         return Some(StatusCode::METHOD_NOT_ALLOWED);
     }
-    // Native clients only: no browser origins, aliases or forwarded authorities.
+    // Native clients only: no browser origins or forwarded authorities. On a
+    // loopback address no aliases either, against DNS rebinding. Elsewhere any
+    // name leads here (DNS, a router), and only encrypted calls are accepted.
     let mut hosts = req.headers().get_all(header::HOST).iter();
     let authority = hosts.next().map(|v| v.as_bytes());
     let matches = authority == Some(host.as_bytes())
         || host
             .strip_suffix(":80")
             .is_some_and(|ip| authority == Some(ip.as_bytes()))
-        || (local.is_loopback() && authority.is_some_and(is_onion));
+        || (!local.is_loopback() && authority.is_some())
+        || authority.is_some_and(is_onion);
     if !matches || hosts.next().is_some() || req.headers().contains_key(header::ORIGIN) {
         return Some(StatusCode::FORBIDDEN);
     }

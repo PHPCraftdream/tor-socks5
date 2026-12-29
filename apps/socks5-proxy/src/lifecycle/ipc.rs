@@ -358,9 +358,8 @@ mod windows_pipe {
 /// A command-channel endpoint bound/created **synchronously**, before the
 /// owner spawns any task: on Unix a domain socket already bound into the
 /// re-validated private directory (so a controller can connect the moment
-/// the endpoint exists), on Windows a named-pipe server instance created
-/// once with the owner-only DACL (and reused across connections via
-/// disconnect — a `first_pipe_instance` creator cannot be recreated).
+/// the endpoint exists), on Windows the first named-pipe server instance,
+/// with the owner-only DACL.
 pub(super) struct Listener(
     #[cfg(unix)] tokio::net::UnixListener,
     #[cfg(windows)] tokio::net::windows::named_pipe::NamedPipeServer,
@@ -386,29 +385,38 @@ pub(super) fn prepare(dir: &Path) -> Result<Listener> {
     }
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
-
-        let name = pipe_name(dir)?;
-        let sec = windows_pipe::OwnerSecAttr::new()
-            .context("building owner-only pipe security descriptor")?;
-        // SAFETY: `sec.as_raw()` points to a fully initialized,
-        // 4-byte-aligned (dword-aligned) `SECURITY_ATTRIBUTES`; its
-        // descriptor is aligned likewise and every pointer it references
-        // (SID inside the word-aligned `token_user` buffer, ACL inside
-        // the word-aligned `acl` buffer) outlives this call.
-        let server = unsafe {
-            ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .access_inbound(true)
-                .access_outbound(true)
-                .create_with_security_attributes_raw(&name, sec.as_raw())
-        }
-        // `sec` (and every buffer it keeps alive) is dropped at the end of
-        // this synchronous scope, before any `.await` in `listen`.
-        .with_context(|| format!("creating command pipe {name}"))?;
-        Ok(Listener(server))
+        Ok(Listener(pipe_instance(dir, true)?))
     }
+}
+
+/// One server instance of the command pipe. `first` claims the name: it fails
+/// when another process already serves it.
+#[cfg(windows)]
+fn pipe_instance(
+    dir: &Path,
+    first: bool,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeServer> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let name = pipe_name(dir)?;
+    let sec = windows_pipe::OwnerSecAttr::new()
+        .context("building owner-only pipe security descriptor")?;
+    // SAFETY: `sec.as_raw()` points to a fully initialized,
+    // 4-byte-aligned (dword-aligned) `SECURITY_ATTRIBUTES`; its
+    // descriptor is aligned likewise and every pointer it references
+    // (SID inside the word-aligned `token_user` buffer, ACL inside
+    // the word-aligned `acl` buffer) outlives this call.
+    unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .reject_remote_clients(true)
+            .access_inbound(true)
+            .access_outbound(true)
+            .create_with_security_attributes_raw(&name, sec.as_raw())
+    }
+    // `sec` (and every buffer it keeps alive) is dropped at the end of
+    // this synchronous function, before any `.await` in `listen`.
+    .with_context(|| format!("creating command pipe {name}"))
 }
 
 /// Serve the command channel until a STOP or RESTART completes, then return
@@ -448,11 +456,10 @@ pub(crate) async fn listen(
     Ok(outcome)
 }
 
-/// Windows pipe instances are reused via `disconnect`, but disconnecting
-/// while the client is still reading can truncate its reply. After the
-/// shutdown, wait for the peer to close: read until EOF (the client having
-/// seen the full reply and EOF) or until a bounded [`STEP_TIMEOUT`] —
-/// whichever comes first — so a vanished client cannot stall reuse.
+/// Closing the pipe while the client is still reading can truncate its reply.
+/// After the shutdown, wait for the peer to close: read until EOF (the client
+/// having seen the full reply) or until a bounded [`STEP_TIMEOUT`] — whichever
+/// comes first — so a client that stays cannot stall the channel.
 #[cfg(windows)]
 async fn await_peer_close(stream: &mut (impl tokio::io::AsyncReadExt + Unpin)) {
     let drain = async {
@@ -466,14 +473,11 @@ async fn await_peer_close(stream: &mut (impl tokio::io::AsyncReadExt + Unpin)) {
     let _ = tokio::time::timeout(STEP_TIMEOUT, drain).await;
 }
 
-/// Windows: serve the named pipe created once by [`prepare`]. The *same*
-/// server instance is reused for every connection: after each exchange the
-/// client is flushed/shutdown (so it receives the full reply and EOF before
-/// anything is torn down) and the instance is `disconnect`ed, which returns
-/// it to a listening state for the next `connect`. Recreating a new server
-/// per connection is not an option: `first_pipe_instance` would fail the
-/// second creation, and any disconnect→recreate gap leaves a window with no
-/// listening instance.
+/// Windows: serve the named pipe created by [`prepare`], one server instance
+/// per connection. An instance is not reused after `disconnect`: the end of one
+/// connection stays in its read state and the next request reads as empty. The
+/// next instance is created before the current one closes, so the name is never
+/// free for another process and a controller always finds a listening instance.
 #[cfg(windows)]
 pub(crate) async fn listen(
     mut listener: Listener,
@@ -482,31 +486,30 @@ pub(crate) async fn listen(
     hooks: std::sync::Arc<dyn GracefulStop>,
 ) -> Result<Outcome> {
     let outcome = loop {
-        let server = &mut listener.0;
-        server
+        listener
+            .0
             .connect()
             .await
             .context("accepting command connection")?;
+        let next = pipe_instance(&session.dir, false)?;
+        let mut current = std::mem::replace(&mut listener.0, next);
+        let server = &mut current;
         let request = read_line_bounded(server).await;
         if request.starts_with("ERR ") {
             let _ = write_reply(server, &request).await;
             let _ = server.shutdown().await;
             await_peer_close(server).await;
-            let _ = server.disconnect();
             continue;
         }
         let (reply, outcome) = dispatch(&request, &session, &spec, hooks.as_ref()).await;
-        // Deliver the reply fully (and the EOF after it) before the pipe
-        // instance is disconnected for reuse: bounded peer-close first, so
-        // the client always observes the complete reply and EOF before the
-        // instance returns to the listening state.
+        // Deliver the reply fully before the instance is closed: bounded
+        // peer-close first, so the client always observes all of it.
         let _ = write_reply(server, &reply).await;
         let _ = server.shutdown().await;
         await_peer_close(server).await;
         if let Some(outcome) = outcome {
             break outcome;
         }
-        let _ = server.disconnect();
     };
     Ok(outcome)
 }
@@ -550,9 +553,9 @@ pub(super) async fn transact(dir: &Path, request: &str, timeout: Duration) -> Re
 
     let name = pipe_name(dir)?;
     let mut stream = tokio::time::timeout(timeout, async {
-        // The owner reuses a single pipe instance: while it is disconnected
-        // between clients, `open` fails with ERROR_PIPE_BUSY — retry briefly
-        // instead of failing the whole command.
+        // While the owner answers another client and one more waits, `open`
+        // fails with ERROR_PIPE_BUSY — retry briefly instead of failing the
+        // whole command.
         loop {
             match ClientOptions::new().open(&name) {
                 Ok(stream) => return Ok(stream),

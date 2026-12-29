@@ -58,7 +58,7 @@ sha3 = "0.10.9"
 # Onion address and vanity math (tor-socks5-onion).
 data-encoding = "2.11.0"
 # hazmat exposes ExpandedSecretKey; it used to be enabled only through tor-llcrypto.
-ed25519-dalek = { version = "2.2.0", features = ["hazmat"] }
+ed25519-dalek = { version = "3.0.0", features = ["hazmat"] }
 zeroize = "1.9.1"
 hmac = "0.12"
 subtle = "2.6"

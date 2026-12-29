@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "android-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -104,7 +104,7 @@ dependencies = [
  "mcp-jack",
  "persist-lock",
  "ptrs-gesher-bridge-line",
- "resocks5-net 0.6.0",
+ "resocks5-net",
  "rusqlite",
  "rustls",
  "serde",
@@ -174,7 +174,7 @@ version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -185,7 +185,7 @@ checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -303,12 +303,12 @@ dependencies = [
 
 [[package]]
 name = "arti-wrapper"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arti-client",
  "futures",
  "ptrs-gesher-bridge-line",
- "resocks5-net 0.6.0",
+ "resocks5-net",
  "rustls",
  "tempfile",
  "thiserror 2.0.18",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-fetcher"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-probe"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "futures",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bridge-probe",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-verify-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -1389,25 +1389,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.3"
+version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "curve25519-dalek-derive",
- "digest 0.10.7",
- "fiat-crypto 0.2.9",
- "rustc_version",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek"
-version = "5.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+checksum = "6c9d0676e79dd3ef3a892be92b0f85c903a7a26b8ddd51f6af3eee884bfcdb57"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -1653,11 +1637,11 @@ checksum = "17933e749f2502cfcd1c27519292fbbea22e8fc64ce680e863f855e8cd8cce23"
 dependencies = [
  "heck",
  "indexmap 2.14.0",
- "itertools 0.15.0",
+ "itertools 0.10.5",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "sha3 0.12.0",
+ "sha3 0.10.9",
  "strum",
  "syn 3.0.3",
  "unicode-ident",
@@ -1801,7 +1785,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users 0.5.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1870,16 +1854,6 @@ dependencies = [
 
 [[package]]
 name = "ed25519"
-version = "2.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
-dependencies = [
- "pkcs8 0.10.2",
- "signature 2.2.0",
-]
-
-[[package]]
-name = "ed25519"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
@@ -1890,26 +1864,12 @@ dependencies = [
 
 [[package]]
 name = "ed25519-dalek"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
-dependencies = [
- "curve25519-dalek 4.1.3",
- "ed25519 2.2.3",
- "serde",
- "sha2 0.10.9",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "ed25519-dalek"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.1.0",
- "ed25519 3.0.0",
+ "curve25519-dalek",
+ "ed25519",
  "keccak 0.2.0",
  "rand_core 0.10.1",
  "serde",
@@ -2081,7 +2041,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3131,7 +3091,7 @@ checksum = "3640c1c38b8e4e43584d8df18be5fc6b0aa314ce6ebf51b53313d4306cca8e46"
 dependencies = [
  "hermit-abi",
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3520,8 +3480,8 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chacha20poly1305",
- "curve25519-dalek 5.1.0",
- "ed25519-dalek 3.0.0",
+ "curve25519-dalek",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "hickory-net",
  "hickory-proto",
@@ -3692,7 +3652,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4027,7 +3987,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "persist-lock"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "ktav",
@@ -4407,7 +4367,7 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "pt-helper"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -4420,18 +4380,18 @@ dependencies = [
 
 [[package]]
 name = "ptrs-gesher-bridge-line"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27743c0f7ad913f6ca953df664ca59c0f452fa7408347aa0e471ac2a6347c233"
+checksum = "1f4a324e62182da2db8ffa7eba5b70ceea85b069fae6bcbba1b646f1dac0cdc1"
 dependencies = [
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "ptrs-gesher-core"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a8ab50fc2ad2167e0a729e0ccdb3675557cabfae26b48251bce543289b5a18"
+checksum = "e73ad7e51a3a5ee76a83320c81ccbbc5a1c9a38d4b9e8c6ae8538c63089dd0a6"
 dependencies = [
  "futures",
  "itertools 0.15.0",
@@ -4444,9 +4404,9 @@ dependencies = [
 
 [[package]]
 name = "ptrs-gesher-lyrebird"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7354a9bd3a711f3fcaf4a2d6ad30ce372402cebcaf45341400c4cab034daa05e"
+checksum = "a334d71b6f82230068240a07d9aa5a29820447e181714ea32e22d7957930a289"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4458,7 +4418,7 @@ dependencies = [
  "ptrs-gesher-core",
  "ptrs-gesher-obfs4",
  "ptrs-gesher-webtunnel",
- "resocks5-net 0.5.2",
+ "resocks5-net",
  "safelog",
  "socket2",
  "thiserror 2.0.18",
@@ -4474,9 +4434,9 @@ dependencies = [
 
 [[package]]
 name = "ptrs-gesher-obfs4"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "652960d8660a7a1d8c92e53788a7e16eae12aedc303ab808215a0a0b7bc97164"
+checksum = "57326205c190b3b209527c919c99191ee3f0f637a4d37181d74de6cde40d978d"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -4515,9 +4475,9 @@ dependencies = [
 
 [[package]]
 name = "ptrs-gesher-webtunnel"
-version = "0.10.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b019335ff33fc616f04c47cd2585f6f6bf43972f1e0cf0c21815fbbb2546ace3"
+checksum = "b8c3a9af536fc69ea464a1642b53aeebfd831209a7c8d9dffecd92c803b36ddb"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.3",
@@ -4838,29 +4798,9 @@ dependencies = [
 
 [[package]]
 name = "resocks5-net"
-version = "0.5.2"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2f1d32caed004907f2c90c5050641b3604b517f5bba1f9dafcfdf7cb4f00a06"
-dependencies = [
- "argon2 0.6.0",
- "base64 0.23.1",
- "chacha20poly1305",
- "getrandom 0.4.3",
- "hkdf",
- "hmac 0.13.0",
- "sha2 0.11.1",
- "socket2",
- "subtle",
- "tokio",
- "x25519-dalek",
- "zeroize",
-]
-
-[[package]]
-name = "resocks5-net"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75d5dcb64dbb689f5ad3af0b0abffa5b23e101f02b304afde18ce7f208d03951"
+checksum = "d116a621afdec07de2cfc9e92c916dc893cf8add47ab680ec7cae78143dcd37a"
 dependencies = [
  "argon2 0.6.0",
  "base64 0.23.1",
@@ -5034,7 +4974,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5470,7 +5410,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
  "bstr",
- "dirs 6.0.0",
+ "dirs 4.0.0",
  "os_str_bytes",
 ]
 
@@ -5595,12 +5535,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
 name = "socks5-proxy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bridge-fetcher",
@@ -5910,10 +5850,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6964,12 +6904,12 @@ dependencies = [
  "base64ct",
  "cipher 0.5.2",
  "ctr",
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "der-parser",
  "derive-deftly",
  "derive_more",
  "digest 0.11.3",
- "ed25519-dalek 3.0.0",
+ "ed25519-dalek",
  "educe",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -7437,7 +7377,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arti-wrapper",
  "bridge-fetcher",
@@ -7463,7 +7403,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-auth"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -7484,16 +7424,16 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-client-acl"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ktav",
- "resocks5-net 0.6.0",
+ "resocks5-net",
  "serde",
 ]
 
 [[package]]
 name = "tor-socks5-config"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bridge-probe",
@@ -7507,7 +7447,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-dns"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -7533,13 +7473,13 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-onion"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arti-wrapper",
  "data-encoding",
  "derive-deftly",
- "ed25519-dalek 2.2.0",
+ "ed25519-dalek",
  "fs-mistrust",
  "futures",
  "getrandom 0.2.17",
@@ -7567,19 +7507,19 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-proto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
- "resocks5-net 0.6.0",
+ "resocks5-net",
  "tokio",
 ]
 
 [[package]]
 name = "tor-socks5-route-pool"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "idna",
  "psl",
- "resocks5-net 0.6.0",
+ "resocks5-net",
  "tokio",
  "tokio-util",
  "tor-socks5-client-acl",
@@ -7588,7 +7528,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-runtime"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -7621,7 +7561,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -7630,7 +7570,7 @@ dependencies = [
  "ktav",
  "persist-lock",
  "ptrs-gesher-bridge-line",
- "resocks5-net 0.6.0",
+ "resocks5-net",
  "rustls",
  "socket2",
  "tempfile",
@@ -8187,7 +8127,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8604,7 +8544,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.1.0",
+ "curve25519-dalek",
  "getrandom 0.4.3",
  "rand_core 0.10.1",
  "zeroize",

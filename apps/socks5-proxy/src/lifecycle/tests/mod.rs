@@ -202,6 +202,45 @@ fn stale_running_record_without_channel_is_not_reported_running() {
     }
 }
 
+struct NoServer;
+
+impl super::ipc::GracefulStop for NoServer {
+    fn graceful_stop(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+}
+
+/// On Windows every request after the first one read as empty.
+#[tokio::test]
+async fn the_channel_answers_every_client_and_then_stops() {
+    let cfg = TempConfig::new("many-clients");
+    let session = OwnerSession::acquire(Some(cfg.override_path())).expect("acquire");
+    super::ctl::publish_running(&session, "127.0.0.1:19051").expect("publish running");
+    let dir = session.dir.clone();
+    let listener = super::ipc::prepare(&dir).expect("prepare");
+    let owner = tokio::spawn(super::ipc::listen(
+        listener,
+        std::sync::Arc::new(session),
+        LaunchSpec::current().expect("spec"),
+        std::sync::Arc::new(NoServer),
+    ));
+    let patience = std::time::Duration::from_secs(30);
+    let ask = |request: &'static str| super::ipc::transact(&dir, request, patience);
+    for attempt in 0..5 {
+        let reply = ask("STATUS").await.expect("reply");
+        assert!(reply.starts_with("OK running pid="), "{attempt}: {reply}");
+    }
+    assert_eq!(ask("NONSENSE").await.unwrap(), "ERR unknown command");
+    assert_eq!(ask("STOP").await.unwrap(), "OK stopped");
+    let outcome = tokio::time::timeout(patience, owner).await.expect("ends");
+    assert!(matches!(
+        outcome.unwrap().unwrap(),
+        super::ipc::Outcome::Stopped
+    ));
+}
+
 /// Regression: `ipc::prepare` must fail (fail closed) rather than panic or
 /// silently succeed when the state directory path is too long for a Unix
 /// socket file. Uses a private tempdir and an overlong path component.

@@ -22,6 +22,13 @@ pub(super) fn run(
     let o = args.as_object().ok_or("Expected object arguments")?;
     let text = |name: &str| o.get(name).and_then(Value::as_str);
     let (key, value) = match action {
+        Action::ConfigGet => {
+            exact(o, &[])?;
+            let config = Config::from_file(path).map_err(|_| "Unable to read the settings")?;
+            let settings =
+                serde_json::to_value(&config).map_err(|_| "Unable to list the settings")?;
+            return Ok(json!({ "settings": settings }));
+        }
         Action::ConfigSet => {
             exact(o, &["key", "value"])?;
             let key = text("key").ok_or("key must be a string")?;
@@ -209,6 +216,21 @@ mod tests {
         let hop = json!(["192.0.2.4:1080"]);
         assert_eq!(set(&path, "post_proxies", hop), Err(REFUSED));
         assert!(std::fs::read_to_string(&path).unwrap().contains("## mine"));
+    }
+
+    #[test]
+    fn every_setting_is_listed_with_its_value() {
+        let (_dir, path) = setup("watchdog.enabled: false\nupstream.password: secret\n");
+        let get = || invoke(&path, Action::ConfigGet, json!({})).unwrap();
+        let settings = get()["settings"].clone();
+        assert_eq!(settings["watchdog"]["enabled"], false);
+        assert_eq!(settings["upstream"]["password"], "secret");
+        assert_eq!(settings["listen"], json!(["127.0.0.1:1080"]));
+        assert_eq!(settings["mcp-jack"]["enabled"], false);
+        // A listed name is the name `config_set` takes.
+        set(&path, "conn_health.interval_secs", json!(90)).unwrap();
+        assert_eq!(get()["settings"]["conn_health"]["interval_secs"], 90);
+        assert!(invoke(&path, Action::ConfigGet, json!({"key":"listen"})).is_err());
     }
 
     #[test]

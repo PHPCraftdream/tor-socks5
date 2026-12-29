@@ -356,6 +356,48 @@ async fn read_http_headers(client: &mut TcpStream) -> Vec<u8> {
     response
 }
 
+/// `block_onion` spares only the account that is allowed onion addresses.
+#[tokio::test]
+async fn an_account_may_be_exempt_from_the_onion_block() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        for (allowed, host, expected) in [
+            (true, "example.onion", "200"),
+            (false, "example.onion", "403"),
+            (false, "example.com", "200"),
+        ] {
+            let user = auth::User {
+                name: "alice".into(),
+                hash: auth::compute_hash("pw").unwrap(),
+                is_enabled: true,
+                allowed_onion: allowed,
+                allowed_clients: None,
+                pre_proxies: None,
+                post_proxies: None,
+            };
+            let state = auth::AuthState::build(&auth::UsersConfig { users: vec![user] }).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let connector = RecordingConnector::new();
+            let policy = ConnectionPolicy {
+                block_onion: true,
+                ..policy(Some(Arc::new(state)), "*")
+            };
+            let handle = spawn_accept_loop(listener, connector.clone(), policy).await;
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            // alice:pw
+            let login = "YWxpY2U6cHc=";
+            let request =
+                format!("CONNECT {host}:80 HTTP/1.1\r\nProxy-Authorization: Basic {login}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let reply = String::from_utf8(read_http_headers(&mut client).await).unwrap();
+            assert!(reply.contains(expected), "{allowed} {host}: {reply}");
+            handle.abort();
+        }
+    })
+    .await
+    .expect("onion exemption test timed out");
+}
+
 /// a) global deny + user policy `*`: отказ на global gate до handshake,
 /// connector не вызван.
 #[tokio::test]
