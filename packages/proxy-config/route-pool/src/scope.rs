@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -270,10 +272,19 @@ pub fn find_member<'a>(pool: &'a ProxyPool, proxy: &ProxyConfig) -> Option<&'a S
 /// Address, port, protocol tag and credentials of one member.
 type MemberIdentity = (String, u16, u8, Option<String>);
 
+#[derive(Default)]
+struct ScopeMapState {
+    scopes: HashMap<Vec<MemberIdentity>, Arc<PoolScope>>,
+    // Keeping the owner prevents member-slice pointer reuse.
+    last_hit: Option<(ProxyPool, Arc<PoolScope>)>,
+}
+
 /// Shared scopes keyed by the exact member set of a pool.
 #[derive(Default)]
 pub struct ScopeMap {
-    scopes: Mutex<HashMap<Vec<MemberIdentity>, Arc<PoolScope>>>,
+    state: Mutex<ScopeMapState>,
+    #[cfg(test)]
+    identity_builds: AtomicUsize,
 }
 
 impl ScopeMap {
@@ -287,16 +298,32 @@ impl ScopeMap {
     /// Pools with the same members in any order share one scope. The lock is
     /// never held across an await point.
     pub fn scope_for(&self, pool: &ProxyPool) -> Result<Arc<PoolScope>, ScopeError> {
-        let identity = pool_identity(pool);
-        let mut scopes = self.scopes.lock().expect("scope map lock");
-        if let Some(scope) = scopes.get(&identity) {
-            return Ok(Arc::clone(scope));
+        {
+            let state = self.state.lock().expect("scope map lock");
+            if let Some((_, scope)) = state
+                .last_hit
+                .as_ref()
+                .filter(|(owner, _)| std::ptr::eq(pool.members(), owner.members()))
+            {
+                return Ok(Arc::clone(scope));
+            }
         }
-        if scopes.len() >= MAX_SCOPES {
+
+        #[cfg(test)]
+        self.identity_builds.fetch_add(1, Ordering::Relaxed);
+        let identity = pool_identity(pool);
+        let mut state = self.state.lock().expect("scope map lock");
+        if let Some(scope) = state.scopes.get(&identity) {
+            let scope = Arc::clone(scope);
+            state.last_hit = Some((pool.clone(), Arc::clone(&scope)));
+            return Ok(scope);
+        }
+        if state.scopes.len() >= MAX_SCOPES {
             return Err(ScopeError::TooManyScopes);
         }
         let scope = Arc::new(PoolScope::new(pool)?);
-        scopes.insert(identity, Arc::clone(&scope));
+        state.scopes.insert(identity, Arc::clone(&scope));
+        state.last_hit = Some((pool.clone(), Arc::clone(&scope)));
         Ok(scope)
     }
 
@@ -311,9 +338,9 @@ impl ScopeMap {
         &self,
         pools: impl IntoIterator<Item = &'a ProxyPool>,
     ) -> Result<(), ScopeError> {
-        let scopes = self.scopes.lock().expect("scope map lock");
+        let scopes = self.state.lock().expect("scope map lock");
         let mut distinct: std::collections::HashSet<Vec<MemberIdentity>> =
-            scopes.keys().cloned().collect();
+            scopes.scopes.keys().cloned().collect();
         for pool in pools {
             distinct.insert(pool_identity(pool));
             if distinct.len() > MAX_SCOPES {
@@ -325,9 +352,10 @@ impl ScopeMap {
 
     /// Every scope created so far; used to start background probing.
     pub fn scopes(&self) -> Vec<Arc<PoolScope>> {
-        self.scopes
+        self.state
             .lock()
             .expect("scope map lock")
+            .scopes
             .values()
             .cloned()
             .collect()
@@ -592,6 +620,56 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &other));
         assert_eq!(map.scopes().len(), 2);
+    }
+
+    #[test]
+    fn warm_pool_clones_skip_identity_building_for_1_8_and_32_members() {
+        for size in [1, 8, 32] {
+            let configured = ProxyPool::new(
+                (1..=size)
+                    .map(|index| format!("192.0.2.{index}:1080").parse().unwrap())
+                    .collect(),
+            )
+            .unwrap();
+            let map = ScopeMap::new();
+            let scope = map.scope_for(&configured).unwrap();
+            assert_eq!(map.identity_builds.load(Ordering::Relaxed), 1);
+
+            for clones in [1, 8, 32] {
+                for _ in 0..clones {
+                    let clone = configured.clone();
+                    let found = map.scope_for(&clone).unwrap();
+                    assert!(Arc::ptr_eq(&scope, &found));
+                }
+                assert_eq!(map.identity_builds.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn reloads_fall_back_to_canonical_identity() {
+        let map = ScopeMap::new();
+        let original = pool(&["192.0.2.1:1080", "192.0.2.2:1080"]);
+        let scope = map.scope_for(&original).unwrap();
+        assert_eq!(map.identity_builds.load(Ordering::Relaxed), 1);
+
+        let reordered = pool(&["192.0.2.2:1080", "192.0.2.1:1080"]);
+        assert!(Arc::ptr_eq(&scope, &map.scope_for(&reordered).unwrap()));
+        assert_eq!(map.identity_builds.load(Ordering::Relaxed), 2);
+
+        let changed_credentials = pool(&["192.0.2.1:1080|alice:secret", "192.0.2.2:1080"]);
+        assert!(!Arc::ptr_eq(
+            &scope,
+            &map.scope_for(&changed_credentials).unwrap()
+        ));
+        assert_eq!(map.identity_builds.load(Ordering::Relaxed), 3);
+
+        let changed_protocol = pool(&["http://192.0.2.1:1080", "192.0.2.2:1080"]);
+        assert!(!Arc::ptr_eq(
+            &scope,
+            &map.scope_for(&changed_protocol).unwrap()
+        ));
+        assert_eq!(map.identity_builds.load(Ordering::Relaxed), 4);
     }
 
     #[test]
