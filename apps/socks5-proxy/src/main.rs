@@ -101,6 +101,18 @@ fn main() -> Result<ExitCode> {
                     admin,
                     url,
                 } => mcp_jack::credentials::add(&config, &name, &out, admin, url.as_deref())?,
+                cli::McpJackLocal::Import {
+                    name,
+                    public_key,
+                    admin,
+                    url,
+                } => mcp_jack::credentials::import(
+                    &config,
+                    &name,
+                    &public_key,
+                    admin,
+                    url.as_deref(),
+                )?,
                 // recover-admin is always an admin credential.
                 cli::McpJackLocal::RecoverAdmin { name, out, url } => {
                     mcp_jack::credentials::add(&config, &name, &out, true, url.as_deref())?

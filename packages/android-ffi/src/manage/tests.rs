@@ -173,6 +173,64 @@ fn a_credential_file_gives_the_server_entry() {
 }
 
 #[test]
+fn connection_data_with_a_private_key_gives_the_server_entry() {
+    let server_key = ServerSigningKey::from_seed(&[2; 32]).unwrap();
+    let public_key = encode_b64url(&server_key.public_key());
+    let key = encode_b64url(&[5; 32]);
+    // As `resocks5 mcp-jack creds add` writes it.
+    let config = json!({
+        "version": 1, "endpoint": "http://192.0.2.1:20083/mcp-jack", "aud": "resocks5",
+        "server_public_key": public_key, "server_kid": server_key.kid(),
+        "key_file": "/srv/mcp-jack/clients/phone/client.seed", "key_format": "raw-seed",
+        "call_timeout_ms": 30000, "encryption": "required",
+    });
+    let read = |config: &Value, key: &str| {
+        ask(json!({"op": "read_credential", "text": config.to_string(), "key": key}))
+    };
+    assert_eq!(
+        read(&config, &key)["ok"],
+        json!({
+            "url": "http://192.0.2.1:20083/mcp-jack", "audience": "resocks5",
+            "public_key": public_key, "key": key,
+        })
+    );
+
+    for (name, value) in [
+        ("version", json!(2)),
+        ("key_format", json!("pem")),
+        ("encryption", json!("off")),
+        ("encryption", Value::Null),
+        ("server_kid", json!("A".repeat(43))),
+        ("endpoint", Value::Null),
+    ] {
+        let mut other = config.clone();
+        other[name] = value;
+        assert_eq!(read(&other, &key)["error"]["kind"], "input", "{name}");
+    }
+    // The answer of `mcp-jack import` for a key made here, as netivri wraps it.
+    let made = ask(json!({"op": "new_key"}))["ok"].clone();
+    let mut answer = json!({"schema_version": 1, "ok": true, "data": {
+        "user": {"name": "phone", "kid": made["kid"], "public_key": made["public_key"]},
+        "url": "http://example.onion/mcp-jack", "encryption": "required",
+        "server_public_key": public_key, "server_kid": server_key.kid(), "audience": "netivri",
+    }});
+    let own = made["key"].as_str().unwrap();
+    let expected = json!({
+        "url": "http://example.onion/mcp-jack", "audience": "netivri",
+        "public_key": public_key, "key": own,
+    });
+    assert_eq!(read(&answer, own)["ok"], expected);
+    assert_eq!(read(&answer["data"], own)["ok"], expected);
+    assert_eq!(read(&answer, &key)["error"]["kind"], "input");
+    answer["data"]["encryption"] = json!("off");
+    assert_eq!(read(&answer, own)["error"]["kind"], "input");
+
+    let short = read(&config, "AAAA");
+    assert_eq!(short["error"]["kind"], "input");
+    assert!(!short.to_string().contains("AAAA"));
+}
+
+#[test]
 fn the_session_is_reused() {
     let _turn = turn();
     let fixture = fixture();

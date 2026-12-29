@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mcp_jack::client::{Client, ClientError, InMemorySigner, RpcClientBuilder, Signer};
-use mcp_jack::encoding::{decode_b64url_fixed, encode_b64url};
+use mcp_jack::encoding::{decode_b64url_fixed, encode_b64url, key_id};
 use mcp_jack::encryption::Encryption;
 use serde_json::{json, Value};
 
@@ -49,7 +49,11 @@ fn run(request: Request) -> Result<Value, Failure> {
     let timeout = Duration::from_millis(request.timeout_ms.clamp(1_000, 120_000));
     match request.op {
         Op::NewKey => new_key(),
-        Op::ReadCredential { text } => read_credential(&text),
+        Op::ReadCredential { text, key: None } => read_credential(&text),
+        Op::ReadCredential {
+            text,
+            key: Some(key),
+        } => read_connection(&text, &key),
         Op::Enroll {
             server,
             invite,
@@ -112,6 +116,55 @@ fn read_credential(text: &str) -> Result<Value, Failure> {
         "audience": identity.aud,
         "public_key": identity.server_public_key,
         "key": key["d"].as_str().ok_or_else(bad)?,
+    }))
+}
+
+/// A server entry for a private key the caller has: `text` is the answer of
+/// `mcp-jack import` (tor-socks5, netivri, resocks5), or the `client.json` that
+/// resocks5 writes next to a key file. Neither text is secret.
+fn read_connection(text: &str, key: &str) -> Result<Value, Failure> {
+    let bad = |why: &str| failure("input", why);
+    const FOREIGN: &str = "this is not the connection data of a server";
+    let document: Value = serde_json::from_str(text.trim()).map_err(|_| bad(FOREIGN))?;
+    // netivri wraps its answers.
+    let document = document.get("data").unwrap_or(&document);
+    let field = |names: [&str; 2]| {
+        names
+            .iter()
+            .find_map(|name| document[*name].as_str())
+            .ok_or_else(|| bad(FOREIGN))
+    };
+    let expected = |name: &str, value: Value| document.get(name).is_none_or(|is| *is == value);
+    if !expected("version", json!(1)) || !expected("key_format", json!("raw-seed")) {
+        return Err(bad("this kind of client.json is not supported"));
+    }
+    if !matches!(
+        document["encryption"].as_str(),
+        Some("required" | "optional")
+    ) {
+        return Err(bad("the server has encryption turned off"));
+    }
+    let public_key = field(["server_public_key"; 2])?;
+    let server = key_bytes(public_key).ok_or_else(|| bad("the server key is not a key"))?;
+    if key_id(&server) != field(["server_kid"; 2])? {
+        return Err(bad(
+            "the parts of the connection data do not belong together",
+        ));
+    }
+    let seed = key_bytes(key).ok_or_else(|| bad("the private key is not a key"))?;
+    // The server names the key it registered: a mixed-up answer is caught here.
+    if let Some(registered) = document["user"]["kid"].as_str() {
+        let own =
+            InMemorySigner::from_seed(&seed).map_err(|_| bad("the private key is not a key"))?;
+        if own.kid() != registered {
+            return Err(bad("the server registered another key"));
+        }
+    }
+    Ok(json!({
+        "url": field(["url", "endpoint"])?,
+        "audience": field(["audience", "aud"])?,
+        "public_key": public_key,
+        "key": encode_b64url(&seed),
     }))
 }
 
