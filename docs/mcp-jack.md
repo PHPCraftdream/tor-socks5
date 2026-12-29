@@ -85,7 +85,7 @@ The client uses `http://<address>.onion/mcp-jack` through a Tor SOCKS5 proxy, wi
 
 ## What clients can read
 
-Every enrolled user can call `server_status`. Only admins can call `config_read` (redacted), `log_tail` and `log_search`. Set `log.output: file` and a nonempty `log.file` for logs. `log_tail` and `log_search` read only the configured `log.file` and its rotation slots (`.1` through `.6`), never caller-selected paths. The active file is scanned first, newest physical line first, then the slots; missing slots are skipped, so the archive stays usable while the active file is briefly absent. Paths that are symlinks or not regular files are refused, and the log directory must be a trusted one. Scans are best-effort during concurrent rotations: gaps are possible and offsets can shift on append or rotation.
+Every enrolled user can call `server_status`. An admin key gives full control: whoever holds one can read and change everything below, so keep it like the root password of the server. Only admins can call `config_read` (redacted), `log_tail` and `log_search`. Set `log.output: file` and a nonempty `log.file` for logs. `log_tail` and `log_search` read only the configured `log.file` and its rotation slots (`.1` through `.6`), never caller-selected paths. The active file is scanned first, newest physical line first, then the slots; missing slots are skipped, so the archive stays usable while the active file is briefly absent. Paths that are symlinks or not regular files are refused, and the log directory must be a trusted one. Scans are best-effort during concurrent rotations: gaps are possible and offsets can shift on append or rotation.
 
 - `config_read` and the `server_status` bridge summary reflect startup settings. With live metrics during startup or operation, `dns` reports `disabled`, `pending` (no sockets yet), `listening` (actual bound addresses) or `exited` (DNS task stopped, including bind failure). `tor_bootstrap` reports `disabled` for upstream-only runs, `ready` or `not_ready` with a progress `fraction`, or `unavailable` without a sample. Both report `unavailable` without live metrics.
 - Tail and search return actual tracing lines as timestamp, level and message (spans, target, text and fields). **Only recognized secret patterns are masked.** Other sensitive data can remain visible and searchable. Search matches the redacted message using exactly one case-insensitive `text` or `regex` (1–256 UTF-8 bytes). `since` and `until` are inclusive RFC3339 bounds.
@@ -113,9 +113,11 @@ User tools use the registry selected by `auth.users_file` at launch (the sibling
 
 | Tool | Effect |
 |---|---|
-| `config_set` | Set a supported configuration value (persisted) |
+| `config_set` | Set any value of the main config (persisted) |
+| `config_file_read` | Read the file `main`, `bridges` or `onion` as it is, secrets included (encrypted connection required) |
+| `config_file_write` | Replace the file `main`, `bridges` or `onion` (encrypted connection required) |
 | `dns_overrides_set` | Replace DNS override masks (persisted; no DNS history is touched) |
-| `mcp_jack_settings_set` | Accepts only `{"enabled": false}`: persistently disables mcp-jack (restart required); re-enabling requires a local config edit and restart |
+| `mcp_jack_settings_set` | `{"enabled": false}` turns mcp-jack off at the next start; after that only a local edit turns it on again |
 | `user_list` | List proxy users |
 | `user_add` | Add a proxy user (encrypted connection required) |
 | `user_remove` | Remove a proxy user |
@@ -129,50 +131,17 @@ User tools use the registry selected by `auth.users_file` at launch (the sibling
 | `bridge_remove` | Remove the bridge with the given `{id}` from the persisted pool (encrypted connection required) |
 | `onion_list` | List onion services |
 | `onion_add` | Add an onion service (persisted) |
-| `onion_remove` | Refused remotely. Stop the proxy, then run `tor-socks5 onion remove <nickname> --yes` locally |
+| `onion_remove` | Remove an onion service and its key from the onion services file. The Arti keystore keeps a copy of the key until `tor-socks5 onion remove` on the machine; a new service with the same nickname takes that key |
 | `onion_change` | Change an onion service (persisted) |
 | `config_apply` | Start the server again with everything saved, in the same process |
 
 `config_apply` replaces the restart that the changes above ask for. It first checks the saved files with the validation of a start and refuses when they are not valid. One second after the answer the server stops, reads the files again and starts in the same process, also under a service manager; open connections and mcp-jack sessions close, and Tor connects again. When the new configuration does not start, the server goes back to the last one that worked; the files keep the new one. `server_status` then has `config_apply`: `applying`, `applied` or `rolled_back`. `needs_process_restart` in the answer lists what a running process cannot take over (`log`).
 
-`config_set` accepts a `{"key": ..., "value": ...}` pair. If the key's leaf or its containing section is absent from the on-disk configuration, it is inserted. Supported keys:
+`config_set` accepts a `{"key": ..., "value": ...}` pair for any setting of the main config, by its dotted name and at any depth: `listen`, `post_proxies`, `security.client_access.allowed_clients`. A missing section is inserted, comments stay, and `null` removes the value, which restores the default.
 
-- `security.block_onion` — only `true` (unblocking is local-only)
-- `conn_health.enabled` — boolean; `conn_health.interval_secs` — integer 5–86400
-- `dns.doh_enabled` — boolean; `dns.system_fallback` — boolean
-- `dns_server.enabled` — only `false`. Disabling the local DNS listener is always safe; enabling it opens a new listener and stays local-only
-- `dns_server.disable_builtin_providers` — only `false`. Enabling it would remotely empty the live resolver pool once the built-in providers are dropped, so it stays false-only
-- `tor.circuit_hops` — integer 2–3; `tor.guard_spread` — integer 1, 2 or 3
-- `warm_pool.enabled` — only `false` (enabling stays local-only)
-- `watchdog.enabled` — only `true` (the watchdog is default-on recovery; setting it to `false` to pause self-healing stays local-only)
-- `log.default` — `info`, `warn` or `error`; `log.ansi` — boolean; `log.output` — only `stderr` or `stdout`. `file` is refused: it would redirect (and silently truncate or rotate) logs into an operator-controlled path
-- `watchdog.check_interval_secs` — integer 5–3600; `watchdog.stale_after_secs` — integer 10–86400; `watchdog.rebuild_cooldown_secs` — integer 10–86400; `watchdog.failover_min_circuit_fails` — integer 1–20; `watchdog.failover_min_margin` — integer 1–10; `watchdog.failover_signal_cooldown_secs` — integer 10–86400. The failover knobs tune when the watchdog signals a guard failure, which influences later guard selection among the configured bridges; they add no endpoints. `warm_pool.pool_size` — integer 1–16; `warm_pool.refresh_interval_secs` — integer 10–3600; these scale background channel warming only — `warm_pool.enabled` stays false-only, so the knobs are inert until the operator enables warming locally
+`config_file_read` and `config_file_write` read and replace a whole file: `main`, `bridges` (bridge lines and sources with their headers and cookies) or `onion` (services with their secret keys). They need an encrypted connection. Proxy users have their own tools.
 
-Excluded `config_set` keys, each with the reason it stays local-only:
-
-- `listen` — the SOCKS5 bind addresses themselves; changing where the proxy listens is a network-exposure decision for the operator
-- `mcp-jack.enabled` — writable only as `false` through `mcp_jack_settings_set`; enabling mcp-jack or editing it under `config_set` requires a local config edit (also see the tool table above)
-- `mcp-jack.listen` — a bind address; any listener change widens the network surface and needs a privileged-port and exposure review
-- `mcp-jack.allow_non_loopback` — relaxing it would expose the management interface beyond loopback
-- `mcp-jack.encryption` — disabling it would silently downgrade management-channel security
-- `mcp-jack.audience` — changes who client tokens are accepted for, i.e. re-scopes the management surface
-- `mcp-jack.directory` — relocates server seeds, state, nonces and the audit log to a caller-chosen path
-- `auth.enabled` — auth policy is local-only; this switch is an Android-side affordance, not a desktop remote kill switch
-- `auth.users_file` — points credential material and authentication at an operator-chosen path
-- `log.targets` — per-target log levels (e.g. `log.targets.<crate>: debug`); raising a crate to debug can emit secret-bearing diagnostics that stream straight to the caller-visible log, so tuning stays local
-- `upstream.enabled`, `upstream.address`, `upstream.username`, `upstream.password` — changes where all egress is routed and embeds upstream proxy credentials, which must never be accepted from the remote side
-- `pre_proxies`, `post_proxies` — remote routing changes for client and egress traffic
-- `security.client_access.allowed_clients` — decides which client IPs may connect to the SOCKS5 listener; an access-control widening stays local
-- `log.file` — points log writes (and any secrets they contain) at an operator-chosen path; relatedly, `log.output: file` is refused for the same reason
-- `dns_server.listen` — a bind address; enabling the DNS server or changing its bind is a network-exposure decision — a listener on a privileged port (port 53 in particular) needs elevated rights and widens the network surface
-- `dns_server.custom_doh_providers` — caller-authored network endpoints: each entry carries an IP, hostname and path and would route DNS queries off-machine
-- `dns_server.client_access.allowed_clients` — decides which client IPs may query the local DNS listener; an access-control widening stays local
-- `dns_server.overrides` — writable only through `dns_overrides_set`, which validates the whole mask set at once (also see the tool table above)
-- `services[].address`, `services[].key` — onion-service identity material (the `.key` is the service's secret key; the onion file itself is documented as private): publishing or moving identities is a local decision
-- `dns_server.history_enabled`, `dns_server.prefetch_enabled` — the history records the queries that were made and prefetch issues background DNS requests before they are asked for, so both are more than passive observation and stay local-only
-- `watchdog.enabled` — only `false` is a local-only setting: remotely turning off the stale-channel watchdog would remove the self-healing rebuild path, so the decision stays with the operator (remote writes accept only `true`). Other `watchdog.*` and `warm_pool.*` keys beyond the bounds listed above are refused (each remaining field has an explicit bound check)
-
-In the sibling bridges file, raw bridge lines (`bridges.lines`) and per-source credential fields (`headers`, `cookies`, `allow_credentials_cross_origin`) are likewise never accepted remotely. Every key not listed anywhere in this section is refused with `Setting or value is not allowlisted`.
+Nothing is written that the server could not start with: the new text is loaded together with the other files and passes the validation of a start, launch overrides included. A valid change can still lock you out, for example `mcp-jack.enabled: false` or another `mcp-jack.listen`; `config_apply` rolls back only a configuration that does not start.
 
 `bridge_settings_set` writes into the sibling bridges file (`<config-stem>.bridges.ktav`), not the main configuration, and like the other mutation tools only takes effect after a restart; it does not trigger a bridge refresh or re-fetch, and no duplicate refresh occurs — any refresh still happens through the existing bridge-management path. Supported keys:
 
@@ -182,15 +151,13 @@ In the sibling bridges file, raw bridge lines (`bridges.lines`) and per-source c
 - `bridges.min_alive` — integer 0–128; `bridges.max_body_mib` — integer 1–64
 - `bridges.max_fails`, `bridges.max_circuit_fails` — integer 1–100000
 - `bridges.fail_window_mins`, `bridges.circuit_observation_window_mins` — integer 1–10080; `bridges.recheck_interval_mins` — integer 0–10080 (`0` disables the periodic re-probe task)
-- `bridges.sources` — an array of `{"label": ..., "url": ...}` objects selecting which fetch sources stay enabled. A caller may only *select* sources that already exist — an exact `label` + `url` match of a locally configured source, or an exact match of a built-in collector default. Callers cannot author new sources: headers, cookies and cross-origin redirect credentials (bearer tokens sent to whatever the URL resolves to) are never accepted from the remote side; the persisted source keeps its on-disk credential fields. At least one source must remain selected, up to 16
+- `bridges.sources` — an array of `{"label": ..., "url": ...}` objects selecting which fetch sources stay enabled. This tool only *selects* sources that already exist — an exact `label` + `url` match of a locally configured source, or an exact match of a built-in collector default; the persisted source keeps its on-disk credential fields. A new source goes through `config_file_write`. At least one source must remain selected, up to 16
 
-Every write is validated in a locked transaction against the freshly loaded on-disk configuration and then re-validated with the full startup validator (which also covers per-user custom pre/post routes the scalar checks cannot see) before anything is written. Like the shared checks above, this validation applies the same flag resolution and launch overrides as a same-launch restart. Bridge raw lines (`bridges.lines`) are bridge material, not a setting, and are never writable. The prospective checks for `onion_add` and `onion_change` also use these launch overrides.
+Every write is validated in a locked transaction against the freshly loaded on-disk configuration and then re-validated with the full startup validator (which also covers per-user custom pre/post routes the scalar checks cannot see) before anything is written. Like the shared checks above, this validation applies the same flag resolution and launch overrides as a same-launch restart. Bridge lines have their own tools, or `config_file_write`. The prospective checks for `onion_add` and `onion_change` also use these launch overrides.
 
-Onion-service targets added through the admin interface are literal loopback addresses, so a trusted admin can publish services pointing back into the local machine; the corresponding keys remain local. Onion *target* ports are checked against the active mcp-jack listen port and any configured mcp-jack port — including a wildcard port — and refused on match; other proxy bind ports are not considered. Other mcp-jack fields, including `mcp-jack.allow_non_loopback`, are also local-only.
+Onion-service targets added through the admin interface are literal loopback addresses, so a trusted admin can publish services pointing back into the local machine; the corresponding keys remain local. Onion *target* ports are checked against the active mcp-jack listen port and any configured mcp-jack port — including a wildcard port — and refused on match; other proxy bind ports are not considered.
 
 This is distinct from the existing, separately authenticated native credential-administration workflow; that workflow is unchanged.
-
-The admin interface cannot change protected mcp-jack settings: the mcp-jack bind address, encryption setting, audience, directory, or admin credentials.
 
 Mutation handling audits both intent and outcome with the verified caller identity. Mutation arguments are not logged. A mutation must not proceed if appending its intent to the audit log fails. If a dispatch times out or its outcome is otherwise ambiguous, inspect disk/state before retrying: the operation may have been applied even when its response was not received.
 

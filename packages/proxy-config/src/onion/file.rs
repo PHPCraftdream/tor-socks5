@@ -349,7 +349,7 @@ fn child<P: AsRef<str>>(path: &[P], key: &str) -> Vec<String> {
 /// mode 0600) before any byte of the secret is written, so no chmod here.
 /// On Windows there is no chmod; the file inherits the ACL of its directory,
 /// like every other file of the config.
-fn write_private_atomic(path: &Path, body: &str) -> Result<()> {
+pub(crate) fn write_private_atomic(path: &Path, body: &str) -> Result<()> {
     let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut guard = persist_lock::TempFileGuard::create(path, seq)?;
     guard.write_all(body.as_bytes())?;

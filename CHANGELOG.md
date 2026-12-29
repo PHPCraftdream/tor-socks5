@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `mcp-jack`: an administrator key now gives full control. `config_set` takes any setting of the main config, `config_file_read` and `config_file_write` read and replace the main, bridges and onion files, and `onion_remove` works remotely. A change the server would not start with is refused before anything is written.
 - `mcp-jack import NAME --public-key KEY [--admin] [--url URL]` registers a key that its owner made, so the private half never leaves the client. It prints the connection data as JSON, as netivri does; the Android app reads it.
 - `mcp-jack add` and `recover-admin` take `--url`: they then write one credential file with the address, the server key and the client key, which the Android app (and any mcp-jack client) imports. netivri writes the same format.
 - `mcp-jack`: the management listener can be reached through an onion service of the same machine, so it needs no open port. See docs/mcp-jack.md (Reach it through Tor).

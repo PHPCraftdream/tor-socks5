@@ -39,11 +39,15 @@ pub(super) fn run_with_launch(
         }
         Action::OnionRemove => {
             exact(fields, &["nickname"])?;
-            // mcp-jack-initiated deletion is refused: a live runtime can recreate
-            // the identity key, so removal must be performed by the local CLI
-            // (`onion remove <nickname> --yes`) while the service is stopped,
-            // which is the authoritative cleanup path.
-            Err("refused: stop the service, then run onion remove with --yes locally")
+            let nickname = nickname(fields)?;
+            Config::update_onion_services(path, |services| {
+                let before = services.len();
+                services.retain(|service| service.nickname != nickname);
+                anyhow::ensure!(services.len() < before, "no such service");
+                Ok(())
+            })
+            .map_err(|_| "Unable to remove the onion service; check its nickname")?;
+            Ok(json!({"success":true,"restart_required":true}))
         }
         Action::OnionAdd => {
             exact(
@@ -539,13 +543,16 @@ mod tests {
         );
     }
     #[test]
-    fn remove_is_refused_without_touching_file() {
+    fn remove_takes_out_one_service() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("config.ktav");
         std::fs::write(
             Config::onion_path(&path),
             "services: [\n\
-             \t## survivor note\n\
+             \t{\n\
+             \t\tnickname: one\n\
+             \t\tports: [ 80=127.0.0.1:8080 ]\n\
+             \t}\n\
              \t{\n\
              \t\tnickname: two\n\
              \t\tports: [ 80=127.0.0.1:8081 ]\n\
@@ -553,13 +560,11 @@ mod tests {
              ]\n",
         )
         .unwrap();
-        // Removal over mcp-jack is a static refusal; the file must not change
-        // whether or not the nickname exists. Sparse-comment preservation is
-        // covered by the config-layer tests for the local CLI path.
+        invoke(&path, Action::OnionRemove, json!({"nickname":"two"})).unwrap();
+        let left = Config::read_onion_services(&path).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].nickname, "one");
         let before = std::fs::read(Config::onion_path(&path)).unwrap();
-        let refused = invoke(&path, Action::OnionRemove, json!({"nickname":"two"})).unwrap_err();
-        assert!(refused.contains("--yes"), "{refused}");
-        assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
         assert!(invoke(&path, Action::OnionRemove, json!({"nickname":"missing"})).is_err());
         assert_eq!(std::fs::read(Config::onion_path(&path)).unwrap(), before);
     }
