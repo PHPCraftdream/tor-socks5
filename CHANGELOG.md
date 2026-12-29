@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CLI: `status` and `start` no longer call the previous server ready while a saved change is being applied; on Unix `stop`, `status` and `restart` reach an instance started from another session; `stop` and `restart` wait out a start or restart in progress; a long state path no longer prevents a start.
 - A repeated connection through the same proxy pool no longer rebuilds the pool identity.
 - The `resocks5-net` requirement is 0.6.1.
+- `mcp-jack import-credential FILE --out CONFIG` turns the one-file credential of `add --url` into the config and seed the client commands take, so a server can be managed from another computer. The log tools say that masking is partial, and the whole-file tools that they need an encrypted session.
+- Uninstall refuses while autostart entries of other configs point at the binary; publishing a release refuses surplus assets and checks the packaged archives; a custom mirror needs an explicit version.
 
 ## [0.3.0] - 2026-12-29
 

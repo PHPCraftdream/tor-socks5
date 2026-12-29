@@ -253,6 +253,15 @@ pub(crate) enum McpJackLocal {
         #[arg(long, requires = "enable", conflicts_with = "url")]
         onion: bool,
     },
+    /// Import an SDK transfer credential (offline, with no server config), validating its parts agree;
+    /// writes a private client config and sibling `.seed` file without overwrite.
+    ImportCredential {
+        /// Transfer credential from `add --url`, `recover-admin --url`, or netivri.
+        file: PathBuf,
+        /// Client config destination (the sibling `.seed` is also created).
+        #[arg(long, value_name = "CONFIG")]
+        out: PathBuf,
+    },
     /// Re-issue the mcp-jack server's admin credential (offline), appending
     /// a fresh admin config and sibling `.seed` file without replacing the
     /// existing admin identities.
@@ -278,6 +287,7 @@ info                              show the server's public connection info\n  \
 add <name> --out <file> [--admin] add a client config + .seed file (offline)\n  \
 recover-admin <name> --out <file> append a fresh admin config + .seed (offline)\n  \
 import <name> --public-key <key>  register a key made by its owner (offline; --admin, --url)\n  \
+import-credential <file> --out <config> validate SDK transfer and write config + .seed (no --config)\n  \
 import ... --enable [--onion]     also turn the management on, no config to edit\n  \
 add and recover-admin take --url <url>: one credential file for an app instead of the pair\n";
 
@@ -394,6 +404,33 @@ mod tests {
 
     #[cfg(not(target_os = "android"))]
     #[test]
+    fn mcp_jack_import_credential_parses_source_and_required_config() {
+        let cli = parse(&[
+            "tor-socks5",
+            "mcp-jack",
+            "import-credential",
+            "transfer.json",
+            "--out",
+            "client.json",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::McpJack {
+                local: Some(McpJackLocal::ImportCredential { file, out }),
+                ..
+            }) if file == std::path::Path::new("transfer.json") && out == std::path::Path::new("client.json")
+        ));
+        assert!(Cli::try_parse_from([
+            "tor-socks5",
+            "mcp-jack",
+            "import-credential",
+            "transfer.json"
+        ])
+        .is_err());
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
     fn mcp_jack_recover_admin_has_no_admin_flag_and_requires_out() {
         let cli = parse(&[
             "tor-socks5",
@@ -437,7 +474,7 @@ mod tests {
             .expect("mcp-jack is a subcommand")
             .render_help()
             .to_string();
-        for command in ["init", "info", "add", "recover-admin"] {
+        for command in ["init", "info", "add", "recover-admin", "import-credential"] {
             assert!(help.contains(command), "{help}");
         }
     }
@@ -451,6 +488,7 @@ mod tests {
             "info",
             "add <name> --out <file> [--admin]",
             "recover-admin",
+            "import-credential <file> --out <config>",
         ] {
             assert!(help.contains(command), "{help}");
         }
