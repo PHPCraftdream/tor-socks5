@@ -49,6 +49,8 @@ enum Tool {
     BridgeAdd,
     BridgeRemove,
     ConfigSet,
+    ConfigFileRead,
+    ConfigFileWrite,
     DnsOverridesSet,
     McpJackSettingsSet,
     BridgeSettingsSet,
@@ -79,6 +81,8 @@ const TOOLS: &[Tool] = &[
     Tool::BridgeAdd,
     Tool::BridgeRemove,
     Tool::ConfigSet,
+    Tool::ConfigFileRead,
+    Tool::ConfigFileWrite,
     Tool::DnsOverridesSet,
     Tool::McpJackSettingsSet,
     Tool::BridgeSettingsSet,
@@ -111,6 +115,8 @@ impl Tool {
             Self::BridgeAdd => "bridge_add",
             Self::BridgeRemove => "bridge_remove",
             Self::ConfigSet => "config_set",
+            Self::ConfigFileRead => "config_file_read",
+            Self::ConfigFileWrite => "config_file_write",
             Self::DnsOverridesSet => "dns_overrides_set",
             Self::McpJackSettingsSet => "mcp_jack_settings_set",
             Self::BridgeSettingsSet => "bridge_settings_set",
@@ -142,6 +148,8 @@ impl Tool {
             Self::BridgeAdd => BridgeAdd,
             Self::BridgeRemove => BridgeRemove,
             Self::ConfigSet => ConfigSet,
+            Self::ConfigFileRead => ConfigFileRead,
+            Self::ConfigFileWrite => ConfigFileWrite,
             Self::DnsOverridesSet => DnsOverridesSet,
             Self::McpJackSettingsSet => McpJackSettingsSet,
             Self::BridgeSettingsSet => BridgeSettingsSet,
@@ -165,14 +173,16 @@ impl Tool {
             Self::UserSetPool => "Replace a hop pool for a proxy user.",
             Self::OnionList => "List onion services.",
             Self::OnionAdd => "Add an onion service.",
-            Self::OnionRemove => "Removal is refused remotely; stop the proxy, then run tor-socks5 onion remove <nickname> --yes locally.",
+            Self::OnionRemove => "Remove an onion service and its key from the onion services file. Without a copy of the key its address is lost.",
             Self::OnionChange => "Modify an onion service.",
             Self::BridgeList => "List configured bridge identifiers.",
             Self::BridgeAdd => "Add a bridge line.",
             Self::BridgeRemove => "Remove a configured bridge by its opaque id.",
-            Self::ConfigSet => "Set a proxy configuration key.",
+            Self::ConfigSet => "Set any setting of the main config by its dotted name, such as conn_health.interval_secs. null restores the default.",
+            Self::ConfigFileRead => "Read a config file as it is, secrets included: main, bridges or onion.",
+            Self::ConfigFileWrite => "Replace a config file: main, bridges or onion. A text the server would not start with is refused.",
             Self::DnsOverridesSet => "Replace the DNS overrides.",
-            Self::McpJackSettingsSet => "Disable the mcp-jack management endpoint; accepts only enabled=false.",
+            Self::McpJackSettingsSet => "Turn the mcp-jack management endpoint on or off. Off cuts this connection at the next start.",
             Self::BridgeSettingsSet => "Set a bridge pool setting by allowlisted bridges.* key.",
             Self::PoolList => "List the proxies of the pre and post pools in use with their health. No credentials.",
             Self::PoolQuarantine => "Take a pool proxy out of rotation now; background probes bring it back. Not persisted.",
@@ -190,6 +200,8 @@ impl Tool {
             Self::BridgeAdd => &["line"],
             Self::BridgeRemove => &["id"],
             Self::ConfigSet => &["key", "value"],
+            Self::ConfigFileRead => &["file"],
+            Self::ConfigFileWrite => &["file", "text"],
             Self::DnsOverridesSet => &["overrides"],
             Self::McpJackSettingsSet => &["enabled"],
             Self::BridgeSettingsSet => &["key", "value"],
@@ -230,8 +242,12 @@ impl Tool {
             Self::BridgeAdd => json!({"line":{"type":"string"}}),
             Self::BridgeRemove => json!({"id":{"type":"string"}}),
             Self::ConfigSet => json!({"key":{"type":"string"},"value":{}}),
+            Self::ConfigFileRead => json!({"file":{"enum":["main","bridges","onion"]}}),
+            Self::ConfigFileWrite => {
+                json!({"file":{"enum":["main","bridges","onion"]},"text":{"type":"string"}})
+            }
             Self::DnsOverridesSet => json!({"overrides":{"type":"array"}}),
-            Self::McpJackSettingsSet => json!({"enabled":{"enum":[false]}}),
+            Self::McpJackSettingsSet => json!({"enabled":{"type":"boolean"}}),
             Self::BridgeSettingsSet => json!({"key":{"type":"string"},"value":{}}),
             Self::LogTail | Self::LogSearch => {
                 return json!({"name":self.name(),"description":description,"inputSchema":logs::schema(matches!(self, Self::LogTail))})
@@ -381,6 +397,8 @@ impl Tools {
                 | Tool::UserSetPool
                 | Tool::BridgeAdd
                 | Tool::BridgeRemove
+                | Tool::ConfigFileRead
+                | Tool::ConfigFileWrite
         ) && !identity.encrypted()
         {
             return Err("Transport must be encrypted for credential changes");

@@ -37,6 +37,8 @@ pub(super) enum Action {
     BridgeAdd,
     BridgeRemove,
     ConfigSet,
+    ConfigFileRead,
+    ConfigFileWrite,
     DnsOverridesSet,
     McpJackSettingsSet,
     BridgeSettingsSet,
@@ -139,9 +141,11 @@ pub(super) fn run(
         Action::BridgeList | Action::BridgeAdd | Action::BridgeRemove => {
             bridges::run(path, action, args)
         }
-        Action::ConfigSet | Action::DnsOverridesSet | Action::McpJackSettingsSet => {
-            settings::run(path, action, args)
-        }
+        Action::ConfigSet
+        | Action::ConfigFileRead
+        | Action::ConfigFileWrite
+        | Action::DnsOverridesSet
+        | Action::McpJackSettingsSet => settings::run(path, action, args, launch),
         Action::BridgeSettingsSet => bridge_settings::run(path, args, launch),
         Action::ConfigApply => launch::check_saved(path, startup, args, launch),
     }
