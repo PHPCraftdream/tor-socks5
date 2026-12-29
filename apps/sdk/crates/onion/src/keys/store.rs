@@ -29,6 +29,46 @@ use tor_keymgr::{ArtiNativeKeystore, KeyMgr, KeyMgrBuilder, KeystoreSelector};
 use tor_llcrypto::rng::CautiousRng;
 use zeroize::Zeroizing;
 
+#[cfg(test)]
+thread_local! {
+    static CLEANUP_FAULT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn inject_cleanup_fault(fault: Option<&'static str>) {
+    CLEANUP_FAULT.with(|slot| slot.set(fault));
+}
+
+#[cfg(test)]
+fn take_cleanup_fault(fault: &'static str) -> bool {
+    if CLEANUP_FAULT.with(|slot| slot.get()) == Some(fault) {
+        CLEANUP_FAULT.with(|slot| slot.take());
+        true
+    } else {
+        false
+    }
+}
+
+fn cleanup_read_dir_result(
+    result: std::io::Result<std::fs::ReadDir>,
+) -> std::io::Result<std::fs::ReadDir> {
+    #[cfg(test)]
+    if take_cleanup_fault("directory") {
+        return Err(std::io::Error::other("injected read_dir failure"));
+    }
+    result
+}
+
+fn cleanup_entry_result(
+    result: std::io::Result<std::fs::DirEntry>,
+) -> std::io::Result<std::fs::DirEntry> {
+    #[cfg(test)]
+    if take_cleanup_fault("entry") {
+        return Err(std::io::Error::other("injected read_dir entry failure"));
+    }
+    result
+}
+
 use super::specifier::{HsIdKeypairSpecifier, HsIdPublicKeySpecifier};
 use tor_persist::hsnickname::{HsNickname, InvalidNickname};
 
@@ -67,12 +107,51 @@ pub enum KeysError {
     /// The derived address does not match the address the key source claimed.
     #[error("address mismatch; key not saved")]
     AddressMismatch,
+    /// The configuration change committed, but keystore cleanup is pending.
+    #[error(transparent)]
+    CommittedCleanupPending(#[from] CleanupPending),
     /// Anything else, with its original context chain.
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
 }
 
-/// File-name prefix of the identity keypair inside `hss/<nickname>/`.
+/// A post-publication cleanup proof, bound to the canonical process-store
+/// identity that the operation was allowed to remove.
+#[derive(Debug, thiserror::Error)]
+#[error("service {nickname:?} was committed; keystore cleanup is pending: {reason}")]
+pub struct CleanupPending {
+    /// Canonical keystore root that originated this cleanup proof.
+    origin: PathBuf,
+    nickname: String,
+    address: String,
+    reason: String,
+}
+
+impl CleanupPending {
+    pub(crate) fn new(origin: PathBuf, nickname: String, address: String, reason: String) -> Self {
+        Self {
+            origin,
+            nickname,
+            address,
+            reason,
+        }
+    }
+
+    /// Canonical keystore root that originated this proof.
+    pub(crate) fn origin(&self) -> &Path {
+        &self.origin
+    }
+
+    /// Service nickname whose configuration was committed.
+    pub fn nickname(&self) -> &str {
+        &self.nickname
+    }
+    /// Address of the process keystore copy whose cleanup is pending.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+}
+
 const IDENTITY_FILE_PREFIX: &str = "ks_hs_id.";
 /// Extension the Arti native keystore uses for expanded ed25519 keypairs.
 const EXPANDED_PRIVATE_EXT: &str = "ed25519_expanded_private";
@@ -209,6 +288,36 @@ pub fn identity_file(keystore_dir: &Path, nick: &HsNickname) -> Option<PathBuf> 
         })
 }
 
+pub(crate) fn identity_file_fallible(
+    keystore_dir: &Path,
+    nick: &HsNickname,
+) -> Result<Option<PathBuf>, KeysError> {
+    let Some(dir) = service_dir(keystore_dir, nick) else {
+        return Ok(None);
+    };
+    let entries = match cleanup_read_dir_result(std::fs::read_dir(&dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("reading {}", dir.display()))
+                .into());
+        }
+    };
+    for entry in entries {
+        let entry = cleanup_entry_result(entry)
+            .with_context(|| format!("reading entry in {}", dir.display()))?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(IDENTITY_FILE_PREFIX))
+        {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
 /// Remove every key of `nick` (the whole `hss/<nickname>` directory).
 pub fn remove_all(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysError> {
     let dir = service_dir(keystore_dir, nick).context("reading the keystore directory")?;
@@ -217,6 +326,126 @@ pub fn remove_all(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysErro
     }
     Ok(std::fs::remove_dir_all(&dir)
         .with_context(|| format!("removing keystore entry {}", dir.display()))?)
+}
+
+/// Deterministic quarantine path for a previously checked identity.
+///
+/// Nicknames are validated [`HsNickname`] values, and addresses are derived
+/// internally from the keystore identity. Keep the path component restricted
+/// to ASCII letters, digits, and dots.
+pub(crate) fn quarantine_path(keystore_dir: &Path, nick: &HsNickname, address: &str) -> PathBuf {
+    assert!(address
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'));
+    keystore_dir
+        .join("hss")
+        .join(format!(".onion-cleanup-{nick}-{address}"))
+}
+
+/// Address-checked operations call this under the keystore mutation lock.
+/// A leftover quarantine is finished first; the live identity is still checked.
+pub(crate) fn remove_all_with_quarantine(
+    keystore_dir: &Path,
+    nick: &HsNickname,
+    expected_address: &str,
+) -> Result<(), anyhow::Error> {
+    let quarantine = quarantine_path(keystore_dir, nick, expected_address);
+    let hss = keystore_dir.join("hss");
+    match std::fs::symlink_metadata(&hss) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(anyhow::anyhow!(
+                "refusing non-directory or symlink keystore hss path {}",
+                hss.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("checking keystore hss path {}", hss.display())));
+        }
+    }
+    match std::fs::symlink_metadata(&quarantine) {
+        Ok(_) => remove_quarantined_dir(&quarantine)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context(format!("checking quarantine path {}", quarantine.display())));
+        }
+    }
+
+    let Some(_file) = identity_file_fallible(keystore_dir, nick)? else {
+        return Ok(());
+    };
+    let keymgr = open(keystore_dir)?;
+    let matches = address(&keymgr, nick)?.as_deref() == Some(expected_address);
+    drop(keymgr);
+    if !matches {
+        return Ok(());
+    }
+
+    let dir = service_dir(keystore_dir, nick).context("reading the keystore directory")?;
+    let metadata = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("checking keystore entry {}", dir.display()))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(anyhow::anyhow!(
+            "refusing non-directory keystore entry {}",
+            dir.display()
+        ));
+    }
+    // The mutation lock excludes another onion operation; rename keeps any
+    // later live identity separate from recursive deletion of this one.
+    std::fs::rename(&dir, &quarantine)
+        .with_context(|| format!("quarantining keystore entry {}", dir.display()))?;
+    cleanup_remove_dir_all(&quarantine).context(format!(
+        "removing quarantined keystore entry {}",
+        quarantine.display()
+    ))
+}
+
+/// Delete only the already-renamed directory. A failure can leave a partial
+/// tree, but it can no longer affect a newer identity at the live path.
+pub(crate) fn remove_quarantined_dir(path: &Path) -> Result<(), KeysError> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(anyhow::Error::new(error)
+                .context("checking quarantine path")
+                .into());
+        }
+        Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => {
+            return Err(anyhow::anyhow!(
+                "refusing non-directory quarantine path {}",
+                path.display()
+            )
+            .into());
+        }
+        Ok(_) => {}
+    }
+    cleanup_remove_dir_all(path)
+}
+
+fn cleanup_remove_dir_all(path: &Path) -> Result<(), KeysError> {
+    #[cfg(test)]
+    if take_cleanup_fault("partial_removal") {
+        let identity = std::fs::read_dir(path)
+            .context("enumerating quarantined directory for injected fault")?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .find(|entry| {
+                entry
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(IDENTITY_FILE_PREFIX))
+            });
+        if let Some(identity) = identity {
+            std::fs::remove_file(identity)
+                .context("removing identity for injected partial deletion fault")?;
+        }
+        return Err(anyhow::anyhow!("injected partial recursive deletion failure").into());
+    }
+    Ok(std::fs::remove_dir_all(path)
+        .with_context(|| format!("removing quarantined directory {}", path.display()))?)
 }
 
 /// Parse `bytes` as an Arti-keystore identity key file.
@@ -348,7 +577,7 @@ pub fn write_secret_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), K
         Err(error) => {
             return Err(anyhow::Error::new(error)
                 .context(format!("creating {}", path.display()))
-                .into())
+                .into());
         }
     };
     file.write_all(bytes).map_err(anyhow::Error::new)?;
@@ -356,7 +585,21 @@ pub fn write_secret_file(path: &Path, bytes: &[u8], force: bool) -> Result<(), K
     Ok(())
 }
 
-/// `hss/<nickname>` inside the keystore, if the keystore root is readable.
+/// Existing address of `nick` without creating the keystore when it is absent.
+pub(crate) fn address_if_open(
+    keystore_dir: &Path,
+    nick: &HsNickname,
+) -> Result<Option<String>, KeysError> {
+    if !keystore_dir
+        .try_exists()
+        .with_context(|| format!("checking {}", keystore_dir.display()))?
+    {
+        return Ok(None);
+    }
+    let keymgr = open(keystore_dir)?;
+    address(&keymgr, nick)
+}
+
 fn service_dir(keystore_dir: &Path, nick: &HsNickname) -> Option<PathBuf> {
     Some(keystore_dir.join("hss").join(nick.to_string()))
 }

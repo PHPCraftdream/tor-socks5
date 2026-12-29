@@ -4,7 +4,7 @@
 //! performs a heal must not re-trigger on the immediately following ticks,
 //! while after the cooldown expires the next qualifying tick acts again.
 //!
-//! Both tests run on tokio's paused clock (virtual `check_interval` ticks,
+//! These tests run on tokio's paused clock (virtual `check_interval` ticks,
 //! no wall-clock waiting) against a real `TorTunnel` that never bootstraps:
 //! its `terminate_all_channels` fails (no live `ChanMgr`), which surfaces as
 //! `HealOutcome::TerminateFailed` — the observable "action" per tick. All
@@ -133,11 +133,6 @@ async fn watchdog_publishes_one_status_snapshot_per_tick() {
 /// action total), and after the cooldown expires the next qualifying tick
 /// acts again (`consecutive_failures` moves to 2).
 ///
-/// The cooldown compares `std::time::Instant`, which tokio's paused clock
-/// cannot move; the expiry leg therefore advances REAL time by 3 s on a
-/// blocking thread (cooldown 1 s — a 3x margin) while the executor keeps
-/// running suppressed virtual ticks.
-///
 /// ROLLBACK THAT FAILS THIS: losing the `last_rebuild` cooldown gate makes
 /// every qualifying tick heal again (`consecutive_failures` reaches 2+ on
 /// the second tick instead of staying 1); skipping the counter bump on a
@@ -151,7 +146,7 @@ async fn cooldown_suppresses_repeat_heals_until_expiry() {
     let watchdog_cfg = WatchdogConfig {
         check_interval_secs: 1,
         stale_after_secs: 0,
-        rebuild_cooldown_secs: 1,
+        rebuild_cooldown_secs: 60,
         ..Default::default()
     };
     arm_failing_heal_canary(&handle);
@@ -184,9 +179,11 @@ async fn cooldown_suppresses_repeat_heals_until_expiry() {
     // Inside the cooldown: more fully-qualifying ticks must not act. Ticks
     // publish `checks_started` without touching the heal state, so the
     // heal-related fields stay frozen at their post-heal values.
+    let mut checks = snapshot.checks_started;
     for _ in 0..3 {
         record_three_attempts(&handle);
-        let snapshot = wait_for(&mut run, |s| s.checks_started > snapshot.checks_started).await;
+        let snapshot = wait_for(&mut run, |s| s.checks_started > checks).await;
+        checks = snapshot.checks_started;
         assert_eq!(
             snapshot.consecutive_failures, 1,
             "cooldown must suppress repeat heals"
@@ -197,11 +194,7 @@ async fn cooldown_suppresses_repeat_heals_until_expiry() {
         ));
     }
 
-    // Cooldown expiry: real time (3 s) past the 1 s cooldown, with the
-    // executor free to run suppressed virtual ticks meanwhile.
-    tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(3)))
-        .await
-        .expect("blocking sleep joined");
+    tokio::time::advance(Duration::from_secs(60)).await;
     record_three_attempts(&handle);
     let snapshot = wait_for(&mut run, |s| s.consecutive_failures >= 2).await;
     assert_eq!(
@@ -211,4 +204,34 @@ async fn cooldown_suppresses_repeat_heals_until_expiry() {
 
     token.cancel();
     run.join.await.expect("watchdog joins after cancel");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_joins_watchdog_during_pending_pre_readiness() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proxy.ktav");
+    let handle = handle_with_seeded_alive_bridge(&dir, &path);
+    handle.set_active_bridges(vec![
+        "192.0.2.41:443 5555555555555555555555555555555555555555"
+            .parse()
+            .unwrap(),
+    ]);
+    let entered = handle.health().pending_pre.get_or_init(Notify::new);
+    let token = CancellationToken::new();
+    let cfg = WatchdogConfig {
+        check_interval_secs: 1,
+        stale_after_secs: 0,
+        ..Default::default()
+    };
+    let mut run = spawn_tor_watchdog(handle.clone(), path, cfg, token.clone()).unwrap();
+    wait_for(&mut run, |s| s.checks_started >= 1).await;
+    record_three_attempts(&handle);
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("pre probe started");
+    let pending_since = tokio::time::Instant::now();
+    token.cancel();
+    run.join.await.expect("watchdog joins during pre readiness");
+    assert_eq!(pending_since.elapsed(), Duration::ZERO);
+    assert!(run.status.borrow().last_heal.is_none());
 }

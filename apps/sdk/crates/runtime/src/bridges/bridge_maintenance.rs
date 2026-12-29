@@ -20,8 +20,12 @@ use crate::tor_watchdog::TorHandle;
 
 #[path = "bridge_maintenance/channel_probe.rs"]
 mod channel_probe;
+#[path = "bridge_maintenance/pre/refresh.rs"]
+mod pre_refresh;
 #[path = "bridge_maintenance/prune_dead.rs"]
 mod prune_dead;
+
+use pre_refresh::refresh_pre_with_pt;
 
 /// Test access to the channel-probe fallback store read (H15/TS19).
 /// Consumers live in cfg(test) ts19_tests, so gate on cfg(test) only:
@@ -317,7 +321,16 @@ async fn refresh_with_pt(
         return Ok(());
     };
     if let Some(Some(endpoint)) = tor.configured_pre_endpoint() {
-        return refresh_pre_with_pt(handle, path, active, &cfg, &tor, endpoint, pt_binary).await;
+        return refresh_pre_with_pt(
+            handle,
+            path,
+            active,
+            (&cfg, pt_binary),
+            &tor,
+            endpoint,
+            channel_cursor,
+        )
+        .await;
     }
     if active.pre_endpoint.is_some() {
         anyhow::bail!("unknown route of the live client");
@@ -430,50 +443,12 @@ async fn refresh_pre(
         handle,
         path,
         active,
-        cfg,
+        (cfg, &crate::pt::PtBinary::Environment),
         tor,
         endpoint,
-        &crate::pt::PtBinary::Environment,
+        &mut 0,
     )
     .await
-}
-
-async fn refresh_pre_with_pt(
-    handle: &TorHandle,
-    path: &Path,
-    active: &mut Settings,
-    cfg: &Config,
-    tor: &arti_wrapper::TorTunnel,
-    endpoint: &arti_wrapper::Socks5PreEndpoint,
-    pt_binary: &crate::pt::PtBinary,
-) -> Result<()> {
-    let configured = cfg.pre_proxies.as_ref().is_some_and(|pool| {
-        pool.members()
-            .iter()
-            .any(|member| &arti_wrapper::Socks5PreEndpoint::from_pool_member(member) == endpoint)
-    });
-    if !configured || active.pre_endpoint.as_ref() != Some(endpoint) {
-        anyhow::bail!("pre endpoint change requires a restart");
-    }
-    if cfg.upstream.enabled {
-        anyhow::bail!("pre endpoint is incompatible with upstream");
-    }
-    let validated = crate::tor_setup::restricted_owner_settings(cfg, path, pt_binary)?;
-    let mut selected = active.clone();
-    selected.bridges = validated.bridges;
-    use futures::StreamExt;
-    let ready: Vec<_> = futures::stream::iter(selected.bridges.iter().take(30).cloned())
-        .map(|bridge| async move { pre_channel_ready(tor, &bridge).await.then_some(bridge) })
-        .buffered(8)
-        .filter_map(|bridge| async move { bridge })
-        .collect()
-        .await;
-    if ready.is_empty() {
-        anyhow::bail!("no confirmed channels via the pre endpoint; keeping the current route");
-    }
-    selected.bridges = ready;
-    activate(handle, active, selected, tor)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -678,7 +653,7 @@ fn compute_deficit(min_alive: usize, healthy: usize) -> usize {
 mod real_channel_tests;
 
 #[cfg(test)]
-#[path = "bridge_maintenance/pre_tests.rs"]
+#[path = "bridge_maintenance/pre/tests.rs"]
 mod pre_tests;
 
 #[cfg(test)]

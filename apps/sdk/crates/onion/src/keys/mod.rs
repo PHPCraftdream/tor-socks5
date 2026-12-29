@@ -27,10 +27,12 @@ pub(crate) use identity::ensure;
 pub use identity::{prepare_all, PreparationFailure, PreparedService};
 pub use ops::{
     create_service, create_service_with_group, export_identity, identity_exists, import_identity,
-    import_identity_with_group, list_services, remove_service, show_service, GroupSpec,
-    NewIdentity, Recorded,
+    import_identity_with_group, list_services, remove_service, retry_committed_cleanup,
+    show_service, GroupSpec, NewIdentity, Recorded,
 };
-pub use store::{address, address_of, decode_key, encode_key, lock, nickname, KeysError};
+pub use store::{
+    address, address_of, decode_key, encode_key, lock, nickname, CleanupPending, KeysError,
+};
 
 #[cfg(any(test, feature = "test-seams"))]
 pub use specifier::{HsIdKeypairSpecifier, HsIdPublicKeySpecifier};

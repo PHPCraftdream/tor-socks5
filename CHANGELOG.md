@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Pre-proxy bridge maintenance keeps the configured transport bridges instead of replacing the list with the plain bridges that answered; a pool of transports only is reported as unsupported and left alone.
+- The Tor watchdog's readiness check has one deadline and stops on shutdown, no longer resets channels that recovered meanwhile, checks the candidates in turn, and keeps a configured cooldown longer than 30 minutes.
+- Android proxy chains: a connection keeps the route that verified its password, recovery probes are bounded and blame a proxy only for its own hop, a login or password too long for SOCKS5 no longer replaces a working chain, and early HTTP data has a deadline.
+- Onion identity changes report a key cleanup that failed after the file was written, and it can be retried.
+- Saving a loaded configuration without onion services removes them, the config migration publishes a complete backup or none, and resetting a setting that does not exist is refused.
+- DNS: after a clock correction a restored cache entry is no longer offered for longer than it has left.
+- A statistics row with invalid UTF-8 is discarded instead of disabling statistics and popular prefetch.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

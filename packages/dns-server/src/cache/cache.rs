@@ -1,6 +1,6 @@
 //! Bounded, packet-aware DNS cache. Lock order: save gate, then entries.
-//! Packet bytes and original timestamps are immutable; reads age a decoded copy.
-//! Persistence never writes an aged copy or restamps the original resolution.
+//! Packet bytes and original timestamps are immutable; reads and shortened saves age a copy.
+//! Persistence preserves the original resolution stamp and never changes live packets.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -180,6 +180,35 @@ impl Entry {
     }
 }
 
+fn age_message(query: &Query, message: &mut Message, seconds: u32) {
+    normalize_negative_soa_ttl(query, message);
+    for record in message
+        .answers
+        .iter_mut()
+        .chain(&mut message.authorities)
+        .chain(&mut message.additionals)
+    {
+        if record.record_type() != RecordType::OPT {
+            record.decrement_ttl(seconds);
+        }
+    }
+}
+
+fn age_packet(packet: &[u8], seconds: u32) -> Option<Arc<[u8]>> {
+    let mut message = Message::from_vec(packet).ok()?;
+    let query = message.queries.first()?.clone();
+    age_message(&query, &mut message, seconds);
+    let encoded = message.to_vec().ok()?;
+    if encoded.len() > MAX_PACKET {
+        return None;
+    }
+    let decoded = Message::from_vec(&encoded).ok()?;
+    if decoded != message || !record_ttls(&decoded).eq(record_ttls(&message)) {
+        return None;
+    }
+    Some(encoded.into())
+}
+
 fn record_ttls(message: &Message) -> impl Iterator<Item = u32> + '_ {
     message
         .answers
@@ -258,17 +287,7 @@ impl DnsCache {
         let age = entry.age(now, instant);
         let mut message = Message::from_vec(&entry.packet).ok()?;
         let seconds = u32::try_from(age.as_secs()).unwrap_or(u32::MAX);
-        normalize_negative_soa_ttl(query, &mut message);
-        for record in message
-            .answers
-            .iter_mut()
-            .chain(&mut message.authorities)
-            .chain(&mut message.additionals)
-        {
-            if record.record_type() != RecordType::OPT {
-                record.decrement_ttl(seconds);
-            }
-        }
+        age_message(query, &mut message, seconds);
         Some(ResolvedAnswer {
             message,
             ttl: entry.ttl.saturating_sub(age),
@@ -363,7 +382,8 @@ impl DnsCache {
         )
     }
 
-    /// Atomically save original packets/stamps on the blocking pool.
+    /// Save a packet snapshot with its original resolution stamp on the blocking pool.
+    /// A shortened persisted lease also ages the snapshot's ordinary RR TTLs.
     /// cancel-safe: publication already scheduled continues if the caller drops
     /// this future. The worker owns the save permit until rename completes, so
     /// cancellation cannot let an older snapshot overwrite a newer save.
@@ -390,9 +410,8 @@ impl DnsCache {
             let (snapshot, generation, unchanged, clamped_snapshot) = {
                 let mut entries = lock_entries(&entries);
                 entries.expire(now, instant);
-                // Skip only when wall time has not rolled back relative to monotonic
-                // age beyond the 1 ms sampling tolerance. Ageing remains safe because
-                // the snapshot lease includes elapsed monotonic loss.
+                // Skip only when wall time covers monotonic elapsed time within the
+                // sampling tolerance; otherwise the disk snapshot needs a shorter lease.
                 let unchanged = entries.saved.as_ref().is_some_and(
                     |(saved_path, saved_generation, saved_wall, saved_instant)| {
                         saved_path == &path
@@ -410,22 +429,8 @@ impl DnsCache {
                         .entries
                         .values()
                         .any(|entry| wall_age(entry.resolved_at, now).is_none());
-                let snapshot = (!unchanged).then(|| {
-                    entries
-                        .entries
-                        .values()
-                        .map(|entry| {
-                            let mut snapshot = entry.clone();
-                            // If wall time moved backward, persist the monotonic loss
-                            // as a shorter lease, keeping the original packet/stamp.
-                            let wall = wall_age(entry.resolved_at, now).unwrap_or_default();
-                            snapshot.ttl = entry
-                                .ttl
-                                .min(entry.remaining(now, instant).saturating_add(wall));
-                            snapshot
-                        })
-                        .collect::<Vec<_>>()
-                });
+                let snapshot =
+                    (!unchanged).then(|| entries.entries.values().cloned().collect::<Vec<_>>());
                 (snapshot, generation, unchanged, clamped_snapshot)
             };
             #[cfg(test)]
@@ -439,10 +444,22 @@ impl DnsCache {
             if unchanged {
                 return Ok(());
             }
-            disk::save(
-                &path,
-                snapshot.as_deref().expect("changed save has snapshot"),
-            )?;
+            let mut snapshot = snapshot.expect("changed save has snapshot");
+            for entry in &mut snapshot {
+                let wall = wall_age(entry.resolved_at, now).unwrap_or_default();
+                let ttl = entry
+                    .ttl
+                    .min(entry.remaining(now, instant).saturating_add(wall));
+                let delta = entry.ttl.saturating_sub(ttl);
+                entry.ttl = ttl;
+                // Whole seconds only, as a live read ages a record.
+                if delta.as_secs() > 0 {
+                    let seconds = u32::try_from(delta.as_secs()).unwrap_or(u32::MAX);
+                    entry.packet = age_packet(&entry.packet, seconds)
+                        .ok_or_else(|| std::io::Error::other("cache packet aging failed"))?;
+                }
+            }
+            disk::save(&path, &snapshot)?;
             let mut entries = lock_entries(&entries);
             if entries.generation == generation {
                 entries.saved = (!clamped_snapshot).then_some((path, generation, now, instant));

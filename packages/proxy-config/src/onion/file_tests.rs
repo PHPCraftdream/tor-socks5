@@ -85,6 +85,82 @@ fn services_roundtrip_with_key_and_address_through_the_file() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn loaded_snapshot_marks_the_onion_snapshot_loaded_and_clear_saves_it(create_default: bool) {
+    let tag = if create_default {
+        "create-default-loaded-empty"
+    } else {
+        "from-file-loaded-empty"
+    };
+    let dir = tmp_dir(tag);
+    let path = dir.join("tor-socks5.ktav");
+    let mut service = entry("web", None, None);
+    service.enabled = true;
+    let services = [service];
+    Config::write_onion_services(&path, &services).unwrap();
+    with_note(&path, "keep this operator comment");
+
+    if !create_default {
+        fs::write(&path, "listen: 127.0.0.1:1080\n").unwrap();
+    }
+    let mut config = if create_default {
+        Config::create_default(&path)
+    } else {
+        Config::from_file(&path)
+    }
+    .unwrap();
+    assert_eq!(config.onion_services, services);
+    assert!(config.onion_services[0].enabled);
+    config.onion_services.clear();
+    config.write(&path).unwrap();
+
+    let reloaded = Config::from_file(&path).unwrap();
+    assert!(reloaded.onion_services.is_empty());
+    let text = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    assert!(text.contains("## keep this operator comment"), "{text}");
+    assert!(!text.contains("nickname: web"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_default_marks_the_onion_snapshot_loaded_and_clear_saves_it() {
+    loaded_snapshot_marks_the_onion_snapshot_loaded_and_clear_saves_it(true);
+}
+
+#[test]
+fn from_file_marks_the_onion_snapshot_loaded_and_clear_saves_it() {
+    loaded_snapshot_marks_the_onion_snapshot_loaded_and_clear_saves_it(false);
+}
+
+#[test]
+fn a_loaded_empty_snapshot_does_not_create_an_onion_sibling() {
+    let dir = tmp_dir("loaded-empty-missing-sibling");
+    let path = dir.join("tor-socks5.ktav");
+    fs::write(&path, "listen: 127.0.0.1:1080\n").unwrap();
+    let config = Config::from_file(&path).unwrap();
+    assert!(config.onion_services.is_empty());
+    assert!(!Config::onion_path(&path).exists());
+
+    config.write(&path).unwrap();
+
+    assert!(!Config::onion_path(&path).exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_default_main_only_save_leaves_an_unmanaged_onion_sibling_alone() {
+    let dir = tmp_dir("unmanaged-sibling");
+    let path = dir.join("tor-socks5.ktav");
+    let onion_path = Config::onion_path(&path);
+    let hand = "## unmanaged sibling\nservices: [\n\t{\n\t\tnickname: web\n\t\tports: [ 80=127.0.0.1:8080 ]\n\t}\n]\n";
+    fs::write(&path, "listen: 127.0.0.1:1080\n").unwrap();
+    fs::write(&onion_path, hand).unwrap();
+
+    Config::default().write(&path).unwrap();
+
+    assert_eq!(fs::read_to_string(&onion_path).unwrap(), hand);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_main_config_does_not_carry_the_services() {
     let dir = tmp_dir("main");

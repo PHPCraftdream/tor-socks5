@@ -19,7 +19,7 @@ use tor_llcrypto::pk::ed25519::ExpandedKeypair;
 use tor_persist::hsnickname::HsNickname;
 use zeroize::Zeroizing;
 
-use super::store::{self, KeysError};
+use super::store::{self, CleanupPending, KeysError};
 
 /// Circuit length a new entry starts with (the config default).
 const DEFAULT_CIRCUIT_HOPS: u8 = 4;
@@ -321,6 +321,14 @@ pub fn remove_service(
     // process copy until the config commit succeeds. A failed cleanup leaves
     // the service and its key intact and can be retried.
     forget_group_keystore_copies(keystore_dir, &nick)?;
+    let expected_address = store::address_if_open(keystore_dir, &nick)?;
+    let cleanup_origin = expected_address
+        .as_ref()
+        .map(|_| {
+            std::fs::canonicalize(keystore_dir)
+                .with_context(|| format!("canonicalizing keystore {}", keystore_dir.display()))
+        })
+        .transpose()?;
     let removed = Config::update_onion_services(config_path, |services| {
         let before = services.len();
         services.retain(|entry| entry.nickname != name);
@@ -329,7 +337,16 @@ pub fn remove_service(
     if !removed {
         return Err(KeysError::NotFound(name));
     }
-    forget_process_keystore_copy(keystore_dir, &nick)?;
+    if let (Some(address), Some(origin)) = (expected_address, cleanup_origin) {
+        forget_process_keystore_copy(&origin, &nick, &address).map_err(|error| {
+            KeysError::CommittedCleanupPending(CleanupPending::new(
+                origin,
+                nick.to_string(),
+                address,
+                error.to_string(),
+            ))
+        })?;
+    }
     Ok(())
 }
 
@@ -364,6 +381,14 @@ fn record_identity(
     // Clear all group copies before committing any identity mutation, while
     // the process copy remains available until the config write succeeds.
     forget_group_keystore_copies(keystore_dir, nick)?;
+    let cleanup_address = store::address_if_open(keystore_dir, nick)?;
+    let cleanup_origin = cleanup_address
+        .as_ref()
+        .map(|_| {
+            std::fs::canonicalize(keystore_dir)
+                .with_context(|| format!("canonicalizing keystore {}", keystore_dir.display()))
+        })
+        .transpose()?;
     let ports_enabled = Config::update_onion_services(config_path, |services| {
         let service = services.iter_mut().find(|entry| entry.nickname == name);
         match service {
@@ -403,18 +428,54 @@ fn record_identity(
             }
         }
     })?;
-    forget_process_keystore_copy(keystore_dir, nick)?;
+    if let (Some(origin), Some(cleanup_address)) = (cleanup_origin, cleanup_address) {
+        forget_process_keystore_copy(&origin, nick, &cleanup_address).map_err(|error| {
+            KeysError::CommittedCleanupPending(CleanupPending::new(
+                origin,
+                nick.to_string(),
+                cleanup_address,
+                error.to_string(),
+            ))
+        })?;
+    }
     Ok(ports_enabled)
 }
 
-/// Drop `nick`'s process keystore copy after the config commit. Group copies
-/// have already been cleared by the caller while the process copy remained
-/// available as the recovery source.
-fn forget_process_keystore_copy(keystore_dir: &Path, nick: &HsNickname) -> Result<(), KeysError> {
-    if store::identity_file(keystore_dir, nick).is_some() {
-        store::remove_all(keystore_dir, nick)?;
+/// Retry cleanup using only the proof returned by the committed operation.
+pub fn retry_committed_cleanup(
+    keystore_dir: &Path,
+    pending: &super::store::CleanupPending,
+) -> Result<(), KeysError> {
+    let nick = store::nickname(pending.nickname())?;
+    let canonical_dir = std::fs::canonicalize(keystore_dir)
+        .with_context(|| format!("canonicalizing keystore {}", keystore_dir.display()))?;
+    if canonical_dir != pending.origin() {
+        return Err(anyhow::anyhow!(
+            "cleanup proof belongs to keystore {}, not {}",
+            pending.origin().display(),
+            canonical_dir.display()
+        )
+        .into());
     }
-    Ok(())
+    // The caller's spelling, as every other mutation locks it.
+    let _lock = store::lock(keystore_dir)?;
+    forget_process_keystore_copy(pending.origin(), &nick, pending.address()).map_err(|error| {
+        KeysError::CommittedCleanupPending(CleanupPending::new(
+            pending.origin().to_path_buf(),
+            pending.nickname().to_owned(),
+            pending.address().to_owned(),
+            error.to_string(),
+        ))
+    })
+}
+
+/// Drop only the process-store copy that matches the committed identity.
+fn forget_process_keystore_copy(
+    keystore_dir: &Path,
+    nick: &HsNickname,
+    expected_address: &str,
+) -> Result<(), anyhow::Error> {
+    store::remove_all_with_quarantine(keystore_dir, nick, expected_address)
 }
 
 /// Drop `nick`'s key from every `<base>/arti-data/group-*/state/keystore`

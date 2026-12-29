@@ -1,5 +1,6 @@
 //! Against real local proxies: what matters is who was asked for what.
 
+use super::route::Route;
 use super::*;
 
 use std::net::SocketAddr;
@@ -12,6 +13,9 @@ use socks5_proto::client::Credentials;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
+
+#[path = "mixed.rs"]
+mod mixed;
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
@@ -222,6 +226,131 @@ fn a_replaced_chain_loses_its_connections_and_an_equal_one_keeps_them() {
 }
 
 #[test]
+fn rejected_credential_replacement_keeps_the_live_route_and_connection() {
+    test(async {
+        let ((a, _), (target, _)) = (proxy().await, echo().await);
+        let server = start(vec![chain("stable", &[&[a]])]);
+        let mut live = open(&server, "stable", "stable-password", target)
+            .await
+            .unwrap();
+
+        for invalid in credential_specs(a, 256) {
+            assert!(server.replace(vec![invalid]).is_err());
+            let mut byte = [0; 1];
+            live.write_all(b"z").await.unwrap();
+            live.read_exact(&mut byte).await.unwrap();
+            assert_eq!(&byte, b"z");
+            assert!(open(&server, "stable", "stable-password", target)
+                .await
+                .is_some());
+        }
+    });
+}
+
+#[test]
+fn a_failed_intermediate_never_visits_the_target() {
+    test(async {
+        let ((first, asked_first), (target, target_visits)) = (proxy().await, echo().await);
+        let unavailable = dead().await;
+        let server = start(vec![chain("blocked", &[&[first], &[unavailable]])]);
+        assert!(open(&server, "blocked", "blocked-password", target)
+            .await
+            .is_none());
+        assert_eq!(*asked_first.lock().unwrap(), [unavailable.to_string()]);
+        assert!(target_visits.lock().unwrap().is_empty());
+    });
+}
+
+fn credential_specs(proxy: SocketAddr, bytes: usize) -> [ChainSpec; 2] {
+    let value = format!("{}é", "x".repeat(bytes - "é".len()));
+    let mut login = chain("stable", &[&[proxy]]);
+    let mut password = chain("stable", &[&[proxy]]);
+    login.login = value.clone();
+    password.password = value;
+    [login, password]
+}
+
+#[test]
+fn credential_byte_limits_are_independent_for_multibyte_text() {
+    let proxy = "127.0.0.1:1".parse().unwrap();
+    for spec in credential_specs(proxy, 255) {
+        assert!(Route::new(spec).is_ok());
+    }
+    for spec in credential_specs(proxy, 256) {
+        assert!(Route::new(spec).is_err());
+    }
+}
+
+async fn authenticate(server: &Server) -> TcpStream {
+    let mut stream = TcpStream::connect(("127.0.0.1", server.port()))
+        .await
+        .unwrap();
+    let mut reply = [0; 2];
+    stream.write_all(&[5, 1, 2]).await.unwrap();
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [5, 2]);
+    stream.write_all(b"\x01\x01a\x0aa-password").await.unwrap();
+    stream.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply, [1, 0]);
+    stream
+}
+
+fn connect_request(target: SocketAddr) -> [u8; 10] {
+    let [hi, lo] = target.port().to_be_bytes();
+    [5, 1, 0, 1, 127, 0, 0, 1, hi, lo]
+}
+
+#[test]
+fn replacing_the_proxy_after_authentication_closes_the_pending_connection() {
+    test(async {
+        let (a, original) = proxy().await;
+        let (b, replacement) = proxy().await;
+        let (target, visits) = echo().await;
+        let server = start(vec![chain("a", &[&[a]])]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = authenticate(&server).await;
+            server.replace(vec![chain("a", &[&[b]])]).unwrap();
+            // Revocation may already have closed the socket before the write.
+            let _ = stream.write_all(&connect_request(target)).await;
+            let ended = stream.read(&mut [0; 1]).await;
+            assert!(
+                matches!(ended, Ok(0) | Err(_)),
+                "unexpected reply: {ended:?}"
+            );
+        })
+        .await
+        .unwrap();
+        assert!(original.lock().unwrap().is_empty());
+        assert!(replacement.lock().unwrap().is_empty());
+        assert!(visits.lock().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn an_identical_set_after_authentication_allows_connect() {
+    test(async {
+        let (a, asked) = proxy().await;
+        let (target, _) = echo().await;
+        let server = start(vec![chain("a", &[&[a]])]);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut stream = authenticate(&server).await;
+            server.replace(vec![chain("a", &[&[a]])]).unwrap();
+            stream.write_all(&connect_request(target)).await.unwrap();
+            let mut reply = [0; 10];
+            stream.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..4], &[5, 0, 0, 1]);
+            stream.write_all(b"ping").await.unwrap();
+            let mut answer = [0; 4];
+            stream.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"ping");
+        })
+        .await
+        .unwrap();
+        assert_eq!(*asked.lock().unwrap(), [target.to_string()]);
+    });
+}
+
+#[test]
 fn a_set_with_a_bad_chain_changes_nothing() {
     test(async {
         let ((a, _), (target, _)) = (proxy().await, echo().await);
@@ -250,7 +379,10 @@ fn a_set_with_a_bad_chain_changes_nothing() {
 fn health_tells_which_step_is_down() {
     test(async {
         let ((a, _), (target, _)) = (proxy().await, echo().await);
-        let server = start(vec![chain("half", &[&[a], &[dead().await]])]);
+        let refused = tokio::net::TcpSocket::new_v4().unwrap();
+        refused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let first = refused.local_addr().unwrap();
+        let server = start(vec![chain("half", &[&[first], &[a]])]);
         assert_eq!(server.health()["half"]["up"], true);
         // Three failures in a row put a proxy to rest.
         for _ in 0..3 {
@@ -259,7 +391,11 @@ fn health_tells_which_step_is_down() {
                 .is_none());
         }
         let health = &server.health()["half"];
+        assert_eq!(health["up"], false);
         assert_eq!(health["steps"].as_array().unwrap().len(), 2);
+        assert_eq!(health["steps"][0]["alive"], 0);
+        assert_eq!(health["steps"][0]["proxies"], 1);
+        assert_eq!(health["steps"][1]["alive"], 1);
         assert_eq!(health["steps"][1]["proxies"], 1);
     });
 }
