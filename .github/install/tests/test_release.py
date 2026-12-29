@@ -940,13 +940,11 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                 ("--repo-root .", "--repo-root wrong"),
                 ("--artifacts-dir .", "--artifacts-dir wrong"),
                 ('--vendor-root "$VENDOR_ROOT"', '--vendor-root wrong'),
-                ('--tag "$GH_REF_NAME"', '--tag wrong'),
+                ('--tag "$GH_REF_NAME" --commit', '--tag wrong --commit'),
                 ('--commit "$SOURCE_COMMIT"', '--commit wrong'),
                 ('--target "$SOURCE_TARGET"', '--target wrong')):
             with self.subTest(binding=old), self.assertRaises(AssertionError):
-                # Break the source companion line, not an earlier step.
-                at = build.index("source_companion.py package")
-                assert_source_wiring(build[:at] + build[at:].replace(old, new, 1))
+                assert_source_wiring(build.replace(old, new, 1))
         for old, new in (
                 ("SOURCE_COMMIT: ${{ github.sha }}", "SOURCE_COMMIT: wrong"),
                 ("SOURCE_TARGET: ${{ matrix.target }}", "SOURCE_TARGET: wrong"),
