@@ -9,13 +9,13 @@ use resocks5_net::connect::tunnel::tunnel_with_timeouts;
 use resocks5_net::connect::HostPort;
 use resocks5_net::server::Reply;
 use serde_json::{Map, Value};
-use socks5_proto::PasswordVerifier;
+use socks5_proto::ProofVerifier;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
-use super::route::Route;
+use super::route::{ProbeAdmission, Route};
 use super::ChainSpec;
 
 const MAX_CONNECTIONS: usize = 512;
@@ -35,10 +35,16 @@ impl Table {
     }
 }
 
-impl PasswordVerifier for Table {
-    fn verify(&self, username: &str, password: &str) -> bool {
+impl ProofVerifier for Table {
+    type Proof = Arc<Route>;
+
+    fn verify_proof(&self, username: &str, password: &str) -> Option<Self::Proof> {
         self.find(username)
-            .is_some_and(|route| same(route.spec().password.as_bytes(), password.as_bytes()))
+            .filter(|route| same(route.spec().password.as_bytes(), password.as_bytes()))
+    }
+
+    fn username<'a>(&self, proof: &'a Self::Proof) -> &'a str {
+        &proof.spec().login
     }
 }
 
@@ -69,7 +75,8 @@ impl Server {
         let listener = runtime.block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))?;
         let port = listener.local_addr()?.port();
         let table = Arc::new(Table::default());
-        runtime.spawn(listen(listener, Arc::clone(&table)));
+        let admission = Arc::new(ProbeAdmission::default());
+        runtime.spawn(listen(listener, Arc::clone(&table), admission));
         Ok(Self {
             table,
             port,
@@ -127,7 +134,7 @@ impl Drop for Server {
     }
 }
 
-async fn listen(listener: TcpListener, table: Arc<Table>) {
+async fn listen(listener: TcpListener, table: Arc<Table>, admission: Arc<ProbeAdmission>) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let Ok(slot) = Arc::clone(&slots).acquire_owned().await else {
@@ -136,9 +143,10 @@ async fn listen(listener: TcpListener, table: Arc<Table>) {
         match listener.accept().await {
             Ok((client, _)) => {
                 let table = Arc::clone(&table);
+                let admission = Arc::clone(&admission);
                 tokio::spawn(async move {
                     let _slot = slot;
-                    serve(client, table).await;
+                    serve(client, table, admission).await;
                 });
             }
             // Out of descriptors, most likely: a pause lets some close.
@@ -147,19 +155,19 @@ async fn listen(listener: TcpListener, table: Arc<Table>) {
     }
 }
 
-async fn serve(mut client: TcpStream, table: Arc<Table>) {
+async fn serve(mut client: TcpStream, table: Arc<Table>, admission: Arc<ProbeAdmission>) {
     let _ = client.set_nodelay(true);
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let verifier: Arc<dyn PasswordVerifier> = Arc::clone(&table) as _;
-    let Ok(mut request) = socks5_proto::accept(&mut client, deadline, Some(verifier)).await else {
+    let verifier: Arc<dyn ProofVerifier<Proof = Arc<Route>>> = Arc::clone(&table) as _;
+    let Ok(verified) = socks5_proto::accept_verified(&mut client, deadline, Some(verifier)).await
+    else {
         return;
     };
-    // The chain can be gone since its password was checked.
-    let Some(route) = request.username().and_then(|login| table.find(login)) else {
+    let (mut request, Some(route)) = verified.into_parts() else {
         return;
     };
     let work = async {
-        route.probe_rested();
+        route.probe_rested(&admission);
         let target = HostPort::parse(request.target());
         let connected = match target {
             Some(target) => route.connect(target.host, target.port).await,
@@ -175,16 +183,39 @@ async fn serve(mut client: TcpStream, table: Arc<Table>) {
         };
         // An HTTP client may have sent more than its request.
         let early = request.take_pipeline();
-        if !early.is_empty() {
-            use tokio::io::AsyncWriteExt;
-            if upstream.write_all(&early).await.is_err() {
-                return;
-            }
+        if !early.is_empty() && write_buffered(&mut upstream, &early).await.is_err() {
+            return;
         }
         let _ = tunnel_with_timeouts(client, upstream, IDLE_TIMEOUT, NO_LIMIT).await;
     };
+    run_until_route_closed(&route, work).await;
+}
+
+async fn run_until_route_closed<F: std::future::Future<Output = ()>>(route: &Route, work: F) {
     tokio::select! {
-        () = work => {}
+        biased;
         () = route.closed() => {}
+        () = work => {}
     }
 }
+
+async fn write_buffered<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    tokio::time::timeout(
+        REPLY_TIMEOUT,
+        tokio::io::AsyncWriteExt::write_all(writer, bytes),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "buffered write timed out",
+        ))
+    })
+}
+
+#[cfg(test)]
+#[path = "server_tests.rs"]
+mod tests;

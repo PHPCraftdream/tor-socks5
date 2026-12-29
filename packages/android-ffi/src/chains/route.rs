@@ -1,15 +1,18 @@
 //! One chain: the choice of its proxies and the dial through them.
 
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use resocks5_net::chain::{ChainPick, ChainPlan, GateLevels};
+#[cfg(not(test))]
+use resocks5_net::connect::make_tls_connector_with_provider;
 use resocks5_net::connect::{
-    dial_chain, make_tls_connector_with_provider, parse_proxy_uri, AnyUpstream, ChainError,
-    DialOptions, ProxyUriOptions,
+    dial_chain, parse_proxy_uri, AnyUpstream, ChainStage, DialOptions, ProxyUriOptions,
 };
-use resocks5_net::rating::{QuarantinePolicy, RatingPolicy};
-use resocks5_net::rotator::{ProxyRotator, UpstreamProbeClaim};
+use resocks5_net::rating::{QuarantinePolicy, RatingPolicy, UpstreamState};
+use resocks5_net::rotator::{ProxyRotator, UpstreamHealth};
 use resocks5_net::server::Reply;
 use resocks5_net::types::ProxyConfig;
 use serde_json::{json, Value};
@@ -31,6 +34,19 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 /// A site keeps its exit while it is visited at least this often.
 const STICKY_TTL: Duration = Duration::from_secs(600);
 const STICKY_MAX_ENTRIES: usize = 1024;
+const PROBE_ADMISSION: usize = 4;
+/// Shared FIFO admission; queued work holds weak references and consumes no
+/// worker slot until it is admitted.
+#[derive(Default)]
+pub(super) struct ProbeAdmission {
+    state: Mutex<AdmissionState>,
+}
+
+#[derive(Default)]
+struct AdmissionState {
+    active: usize,
+    waiting: VecDeque<Weak<Route>>,
+}
 
 pub(super) struct Route {
     spec: ChainSpec,
@@ -38,12 +54,28 @@ pub(super) struct Route {
     exit: Arc<ProxyRotator>,
     /// `true` once the chain is replaced or removed.
     gone: watch::Sender<bool>,
+    /// Coalesces connection-triggered recovery requests while a round is queued.
+    probing: AtomicBool,
+    probes: Mutex<ProbeQueue>,
+    /// Serializes foreground feedback with the final probe check and update.
+    feedback: Mutex<()>,
+}
+
+#[derive(Default)]
+struct ProbeQueue {
+    pending: VecDeque<(usize, Arc<ProxyConfig>)>,
+    // Route rotators retain their proxies for the lifetime of this queue.
+    cooldowns: HashMap<(usize, usize), Instant>,
+}
+
+fn due(entry: &UpstreamHealth) -> bool {
+    entry.health.remaining.is_zero() && !matches!(entry.health.state, UpstreamState::Alive)
 }
 
 impl Route {
     pub(super) fn new(spec: ChainSpec) -> Result<Self, &'static str> {
-        if spec.login.is_empty() || spec.password.is_empty() {
-            return Err("a chain needs a login and a password");
+        if !(1..=255).contains(&spec.login.len()) || !(1..=255).contains(&spec.password.len()) {
+            return Err("a chain login and password must be 1 to 255 bytes");
         }
         if spec.steps.is_empty() || spec.steps.len() > MAX_STEPS {
             return Err("a chain needs 1 to 16 steps");
@@ -61,6 +93,9 @@ impl Route {
             gates,
             exit,
             gone: watch::Sender::new(false),
+            probing: AtomicBool::new(false),
+            probes: Mutex::default(),
+            feedback: Mutex::default(),
         })
     }
 
@@ -121,14 +156,29 @@ impl Route {
             let Some(pick) = next.take().or_else(|| plan.next()) else {
                 break;
             };
-            match dial_path(&pick, host, port, deadline).await {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let config = pick.config_arc();
+            let opts = options(left);
+            let result = tokio::select! {
+                biased;
+                () = self.closed() => return Err(Reply::UpstreamUnavailable),
+                result = dial_chain(&config, host, port, &opts, tls()) => result,
+                () = tokio::time::sleep_until(deadline) => break,
+            };
+            let feedback = self.feedback.lock().unwrap_or_else(|p| p.into_inner());
+            match result {
                 Ok(stream) => {
                     plan.record_success(&pick);
+                    drop(feedback);
                     self.exit.link_proxy(&site, pick.config_arc());
                     return Ok(stream);
                 }
                 Err(error) => {
                     plan.record_failure(&pick, &error);
+                    drop(feedback);
                     self.exit.unlink_proxy(&site);
                     reply = error.error().suggested_reply();
                 }
@@ -151,54 +201,158 @@ impl Route {
 
     /// Checks the proxies whose rest is over: does the chain up to them reach
     /// their address? Driven by connections, so an idle phone sleeps.
-    pub(super) fn probe_rested(self: &Arc<Self>) {
-        for (step, rotator) in self.levels().enumerate() {
-            for claim in rotator.take_probe_claims() {
-                let (route, rotator) = (Arc::clone(self), Arc::clone(rotator));
-                tokio::spawn(async move {
-                    let reached = tokio::select! {
-                        reached = route.reaches(step, &claim) => reached,
-                        () = route.closed() => return,
-                    };
-                    if reached {
-                        rotator.record_success_for(&claim);
-                    } else {
-                        rotator.record_hard_failure_for(&claim);
-                    }
-                });
+    pub(super) fn probe_rested(self: &Arc<Self>, admission: &Arc<ProbeAdmission>) {
+        if *self.gone.borrow() || self.probing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let admitted = {
+            let mut state = admission.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.active < PROBE_ADMISSION {
+                state.active += 1;
+                Some(Arc::clone(self))
+            } else {
+                state.waiting.push_back(Arc::downgrade(self));
+                None
             }
+        };
+        if let Some(route) = admitted {
+            spawn_probe_worker(route, Arc::clone(admission));
         }
     }
 
-    async fn reaches(&self, step: usize, claim: &UpstreamProbeClaim) -> bool {
-        let before: Vec<_> = self
-            .levels()
-            .take(step)
-            .filter_map(|rotator| rotator.pick_order().into_iter().next())
-            .collect();
-        let (host, port) = (claim.proxy.host.as_str(), claim.proxy.port);
-        let done = async {
-            match ProxyConfig::chain(before) {
-                Some(chain) => dial_chain(&chain, host, port, &options(PROBE_TIMEOUT), tls())
-                    .await
-                    .is_ok(),
-                None => tokio::net::TcpStream::connect((host, port)).await.is_ok(),
+    async fn probe_one(&self) -> bool {
+        // Snapshot once per sweep, not once per turn. Inconclusive members
+        // cannot re-enter this sweep, even when no other routes are waiting.
+        let (step, proxy, more) = {
+            let mut queue = self.probes.lock().unwrap_or_else(|p| p.into_inner());
+            if queue.pending.is_empty() {
+                let now = Instant::now();
+                queue.cooldowns.retain(|_, until| *until > now);
+                for (step, rotator) in self.levels().enumerate() {
+                    for entry in rotator.health().into_iter().filter(due) {
+                        let key = (step, Arc::as_ptr(&entry.proxy) as usize);
+                        if !queue.cooldowns.contains_key(&key) {
+                            queue.pending.push_back((step, entry.proxy));
+                        }
+                    }
+                }
             }
+            let Some((step, proxy)) = queue.pending.pop_front() else {
+                return false;
+            };
+            (step, proxy, !queue.pending.is_empty())
         };
-        tokio::time::timeout(PROBE_TIMEOUT, done)
+        let Some(rotator) = self.levels().nth(step) else {
+            return more;
+        };
+        let current = || {
+            rotator
+                .health()
+                .into_iter()
+                .find(|entry| Arc::ptr_eq(&entry.proxy, &proxy) && due(entry))
+                .map(|entry| {
+                    let h = entry.health;
+                    (h.trips, h.consecutive, h.state)
+                })
+        };
+        let Some(before) = current() else {
+            return more;
+        };
+        let start = Instant::now();
+        let deadline = start + PROBE_TIMEOUT;
+        let outcome = tokio::time::timeout_at(deadline, self.reaches(step, &proxy))
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten();
+        let feedback = self.feedback.lock().unwrap_or_else(|p| p.into_inner());
+        if current() != Some(before) || *self.gone.borrow() {
+            return more;
+        }
+        match outcome.filter(|_| Instant::now() < deadline) {
+            Some(true) => {
+                rotator.record_success(&proxy);
+            }
+            Some(false) => {
+                rotator.record_hard_failure(&proxy);
+            }
+            None => {
+                drop(feedback);
+                let until = start + QuarantinePolicy::default().probe_lease;
+                let key = (step, Arc::as_ptr(&proxy) as usize);
+                let mut queue = self.probes.lock().unwrap_or_else(|p| p.into_inner());
+                queue.cooldowns.insert(key, until);
+            }
+        }
+        more
+    }
+
+    async fn reaches(&self, step: usize, proxy: &ProxyConfig) -> Option<bool> {
+        let mut before = Vec::with_capacity(step);
+        for rotator in self.levels().take(step) {
+            before.push(rotator.pick_order().into_iter().next()?);
+        }
+        let (host, port) = (proxy.host.as_str(), proxy.port);
+        if before.is_empty() {
+            return match tokio::net::TcpStream::connect((host, port)).await {
+                Ok(_) => Some(true),
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => Some(false),
+                _ => None,
+            };
+        }
+        match dial_chain(
+            &ProxyConfig::chain(before)?,
+            host,
+            port,
+            &options(PROBE_TIMEOUT),
+            tls(),
+        )
+        .await
+        {
+            Ok(_) => Some(true),
+            Err(error)
+                if matches!(error.stage(), ChainStage::Target)
+                    && matches!(error.error().suggested_reply(), Reply::ConnectionRefused) =>
+            {
+                Some(false)
+            }
+            Err(_) => None,
+        }
     }
 }
 
-async fn dial_path(
-    pick: &ChainPick,
-    host: &str,
-    port: u16,
-    deadline: Instant,
-) -> Result<AnyUpstream, ChainError> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    dial_chain(&pick.config_arc(), host, port, &options(left), tls()).await
+fn spawn_probe_worker(mut route: Arc<Route>, admission: Arc<ProbeAdmission>) {
+    tokio::spawn(async move {
+        loop {
+            let more = tokio::select! {
+                biased;
+                () = route.closed() => false,
+                more = route.probe_one() => more,
+            };
+            let mut state = admission.state.lock().unwrap_or_else(|p| p.into_inner());
+            if more && !*route.gone.borrow() {
+                state.waiting.push_back(Arc::downgrade(&route));
+            } else {
+                route.probing.store(false, Ordering::Release);
+            }
+            let Some(next) = take_waiting(&mut state) else {
+                state.active -= 1;
+                return;
+            };
+            route = next;
+        }
+    });
+}
+
+fn take_waiting(state: &mut AdmissionState) -> Option<Arc<Route>> {
+    while let Some(weak) = state.waiting.pop_front() {
+        if let Some(route) = weak.upgrade() {
+            if !*route.gone.borrow() {
+                return Some(route);
+            }
+            route.probing.store(false, Ordering::Release);
+        }
+    }
+    None
 }
 
 fn rotator(step: &[String], rank: u8) -> Result<ProxyRotator, &'static str> {
@@ -237,6 +391,28 @@ fn options(total: Duration) -> DialOptions {
 fn tls() -> Option<&'static resocks5_net::connect::connect_proxy::TlsConnector> {
     static TLS: OnceLock<resocks5_net::connect::connect_proxy::TlsConnector> = OnceLock::new();
     Some(TLS.get_or_init(|| {
-        make_tls_connector_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        #[cfg(not(test))]
+        {
+            make_tls_connector_with_provider(provider)
+        }
+        #[cfg(test)]
+        {
+            use rustls::pki_types::{pem::PemObject, CertificateDer};
+
+            let mut roots = rustls::RootCertStore::empty();
+            let cert = CertificateDer::from_pem_slice(include_bytes!("mixed-cert.pem")).unwrap();
+            roots.add(cert).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            resocks5_net::connect::connect_proxy::TlsConnector::from(Arc::new(config))
+        }
     }))
 }
+
+#[cfg(test)]
+#[path = "route_tests.rs"]
+mod route_tests;
