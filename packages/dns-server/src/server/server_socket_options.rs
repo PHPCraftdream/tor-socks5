@@ -14,6 +14,37 @@ pub(super) fn only_v6(socket: &socket2::SockRef<'_>) -> io::Result<bool> {
     }
 }
 
+/// Refuses a port that another socket holds on a more specific address. Without
+/// it Windows lets both bind, and the specific one takes the connections.
+/// Elsewhere such a bind fails by itself.
+#[cfg(test)]
+pub(super) fn set_exclusive(socket: &socket2::Socket) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            setsockopt, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+        };
+        let on = 1i32.to_ne_bytes();
+        // SAFETY: `socket` is live for this call; the pointer and length
+        // describe four readable stack bytes, which the call does not retain.
+        let result = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as _,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                on.as_ptr(),
+                4,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    let _ = socket;
+    Ok(())
+}
+
 #[cfg(windows)]
 fn windows_only_v6(socket: std::os::windows::io::BorrowedSocket<'_>) -> io::Result<bool> {
     use std::os::windows::io::AsRawSocket;

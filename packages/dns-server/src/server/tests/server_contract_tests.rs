@@ -325,7 +325,7 @@ async fn own_nonloopback_ptr_listener_nodata_then_explicit_upstream_override() {
 async fn wildcard_own_ptr_udp_tcp_bypasses_full_backend_and_cached_poison() {
     timeout(Duration::from_secs(15), async {
         let ip = std::net::Ipv4Addr::new(192, 0, 2, 8);
-        let (udp, tcp) = bind_pair("0.0.0.0:0").await.unwrap();
+        let (udp, tcp) = wildcard::ipv4_pair().unwrap();
         let bound = udp.local_addr().unwrap();
         let addr = SocketAddr::new(
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -423,49 +423,6 @@ async fn normalized_first_override_and_local_before_cached_poison() {
     );
 }
 
-// UDP selects the endpoint first. Retry only a port collision, on a random
-// dynamic port: the OS hands out ephemeral ports almost sequentially, so
-// retrying port 0 stays inside one reserved band (Windows WSAEACCES on a
-// TCP-only block). Option setters, listen, conversion and all other errors
-// propagate.
-fn explicit_ipv6_pair(udp_only: bool, tcp_only: bool) -> std::io::Result<(UdpSocket, TcpListener)> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let collision = |error: &std::io::Error| {
-        error.kind() == std::io::ErrorKind::AddrInUse
-            || (cfg!(windows) && error.raw_os_error() == Some(10013))
-    };
-    let mut port = 0;
-    for attempt in 0..16 {
-        let last = attempt == 15;
-        let udp = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
-        udp.set_only_v6(udp_only)?;
-        let want = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port));
-        if let Err(error) = udp.bind(&want.into()) {
-            if port == 0 || !collision(&error) || last {
-                return Err(error);
-            }
-            port = random_dynamic_port();
-            continue;
-        }
-        udp.set_nonblocking(true)?;
-        let udp = UdpSocket::from_std(udp.into())?;
-        let bound = udp.local_addr()?;
-        let tcp = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
-        tcp.set_only_v6(tcp_only)?;
-        if let Err(error) = tcp.bind(&bound.into()) {
-            if !collision(&error) || last {
-                return Err(error);
-            }
-            port = random_dynamic_port();
-            continue;
-        }
-        tcp.listen(8)?;
-        tcp.set_nonblocking(true)?;
-        return Ok((udp, TcpListener::from_std(tcp.into())?));
-    }
-    unreachable!("final matching-port collision returns its original error")
-}
-
 // Counterfactual: inferring IPv4 coverage from the address alone makes the
 // v6-only case suppress IPv4 PTR; ignoring only_v6 loses dual-stack coverage.
 // Unsupported socket options/binds fail explicitly, never pass by skipping.
@@ -474,7 +431,7 @@ async fn actual_ipv6_socket_options_define_udp_tcp_local_coverage() {
     for udp_only in [true, false] {
         for tcp_only in [true, false] {
             eprintln!("ipv6 subcase udp_only={udp_only} tcp_only={tcp_only}: stage=server bind");
-            let (udp, tcp) = explicit_ipv6_pair(udp_only, tcp_only)
+            let (udp, tcp) = wildcard::ipv6_pair(udp_only, tcp_only)
                 .expect("host must support explicit UDP/TCP IPV6_V6ONLY and matching bind");
             let bound = udp.local_addr().unwrap();
             assert_eq!(
@@ -594,7 +551,7 @@ async fn actual_ipv6_socket_options_define_udp_tcp_local_coverage() {
 #[tokio::test]
 async fn wildcard_routed_remote_and_explicit_override_retain_cached_answers() {
     for explicit in [false, true] {
-        let (udp, tcp) = bind_pair("0.0.0.0:0").await.unwrap();
+        let (udp, tcp) = wildcard::ipv4_pair().unwrap();
         let bound = udp.local_addr().unwrap();
         let addr = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), bound.port());
         let req = request("8.2.0.192.in-addr.arpa.", RecordType::PTR, 819);

@@ -408,8 +408,11 @@ fn ensure_tracing_subscriber(cfg: &Config) {
     });
 }
 
+mod chains;
 #[path = "jni/jni_bridges.rs"]
 mod jni_bridges;
+#[path = "jni/chains/jni_chains.rs"]
+mod jni_chains;
 #[path = "jni/jni_engine.rs"]
 mod jni_engine;
 #[path = "jni/health/jni_health.rs"]

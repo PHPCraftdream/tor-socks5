@@ -23,7 +23,8 @@ crate-type = ["cdylib"]
 arti-wrapper = { path = "../arti-wrapper", version = "0.2.0" }
 auth = { path = "../auth", version = "0.2.0", package = "tor-socks5-auth" }
 proxy-config = { path = "../proxy-config", version = "0.2.0", package = "tor-socks5-config" }
-resocks5-net.workspace = true
+resocks5-net = { workspace = true, features = ["rotator", "tls"] }
+route-pool = { path = "../proxy-config/route-pool", version = "0.2.0", package = "tor-socks5-route-pool" }
 socks5-proto = { path = "../socks5-proto", version = "0.2.0", package = "tor-socks5-proto" }
 bridge-probe = { path = "../bridge-probe", version = "0.2.0" }
 bridge-fetcher = { path = "../bridge-fetcher", version = "0.2.0" }

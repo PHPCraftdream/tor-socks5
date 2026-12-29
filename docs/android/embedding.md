@@ -84,6 +84,20 @@ Pruned and auto-fetched bridge queues are independently persisted per config pat
   `input`, `unreachable`, `not_admitted`, `untrusted` (not the pinned server, or a
   wrong clock), `refused`, `tool`, `failed` and `internal`. The caller stores the
   private key; the library never logs it.
+- `nativeChains(request)` runs proxy chains for the app: one SOCKS5 listener on a
+  loopback port, whose login selects a chain. It needs no running engine. The
+  request is JSON:
+  - `{"op": "set", "chains": [{"login", "password", "steps": [[uri, …], …]}]}`
+    replaces all chains and gives `port`. A step is a group of proxies
+    (`socks5`, `http`, `https`) of which one is used; the first step is dialed
+    first, the last one is what sites see. Tor's own listener can be a step. A
+    chain that did not change keeps its connections, the others are closed;
+  - `{"op": "health"}` gives per login `up` and, per step, how many `proxies` it
+    has and how many are `alive` (not resting after failures);
+  - `{"op": "stop"}` closes the listener and every connection.
+
+  The answer is `{"ok": …}` or `{"error": "…"}`. A chain without a working path
+  fails the connection and is never bypassed. Credentials are not logged.
 - `nativeGetStatus`, `nativeRefreshBridges`, and `nativeGetDnsHints` use process-local
   state. They are not shared across Android processes. Bridge-store getters (healthy,
   active, stats, proven, and source stats) read config-adjacent files and work cross-process.

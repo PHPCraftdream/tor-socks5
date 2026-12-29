@@ -27,6 +27,8 @@ mod resources;
 mod retry;
 #[path = "server_statistics_tests.rs"]
 mod statistics;
+#[path = "listeners/wildcard.rs"]
+pub(super) mod wildcard;
 
 pub(super) fn question(host: &str, kind: RecordType) -> Query {
     Query::query(Name::from_ascii(host).unwrap(), kind)
