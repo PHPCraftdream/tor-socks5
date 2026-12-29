@@ -1,6 +1,4 @@
-//! Applies the saved configuration in the running process: the server stops,
-//! reads its files again and starts. When the new configuration never comes up,
-//! the last working one does, so a remote administrator keeps access.
+//! Applies the saved configuration in the running process.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,6 +16,7 @@ pub(crate) struct Apply(Arc<Inner>);
 struct Inner {
     request: Notify,
     running: AtomicBool,
+    attempt: Mutex<u64>,
     outcome: Mutex<Option<&'static str>>,
 }
 
@@ -31,12 +30,36 @@ impl Apply {
         self.0.request.notify_one();
     }
 
-    /// The server accepts connections with its current configuration.
-    pub(crate) fn mark_running(&self) {
+    /// Starts a distinct readiness attempt and returns its fence token.
+    pub(crate) fn begin_attempt(&self) -> u64 {
+        let mut attempt = self.0.attempt.lock().unwrap_or_else(|p| p.into_inner());
+        self.0.running.store(false, Ordering::SeqCst);
+        *attempt = attempt.checked_add(1).expect("attempt counter exhausted");
+        *attempt
+    }
+
+    pub(crate) fn is_current_attempt(&self, attempt: u64) -> bool {
+        *self.0.attempt.lock().unwrap_or_else(|p| p.into_inner()) == attempt
+    }
+
+    pub(crate) fn mark_attempt_running(&self, attempt: u64) -> bool {
+        let current = self.0.attempt.lock().unwrap_or_else(|p| p.into_inner());
+        if *current != attempt {
+            return false;
+        }
         self.0.running.store(true, Ordering::SeqCst);
+        drop(current);
         if self.outcome() == Some(APPLYING) {
             self.set(APPLIED);
         }
+        true
+    }
+
+    /// The server accepts connections with its current configuration.
+    #[cfg(test)]
+    pub(crate) fn mark_running(&self) {
+        let attempt = *self.0.attempt.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = self.mark_attempt_running(attempt);
     }
 
     /// `applying`, `applied` or `rolled_back`; `None` before the first request.
@@ -49,9 +72,7 @@ impl Apply {
     }
 }
 
-/// Runs `serve` until `shutdown`, or until it ends by itself. After each
-/// request it runs again with what `load` returns. `serve` must stop on the
-/// signal it gets, and `apply.mark_running` must be called once it is up.
+/// Runs `serve` until `shutdown`, or until it ends by itself.
 pub(super) async fn serve_applying<C>(
     mut config: C,
     apply: &Apply,
@@ -60,7 +81,6 @@ pub(super) async fn serve_applying<C>(
     mut serve: impl AsyncFnMut(&C, Pin<&mut dyn Future<Output = ()>>) -> Result<(), ServerError>,
 ) -> Result<(), ServerError> {
     tokio::pin!(shutdown);
-    // The last configuration that worked, while a newer one has yet to.
     let mut fallback: Option<C> = None;
     loop {
         apply.0.running.store(false, Ordering::SeqCst);
@@ -81,6 +101,7 @@ pub(super) async fn serve_applying<C>(
         }
         let worked = apply.0.running.load(Ordering::SeqCst);
         if requested {
+            apply.0.running.store(false, Ordering::SeqCst);
             match load() {
                 Ok(next) => {
                     tracing::info!("applying the saved configuration");
@@ -89,7 +110,6 @@ pub(super) async fn serve_applying<C>(
                         fallback = Some(current);
                     }
                 }
-                // The text of the error can quote the configuration.
                 Err(_) => {
                     tracing::error!("the saved configuration cannot be read; keeping the last one");
                     apply.set(ROLLED_BACK);
@@ -118,6 +138,25 @@ mod tests {
 
     fn broken() -> ServerError {
         ServerError::Config(anyhow::anyhow!("broken"))
+    }
+
+    #[test]
+    fn stale_attempt_cannot_mark_a_later_attempt_running() {
+        let apply = Apply::default();
+        let old = apply.begin_attempt();
+        let current = apply.begin_attempt();
+        assert!(!apply.mark_attempt_running(old));
+        assert!(apply.mark_attempt_running(current));
+    }
+
+    #[test]
+    fn a_new_attempt_rejects_old_readiness_token() {
+        let apply = Apply::default();
+        let first = apply.begin_attempt();
+        assert!(apply.mark_attempt_running(first));
+        let second = apply.begin_attempt();
+        assert!(!apply.mark_attempt_running(first));
+        assert!(apply.mark_attempt_running(second));
     }
 
     /// Serves the names in turn and stops at `last`; "bad" never comes up.

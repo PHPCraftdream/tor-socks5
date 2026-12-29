@@ -31,6 +31,117 @@ pub(super) const STATE_FILE: &str = "state.txt";
 pub(super) const SOCKET_FILE: &str = "command.sock";
 pub(super) const LOGS_DIR: &str = "logs";
 
+/// Maximum Unix socket path size, including the trailing NUL. This is below
+/// the smallest common `sockaddr_un::sun_path` limit (104 bytes).
+#[cfg(unix)]
+const UNIX_SOCKET_PATH_MAX: usize = 100;
+
+#[cfg(unix)]
+pub(super) fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: `geteuid` has no preconditions and returns the caller's uid.
+    unsafe { geteuid() }
+}
+
+/// Resolve the short socket path under the fixed, trusted system temp root.
+#[cfg(unix)]
+pub(super) fn socket_path_in(dir: &Path, temp: &Path, create_short_dir: bool) -> Result<PathBuf> {
+    let ordinary = dir.join(SOCKET_FILE);
+    if ordinary.as_os_str().as_encoded_bytes().len() < UNIX_SOCKET_PATH_MAX {
+        return Ok(ordinary);
+    }
+    validate_trusted_temp_root(temp)?;
+    let short_dir = temp.join(format!(".tor-socks5-{}", effective_uid()));
+    socket_path_in_short_dir(dir, &short_dir, create_short_dir)
+}
+
+#[cfg(unix)]
+pub(super) fn socket_path_in_short_dir(
+    dir: &Path,
+    short_dir: &Path,
+    create_short_dir: bool,
+) -> Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let uid = effective_uid();
+    if create_short_dir {
+        match std::fs::DirBuilder::new().mode(0o700).create(short_dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).context("creating short command-socket directory"),
+        }
+    }
+    let meta = std::fs::symlink_metadata(short_dir)
+        .context("inspecting short command-socket directory")?;
+    anyhow::ensure!(
+        meta.file_type().is_dir(),
+        "short command-socket directory is not a real directory"
+    );
+    anyhow::ensure!(
+        meta.uid() == uid,
+        "short command-socket directory is not owned by the current user"
+    );
+    let mode = meta.permissions().mode() & 0o7777;
+    anyhow::ensure!(
+        mode == 0o700,
+        "short command-socket directory is not exactly owner-private (mode {:o})",
+        mode
+    );
+    let short = short_dir.join(format!("{}.sock", dir_name_for(dir)));
+    anyhow::ensure!(
+        short.as_os_str().as_encoded_bytes().len() < UNIX_SOCKET_PATH_MAX,
+        "short command-socket path exceeds the Unix socket byte limit"
+    );
+    Ok(short)
+}
+
+/// Validate the fixed system temp root; do not trust process `TMPDIR`.
+#[cfg(unix)]
+pub(super) fn validate_trusted_temp_root(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(path).context("inspecting fixed system temp directory")?;
+    anyhow::ensure!(
+        meta.file_type().is_dir() && meta.uid() == 0,
+        "fixed system temp directory is not a root-owned real directory"
+    );
+    anyhow::ensure!(
+        meta.permissions().mode() & 0o7777 == 0o1777,
+        "fixed system temp directory must have sticky mode 1777"
+    );
+    Ok(())
+}
+
+/// Unix command socket path. Long roots use a short, per-uid directory in
+/// fixed `/tmp` (canonicalised on macOS). Short roots use their state directory.
+#[cfg(unix)]
+pub(super) fn socket_path(dir: &Path, create_short_dir: bool) -> Result<PathBuf> {
+    socket_path_with_temp(dir, create_short_dir, || {
+        Path::new("/tmp")
+            .canonicalize()
+            .context("canonicalising fixed system temp directory for short command socket")
+    })
+}
+
+/// Resolve `/tmp` only when the ordinary socket path will not fit. Keeping the
+/// resolver injectable makes the short-path no-lookup guarantee testable.
+#[cfg(unix)]
+pub(super) fn socket_path_with_temp<F>(
+    dir: &Path,
+    create_short_dir: bool,
+    resolve_temp: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce() -> Result<PathBuf>,
+{
+    let ordinary = dir.join(SOCKET_FILE);
+    if ordinary.as_os_str().as_encoded_bytes().len() < UNIX_SOCKET_PATH_MAX {
+        return Ok(ordinary);
+    }
+    let temp = resolve_temp()?;
+    socket_path_in(dir, &temp, create_short_dir)
+}
+
 /// Hash of the canonical config path, rendered as `lc-<16 hex digits>`.
 pub(super) fn dir_name_for(canonical_config: &Path) -> String {
     let mut hasher = DefaultHasher::new();
@@ -38,20 +149,29 @@ pub(super) fn dir_name_for(canonical_config: &Path) -> String {
     format!("lc-{:016x}", hasher.finish())
 }
 
-/// User-scoped base directory for lifecycle state.
+#[cfg(all(unix, not(test)))]
+pub(super) fn base_dir_for(
+    data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(data) = data_home {
+        let data_path = PathBuf::from(data);
+        anyhow::ensure!(data_path.is_absolute(), "XDG_DATA_HOME must be absolute");
+        return Ok(data_path.join("tor-socks5").join("lifecycle"));
+    }
+    let home = home.context("neither XDG_DATA_HOME nor HOME is set")?;
+    let home_path = PathBuf::from(home);
+    anyhow::ensure!(home_path.is_absolute(), "HOME must be absolute");
+    Ok(home_path.join(".local/share/tor-socks5/lifecycle"))
+}
+
+#[cfg(not(test))]
 fn base_dir() -> Result<PathBuf> {
     #[cfg(unix)]
     {
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            return Ok(PathBuf::from(runtime).join("tor-socks5").join("lifecycle"));
-        }
-        if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
-            return Ok(PathBuf::from(data).join("tor-socks5").join("lifecycle"));
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .context("neither XDG_RUNTIME_DIR, XDG_DATA_HOME nor HOME is set")?;
-        Ok(home.join(".local/share/tor-socks5/lifecycle"))
+        let data_home = std::env::var_os("XDG_DATA_HOME");
+        let home = std::env::var_os("HOME");
+        base_dir_for(data_home.as_deref(), home.as_deref())
     }
     #[cfg(windows)]
     {
@@ -62,9 +182,27 @@ fn base_dir() -> Result<PathBuf> {
     }
 }
 
+/// Unit tests keep lifecycle state beneath each canonical config's temporary
+/// parent, which is both isolated from user state and stable across re-exec.
+/// Non-test builds retain the normal per-user lifecycle root.
+fn base_dir_for_config(canonical_config: &Path) -> Result<PathBuf> {
+    #[cfg(test)]
+    {
+        let parent = canonical_config
+            .parent()
+            .context("canonical config path has no parent")?;
+        Ok(parent.join(".tor-socks5-lifecycle-test"))
+    }
+    #[cfg(not(test))]
+    {
+        let _ = canonical_config;
+        base_dir()
+    }
+}
+
 /// State directory for a canonical config path (not created).
 pub(super) fn state_dir_for(canonical_config: &Path) -> Result<PathBuf> {
-    Ok(base_dir()?.join(dir_name_for(canonical_config)))
+    Ok(base_dir_for_config(canonical_config)?.join(dir_name_for(canonical_config)))
 }
 
 /// Canonicalise the effective config path without touching its contents.
@@ -137,14 +275,45 @@ fn canonical_for_missing(resolved: &Path) -> Result<PathBuf> {
 /// so a directory created by an older/looser version is tightened too.
 pub(super) fn ensure_state_dir(config_override: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let canonical = canonical_config_for(config_override)?;
-    let dir = state_dir_for(&canonical)?;
+    let base = base_dir_for_config(&canonical)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        std::fs::create_dir_all(&base)
+            .with_context(|| format!("creating lifecycle base directory {}", base.display()))?;
+        let meta = std::fs::symlink_metadata(&base)
+            .with_context(|| format!("inspecting lifecycle base directory {}", base.display()))?;
+        anyhow::ensure!(
+            meta.file_type().is_dir() && meta.uid() == effective_uid(),
+            "lifecycle base {} is not a current-user-owned real directory",
+            base.display()
+        );
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting lifecycle base {}", base.display()))?;
+        let restricted = std::fs::symlink_metadata(&base)
+            .with_context(|| format!("re-inspecting lifecycle base {}", base.display()))?;
+        anyhow::ensure!(
+            restricted.file_type().is_dir()
+                && restricted.uid() == effective_uid()
+                && restricted.permissions().mode() & 0o7777 == 0o700,
+            "lifecycle base {} is not an owner-private real directory",
+            base.display()
+        );
+    }
+    let dir = base.join(dir_name_for(&canonical));
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("creating state directory {}", dir.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = std::fs::Permissions::from_mode(0o700);
-        std::fs::set_permissions(&dir, perms)
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = std::fs::symlink_metadata(&dir)
+            .with_context(|| format!("inspecting state directory {}", dir.display()))?;
+        anyhow::ensure!(
+            meta.file_type().is_dir() && meta.uid() == effective_uid(),
+            "state directory {} is not a current-user-owned real directory",
+            dir.display()
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("restricting {}", dir.display()))?;
     }
     std::fs::create_dir_all(dir.join(LOGS_DIR))?;
@@ -156,29 +325,32 @@ pub(super) fn ensure_state_dir(config_override: Option<&Path>) -> Result<(PathBu
 /// anything trusts it (binding a socket into it, connecting to it, or
 /// believing its records). On Unix this verifies the directory exists as a
 /// real directory (not a symlink planted in place of one) and has no
-/// group/other access bits; a `0700` directory is usable only by whoever
-/// owns it, and a directory owned by anyone else cannot be written by this
-/// process, so ownership is enforced by the filesystem itself.
+/// group/other access bits and belongs to the effective user. A directory
+/// owned by another account is rejected even if the process can inspect it.
 ///
 /// Windows has no equivalent check with the manifest's dependency set
 /// (creating or inspecting DACLs needs `Win32_Security`); the state
-/// directory there relies on per-user profile inheritance, and IPC is
-/// disabled entirely for that reason (see `ipc.rs`).
+/// directory there relies on per-user profile inheritance.
 #[cfg(unix)]
 pub(super) fn validate_private_dir(dir: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let meta = std::fs::symlink_metadata(dir).context("inspecting state directory")?;
     anyhow::ensure!(
         meta.is_dir(),
         "state directory {} is not a real directory",
         dir.display()
     );
-    let mode = meta.permissions().mode();
     anyhow::ensure!(
-        mode & 0o077 == 0,
-        "state directory {} is not owner-private (mode {:o})",
+        meta.uid() == effective_uid(),
+        "state directory {} is not owned by the current user",
+        dir.display()
+    );
+    let mode = meta.permissions().mode() & 0o7777;
+    anyhow::ensure!(
+        mode == 0o700,
+        "state directory {} is not exactly owner-private (mode {:o})",
         dir.display(),
-        mode & 0o777,
+        mode,
     );
     Ok(())
 }

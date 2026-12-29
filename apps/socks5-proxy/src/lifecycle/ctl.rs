@@ -86,6 +86,7 @@ pub(crate) fn serve_commands(
 
 /// Record readiness once the proxy is bound and serving. Safe to call while
 /// the command listener runs (the session is shared).
+#[cfg(test)]
 pub(crate) fn publish_running(session: &OwnerSession, address: &str) -> Result<()> {
     session.publish_running(address)
 }
@@ -94,9 +95,6 @@ pub(crate) fn publish_running(session: &OwnerSession, address: &str) -> Result<(
 
 /// How long `start` waits for the spawned owner to publish readiness.
 const START_SETTLE_TIMEOUT: Duration = Duration::from_secs(90);
-/// Intent lock file name: held (OS lock) only while a `start` is spawning
-/// and settling, so two racing controllers cannot both spawn a child.
-const START_INTENT_FILE: &str = "start.lock";
 /// How much of the child log is quoted back on a failed start.
 const LOG_TAIL_BYTES: u64 = 2048;
 
@@ -120,112 +118,103 @@ pub struct StartReport {
     pub outcome: StartOutcome,
 }
 
-/// `start` controller: validate the canonical config with the same parse
-/// path the server uses at startup, then spawn a detached instance of this
-/// executable carrying the caller's overrides (`--config <canonical>` plus
-/// any forwarded flags, and the inherited environment — secrets stay in
-/// argv/env, never on disk; only the log file name is persisted).
-///
-/// Idempotent: a live owner means no spawn and [`StartOutcome::AlreadyRunning`]
-/// — but only once that owner has *genuinely* published readiness. An owner
-/// still `starting` (including one spawned by a concurrent `start` that won
-/// the intent lock) is waited out up to [`START_SETTLE_TIMEOUT`]; if it dies
-/// mid-start, the lock is released and this controller proceeds with its
-/// own spawn. Concurrent starts are serialized by an OS intent lock inside
-/// the state directory: the loser waits for either the winner's owner to go
-/// live *and* report readiness, or the intent to be abandoned. Returns only
-/// after readiness is observed; if a spawned child exits early, the error
-/// carries its exit status, the log path and the log tail.
+/// `start` controller: serialize with all lifecycle transitions. A live owner
+/// is an idempotent success once its current attempt has passed the command
+/// channel probe; config validation is reserved for a genuinely fresh spawn.
 pub(crate) fn start(
     config_override: Option<&Path>,
     extra_args: &[OsString],
 ) -> Result<StartReport> {
     let (dir, canonical) = state_dir::ensure_state_dir(config_override)?;
-    // Validate first, exactly the way the server's own startup loads config:
-    // parse-only against the resolved file, no default-file side effects.
-    crate::config::Config::load_with_override(Some(&canonical))
-        .context("validating config before start")?;
-
-    if owner_is_live(&dir) {
-        // An owner (running *or* still starting) exists: wait for genuine
-        // readiness instead of answering from a `starting` record. If it
-        // dies mid-start, fall through and spawn a fresh instance.
-        if let Some(report) = wait_existing_ready(&dir, &canonical)? {
-            return Ok(report);
-        }
-    }
-
-    // Serialize racing starts: hold the intent lock while spawning and
-    // waiting for readiness. It is an OS lock, so a crashed starter never
-    // wedges the file.
-    let _intent = match try_start_intent(&dir)? {
-        Some(lock) => lock,
-        None => return wait_out_other_start(&dir, &canonical, extra_args),
-    };
-
-    if owner_is_live(&dir) {
-        // The winner went live between our first check and the intent lock;
-        // same readiness wait as the fast path above.
-        if let Some(report) = wait_existing_ready(&dir, &canonical)? {
-            return Ok(report);
-        }
-    }
-
-    // Fresh start while holding the intent lock; `_intent` stays alive for
-    // the whole spawn+settle, then releases.
-    spawn_and_settle(&dir, &canonical, extra_args)
+    start_serialized(
+        &dir,
+        || wait_existing_ready(&dir, &canonical),
+        || {
+            crate::config::Config::load_with_override(Some(&canonical))
+                .context("validating config before start")?;
+            spawn_and_settle(&dir, &canonical, extra_args)
+        },
+    )
 }
 
-/// Take the exclusive start-intent lock; `Ok(None)` means another `start`
-/// currently holds it.
-pub(super) fn try_start_intent(dir: &Path) -> Result<Option<std::fs::File>> {
-    let path = dir.join(START_INTENT_FILE);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
-    match ::tor_socks5::persist::file_lock::try_lock(&file) {
-        Ok(()) => Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
-        Err(e) => Err(e).context("locking start intent"),
-    }
-}
-
-/// Another `start` holds the intent lock: wait, bounded, until either its
-/// owner goes live (report `AlreadyRunning`) or the intent is released
-/// (continue with our own start attempt) — or time out.
-fn wait_out_other_start(
+/// Serialize the live-owner check with every other controller transition.
+/// The owner is deliberately checked only after the intent is held: a stop
+/// may have completed while this start waited, in which case we must spawn.
+pub(super) fn start_serialized<T>(
     dir: &Path,
-    canonical: &Path,
-    extra_args: &[OsString],
-) -> Result<StartReport> {
-    let deadline = std::time::Instant::now() + START_SETTLE_TIMEOUT;
-    loop {
-        if owner_is_live(dir) {
-            // Wait the winner out to *genuine* readiness; `None` means it
-            // died mid-start and the path is open again — keep looping.
-            if let Some(report) = wait_existing_ready(dir, canonical)? {
-                return Ok(report);
-            }
-            continue;
+    existing: impl FnOnce() -> Result<Option<T>>,
+    spawn: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _intent = wait_for_transition(dir, START_SETTLE_TIMEOUT)?;
+    if owner_is_live(dir)? {
+        if let Some(report) = existing()? {
+            return Ok(report);
         }
-        if let Some(lock) = try_start_intent(dir)? {
-            // Intent abandoned; retry the normal path while holding it.
-            let _ = lock;
-            return spawn_and_settle(dir, canonical, extra_args);
+    }
+    spawn()
+}
+
+fn wait_for_transition(
+    dir: &Path,
+    timeout: Duration,
+) -> Result<super::ownership::TransitionIntent> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(intent) = super::ownership::TransitionIntent::try_acquire(dir)? {
+            return Ok(intent);
         }
         if std::time::Instant::now() >= deadline {
-            bail!("another start is in progress and did not settle in time");
+            bail!("another lifecycle transition did not settle in time");
         }
-        std::thread::sleep(Duration::from_millis(100));
+        #[cfg(test)]
+        std::fs::write(dir.join("transition-waiting"), b"")?;
+        std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+async fn wait_for_transition_async(
+    dir: &Path,
+    timeout: Duration,
+) -> Result<super::ownership::TransitionIntent> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(intent) = super::ownership::TransitionIntent::try_acquire(dir)? {
+            return Ok(intent);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("another lifecycle transition did not settle in time");
+        }
+        #[cfg(test)]
+        std::fs::write(dir.join("transition-waiting"), b"")?;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Hold the transition intent before checking whether an owner exists.
+/// `None` means absence; other errors remain visible to callers.
+pub(super) async fn lock_live_owner_with(
+    dir: &Path,
+    canonical: &Path,
+) -> Result<Option<(super::ownership::TransitionIntent, u32)>> {
+    let intent = wait_for_transition_async(dir, COMMAND_TIMEOUT).await?;
+    if !owner_is_live(dir)? {
+        return Ok(None);
+    }
+    let owner_pid = read_record_checked(dir, &canonical.to_string_lossy())?
+        .context("live owner has no state record")?
+        .pid;
+    Ok(Some((intent, owner_pid)))
+}
+
+/// Take the exclusive start-intent lock; `Ok(None)` means another transition
+/// currently holds it.
+#[cfg(test)]
+pub(super) fn try_start_intent(dir: &Path) -> Result<Option<std::fs::File>> {
+    Ok(super::ownership::TransitionIntent::try_acquire(dir)?.map(|intent| intent.into_file()))
 }
 
 /// Spawn a fresh detached owner and wait for it to publish readiness. The
-/// caller must already hold the start-intent lock (`_intent` pins it).
+/// caller must already hold the transition lock (`_intent` pins it).
 fn spawn_and_settle(dir: &Path, canonical: &Path, extra_args: &[OsString]) -> Result<StartReport> {
     let mut args: Vec<OsString> = Vec::new();
     args.push(OsString::from("--config"));
@@ -271,13 +260,18 @@ fn wait_for_start_readiness(
             );
         }
         if let Ok(Some(record)) = read_record_checked(dir, &canonical) {
-            // Only this child's own readiness counts: a stale `running`
-            // record from a previous owner must not satisfy us.
-            if record.state == state_file::STATE_RUNNING
-                && record.pid == child.id()
-                && ipc::probe(dir, child.id())
-            {
-                return Ok(());
+            if record.state == state_file::STATE_RUNNING && record.pid == child.id() {
+                let probe = ipc::probe_attempt(dir, child.id(), record.attempt);
+                if probe {
+                    if let Ok(Some(current)) = read_record_checked(dir, &canonical) {
+                        if current.pid == child.id()
+                            && current.attempt == record.attempt
+                            && current.state == state_file::STATE_RUNNING
+                        {
+                            return Ok(());
+                        }
+                    }
+                }
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -293,11 +287,22 @@ fn wait_for_start_readiness(
 
 fn record_address(dir: &Path, canonical: &Path, pid: u32) -> Option<String> {
     let canonical = canonical.to_string_lossy();
+    let record = read_record_checked(dir, &canonical)
+        .ok()
+        .flatten()
+        .filter(|rec| rec.state == state_file::STATE_RUNNING && rec.pid == pid)?;
+    if !ipc::probe_attempt(dir, pid, record.attempt) {
+        return None;
+    }
     read_record_checked(dir, &canonical)
         .ok()
         .flatten()
-        .filter(|rec| rec.state == state_file::STATE_RUNNING && rec.pid == pid)
-        .and_then(|rec| rec.address)
+        .filter(|current| {
+            current.state == state_file::STATE_RUNNING
+                && current.pid == pid
+                && current.attempt == record.attempt
+        })
+        .and_then(|current| current.address)
 }
 
 /// Last [`LOG_TAIL_BYTES`] of a log file, lossy-decoded, for failure
@@ -341,20 +346,30 @@ fn wait_existing_ready(dir: &Path, canonical: &Path) -> Result<Option<StartRepor
     let canonical = canonical.to_string_lossy().into_owned();
     let deadline = std::time::Instant::now() + START_SETTLE_TIMEOUT;
     loop {
-        if !owner_is_live(dir) {
+        if !owner_is_live(dir)? {
             return Ok(None);
         }
-        // Only a `running` record of the live owner counts: a stale or
-        // `starting` record must not be reported as readiness.
         match read_record_checked(dir, &canonical) {
-            Ok(Some(rec)) if rec.state == state_file::STATE_RUNNING && ipc::probe(dir, rec.pid) => {
-                return Ok(Some(StartReport {
-                    pid: rec.pid,
-                    log_path: None,
-                    outcome: StartOutcome::AlreadyRunning {
-                        address: rec.address,
-                    },
-                }));
+            Ok(Some(rec)) if rec.state == state_file::STATE_RUNNING => {
+                let probe = ipc::probe_attempt(dir, rec.pid, rec.attempt);
+                match read_record_checked(dir, &canonical) {
+                    Ok(Some(current))
+                        if current.attempt == rec.attempt
+                            && current.pid == rec.pid
+                            && current.state == state_file::STATE_RUNNING
+                            && probe =>
+                    {
+                        return Ok(Some(StartReport {
+                            pid: rec.pid,
+                            log_path: None,
+                            outcome: StartOutcome::AlreadyRunning {
+                                address: current.address,
+                            },
+                        }));
+                    }
+                    Ok(_) => {}
+                    Err(err) => return Err(err),
+                }
             }
             Ok(_) => {}
             Err(err) => {
@@ -367,6 +382,8 @@ fn wait_existing_ready(dir: &Path, canonical: &Path) -> Result<Option<StartRepor
                  report readiness in time"
             );
         }
+        #[cfg(test)]
+        std::fs::write(dir.join("start-waiting"), b"")?;
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -381,24 +398,39 @@ fn read_record_checked(dir: &Path, canonical_config: &str) -> Result<Option<stat
 pub(crate) fn status(config_override: Option<&Path>) -> Result<StatusReport> {
     let canonical = state_dir::canonical_config_for(config_override)?;
     let dir = state_dir::state_dir_for(&canonical)?;
-    if !dir.is_dir() {
-        return Ok(StatusReport::NotRunning);
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StatusReport::NotRunning)
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting state directory {}", dir.display()))
+        }
     }
     state_dir::validate_private_dir(&dir)?;
-    if !owner_is_live(&dir) {
+    if !owner_is_live(&dir)? {
         return Ok(StatusReport::NotRunning);
     }
     let record = read_record_checked(&dir, &canonical.to_string_lossy())?
         .context("owner lock held but no state record found")?;
     let pid = record.pid;
-    if record.state == state_file::STATE_RUNNING && ipc::probe(&dir, pid) {
+    let probe = ipc::probe_attempt(&dir, pid, record.attempt);
+    let current = read_record_checked(&dir, &canonical.to_string_lossy())?
+        .context("owner lock held but no state record found")?;
+    if record.attempt == current.attempt
+        && record.pid == current.pid
+        && record.state == state_file::STATE_RUNNING
+        && current.state == state_file::STATE_RUNNING
+        && probe
+    {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         Ok(StatusReport::Running {
             pid,
-            address: record.address,
+            address: current.address,
             uptime_secs: now.saturating_sub(record.started),
         })
     } else {
@@ -408,29 +440,32 @@ pub(crate) fn status(config_override: Option<&Path>) -> Result<StatusReport> {
 
 // -------------------------------------------------------------------- stop
 
-/// `stop` controller: ask the live owner to stop gracefully. Returns after
-/// the owner confirms the server has exited (its graceful-stop hook ran to
-/// completion) **and** the owner process's exit has actually been observed
-/// (see [`wait_for_owner_exit`] — never by signalling it). Works on
-/// Windows: the channel is the owner-only named pipe created in `ipc.rs`.
-pub(crate) async fn stop(config_override: Option<&Path>) -> Result<()> {
+/// Stop is idempotent when the state location or owner is absent. Otherwise,
+/// transition intent is acquired before the live-owner check to avoid hiding
+/// a concurrent start. Returns true only after a live owner stopped.
+pub(crate) async fn stop(config_override: Option<&Path>) -> Result<bool> {
     let canonical = state_dir::canonical_config_for(config_override)?;
     let dir = state_dir::state_dir_for(&canonical)?;
-    state_dir::validate_private_dir(&dir)?;
-    if !owner_is_live(&dir) {
-        bail!("no running tor-socks5 instance for this config");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting state directory {}", dir.display()))
+        }
     }
-    // PID from the checked state record (the lock file itself is unreadable
-    // while locked on Windows), captured while the lock was verifiably held.
-    let owner_pid = read_record_checked(&dir, &canonical.to_string_lossy())?
-        .context("live owner has no state record")?
-        .pid;
-    // Windows: open the wait-only handle *before* the IPC round trip so the
-    // wait oracle covers the whole command, never missing the exit.
+    state_dir::validate_private_dir(&dir)?;
+    // The owner is only looked at under the transition intent, so a start or
+    // restart in progress is waited out.
+    let Some((_intent, owner_pid)) = lock_live_owner_with(&dir, &canonical).await? else {
+        return Ok(false);
+    };
+    // Windows: open the wait-only handle before IPC so it cannot miss exit.
     let exit_watch = exit_watch(owner_pid);
     let reply = ipc::transact(&dir, "STOP", COMMAND_TIMEOUT).await?;
     ensure_ok(&reply, "stopped")?;
-    wait_for_owner_exit(&dir, &canonical.to_string_lossy(), owner_pid, exit_watch).await
+    wait_for_owner_exit(&dir, &canonical.to_string_lossy(), owner_pid, exit_watch).await?;
+    Ok(true)
 }
 
 /// Windows-only wait handle for the owner process: opened with
@@ -535,7 +570,7 @@ async fn wait_for_owner_exit(
         if watch.signaled() {
             return Ok(());
         }
-        if !watch.has_handle() && !owner_is_live(dir) {
+        if !watch.has_handle() && !owner_is_live(dir)? {
             return Ok(());
         }
         if !watch.has_handle() {
@@ -565,6 +600,36 @@ fn ensure_ok(reply: &str, expected: &str) -> Result<()> {
 
 // ----------------------------------------------------------------- restart
 
+fn replacement_is_ready(dir: &Path, canonical: &str, replacement_pid: u32) -> Result<bool> {
+    let Some(record) = read_record_checked(dir, canonical)? else {
+        return Ok(false);
+    };
+    if record.state != state_file::STATE_RUNNING || record.pid != replacement_pid {
+        return Ok(false);
+    }
+
+    // State records are hints only. Probe the current owner and attempt before
+    // rereading the record so a stale `running` record cannot satisfy restart.
+    if !ipc::probe_attempt(dir, replacement_pid, record.attempt) {
+        return Ok(false);
+    }
+    let Some(current) = read_record_checked(dir, canonical)? else {
+        return Ok(false);
+    };
+    Ok(current.state == state_file::STATE_RUNNING
+        && current.pid == replacement_pid
+        && current.attempt == record.attempt)
+}
+
+#[cfg(test)]
+pub(super) fn replacement_is_ready_for_test(
+    dir: &Path,
+    canonical: &Path,
+    replacement_pid: u32,
+) -> Result<bool> {
+    replacement_is_ready(dir, &canonical.to_string_lossy(), replacement_pid)
+}
+
 /// `restart` controller: validate the canonical config (parse only — no
 /// default-file side effects), then ask the live owner to gracefully stop
 /// and spawn a detached replacement carrying the *original* launch overrides
@@ -585,23 +650,31 @@ fn ensure_ok(reply: &str, expected: &str) -> Result<()> {
 /// replacement's own load; the replacement's load is the authoritative
 /// check and the controller's check exists to refuse bouncing a live
 /// instance onto an already-broken config.
-pub(crate) async fn restart(config_override: Option<&Path>) -> Result<()> {
+/// Returns false when no instance of this config runs. `check` and the config
+/// load run only for a live one.
+pub(crate) async fn restart(
+    config_override: Option<&Path>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     let canonical = state_dir::canonical_config_for(config_override)?;
-    // Validate first: refuse to bounce a live instance onto a broken config.
+    let dir = state_dir::state_dir_for(&canonical)?;
+    match std::fs::symlink_metadata(&dir) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting state directory {}", dir.display()))
+        }
+    }
+    state_dir::validate_private_dir(&dir)?;
+    let Some((_intent, old_pid)) = lock_live_owner_with(&dir, &canonical).await? else {
+        return Ok(false);
+    };
+    // Refuse to bounce a live instance onto a broken config.
+    check()?;
     crate::config::Config::load_with_override(Some(&canonical))
         .context("validating config before restart")?;
-
-    let dir = state_dir::state_dir_for(&canonical)?;
-    state_dir::validate_private_dir(&dir)?;
-    if !owner_is_live(&dir) {
-        bail!("no running tor-socks5 instance for this config");
-    }
-    // PID from the checked state record (readable even while the lock file
-    // is locked, unlike the lock file's own metadata line on Windows).
     let canonical_str = canonical.to_string_lossy().into_owned();
-    let old_pid = read_record_checked(&dir, &canonical_str)?
-        .context("live owner has no state record")?
-        .pid;
     let exit_watch = exit_watch(old_pid);
 
     let reply = ipc::transact(&dir, "RESTART", COMMAND_TIMEOUT).await?;
@@ -626,15 +699,8 @@ pub(crate) async fn restart(config_override: Option<&Path>) -> Result<()> {
     // transient unlock window.
     let deadline = tokio::time::Instant::now() + RESTART_SETTLE_TIMEOUT;
     loop {
-        if owner_is_live(&dir) {
-            if let Ok(Some(record)) = read_record_checked(&dir, &canonical_str) {
-                if record.state == state_file::STATE_RUNNING
-                    && record.pid == replacement_pid
-                    && ipc::probe(&dir, replacement_pid)
-                {
-                    return Ok(());
-                }
-            }
+        if owner_is_live(&dir)? && replacement_is_ready(&dir, &canonical_str, replacement_pid)? {
+            return Ok(true);
         }
         if tokio::time::Instant::now() >= deadline {
             bail!("replacement (pid {replacement_pid}) did not publish readiness in time");

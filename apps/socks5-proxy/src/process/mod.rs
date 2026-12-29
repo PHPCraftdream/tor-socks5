@@ -7,6 +7,9 @@
 mod apply;
 #[path = "logging.rs"]
 mod logging;
+#[cfg(not(target_os = "android"))]
+#[path = "readiness.rs"]
+mod readiness;
 #[path = "run.rs"]
 mod run;
 #[path = "signals.rs"]
@@ -14,6 +17,8 @@ mod signals;
 
 #[cfg(not(target_os = "android"))]
 pub(crate) use apply::Apply;
+#[cfg(all(test, not(target_os = "android")))]
+mod live_apply;
 pub(crate) use logging::init_tracing;
 // The crypto provider and child-process binding now live in the runtime
 // crate (`host` module); re-exported here so callers need not know.

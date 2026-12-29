@@ -389,25 +389,6 @@ async fn lifecycle_start(mut cli: Cli) -> Result<ExitCode> {
         extra_args.push("--no-upstream".into());
     }
 
-    match lifecycle::status(cli.config.as_deref())? {
-        lifecycle::StatusReport::Running { pid, address, .. } => {
-            println!(
-                "tor-socks5 already running (pid {}, address {})",
-                pid,
-                address.as_deref().unwrap_or("-")
-            );
-            return Ok(ExitCode::SUCCESS);
-        }
-        lifecycle::StatusReport::Starting { .. } => {
-            // Core `start` is idempotent against a live owner (the lock is
-            // already held, so it reports AlreadyRunning instead of spawning
-            // a second instance); delegate to it instead of bailing.
-            let report = lifecycle::start(cli.config.as_deref(), &extra_args)?;
-            print_start_report(&report);
-            return Ok(ExitCode::SUCCESS);
-        }
-        lifecycle::StatusReport::NotRunning => {}
-    }
     let report = match lifecycle::start(cli.config.as_deref(), &extra_args) {
         Ok(report) => report,
         Err(e) => {
@@ -563,48 +544,40 @@ async fn lifecycle_control(
         println!("autostart: {}", if on { "enabled" } else { "disabled" });
     }
 
-    match lifecycle::status(config)? {
-        lifecycle::StatusReport::NotRunning => {
-            // Definitely no lifecycle instance: own-process verbs only —
-            // never touch an installed OS service, only advise its verb.
+    if action == "stop" {
+        // Let stop acquire transition intent before its absent-owner outcome.
+        if lifecycle::stop(config).await? {
+            println!("tor-socks5 stopped");
+            Ok(ExitCode::SUCCESS)
+        } else {
             absent_instance(action)
         }
-        lifecycle::StatusReport::Starting { pid } if action == "status" => {
-            println!("tor-socks5: starting (pid {pid})");
-            // Nonzero: the instance exists but has not published
-            // readiness — scripts must not treat this as "running".
-            Ok(ExitCode::FAILURE)
-        }
-        lifecycle::StatusReport::Running {
-            pid,
-            address,
-            uptime_secs,
-        } if action == "status" => {
-            println!(
-                "tor-socks5: running (pid {pid}, address {}, uptime {}s)",
-                address.as_deref().unwrap_or("-"),
-                uptime_secs
-            );
+    } else if action == "restart" {
+        // Likewise: the owner is decided under the transition intent.
+        if lifecycle::restart(config, || validate_config_like_check(config)).await? {
+            println!("tor-socks5 restarted");
             Ok(ExitCode::SUCCESS)
+        } else {
+            absent_instance(action)
         }
-        // An instance that is still starting can be stopped and restarted:
-        // a long bootstrap must not leave it out of reach.
-        lifecycle::StatusReport::Starting { .. } | lifecycle::StatusReport::Running { .. } => {
-            match action {
-                "stop" => {
-                    lifecycle::stop(config).await?;
-                    println!("tor-socks5 stopped");
-                    Ok(ExitCode::SUCCESS)
-                }
-                "restart" => {
-                    // Refuse to bounce a live instance onto a broken config:
-                    // exactly the `config check` validation, before the bounce.
-                    validate_config_like_check(config)?;
-                    lifecycle::restart(config).await?;
-                    println!("tor-socks5 restarted");
-                    Ok(ExitCode::SUCCESS)
-                }
-                _ => unreachable!("unknown lifecycle controller verb {action}"),
+    } else {
+        match lifecycle::status(config)? {
+            lifecycle::StatusReport::NotRunning => absent_instance(action),
+            lifecycle::StatusReport::Starting { pid } => {
+                println!("tor-socks5: starting (pid {pid})");
+                Ok(ExitCode::FAILURE)
+            }
+            lifecycle::StatusReport::Running {
+                pid,
+                address,
+                uptime_secs,
+            } => {
+                println!(
+                    "tor-socks5: running (pid {pid}, address {}, uptime {}s)",
+                    address.as_deref().unwrap_or("-"),
+                    uptime_secs
+                );
+                Ok(ExitCode::SUCCESS)
             }
         }
     }
