@@ -240,7 +240,9 @@ def git_project(repo, commit):
                             stdout=subprocess.PIPE, text=True).stdout.strip()
     if actual != commit:
         fail("checkout commit does not match requested source commit")
-    data = subprocess.run(["git", "archive", "--format=tar", commit], cwd=repo,
+    # The same bytes on every runner: Windows git would write CRLF.
+    data = subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+                           "archive", "--format=tar", commit], cwd=repo,
                           check=True, stdout=subprocess.PIPE).stdout
     lock_data(data)
     return data
