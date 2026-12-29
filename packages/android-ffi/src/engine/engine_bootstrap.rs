@@ -9,15 +9,89 @@ pub(super) fn is_upkeep(event: &arti_wrapper::BootstrapEvent, ready: bool) -> bo
     ready && matches!(event, Progress(..) | Blocked(_))
 }
 
+pub(super) fn commit_progress(
+    status: &Mutex<EngineStatus>,
+    generation_is_current: impl FnOnce() -> bool,
+    pct: u8,
+) -> bool {
+    let mut current = status.lock().unwrap_or_else(|p| p.into_inner());
+    if !generation_is_current() {
+        return false;
+    }
+    match &*current {
+        EngineStatus::Starting(previous) if pct >= *previous => {
+            *current = EngineStatus::Starting(pct);
+            true
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn commit_ready<T>(
+    status: &Mutex<EngineStatus>,
+    generation_is_current: impl FnOnce() -> bool,
+    install: impl FnOnce() -> T,
+    mark_ready: impl FnOnce(),
+    on_status: EngineStatus,
+) -> Option<T> {
+    let mut current = status.lock().unwrap_or_else(|p| p.into_inner());
+    if !generation_is_current() || !matches!(&*current, EngineStatus::Starting(_)) {
+        return None;
+    }
+    let installed = install();
+    *current = on_status;
+    mark_ready();
+    Some(installed)
+}
+
+pub(super) fn publish_ready<T>(
+    notification_gate: &Mutex<()>,
+    status: &Mutex<EngineStatus>,
+    generation_is_current: impl FnOnce() -> bool,
+    install: impl FnOnce() -> T,
+    mark_ready: impl FnOnce(),
+    on_status: EngineStatus,
+    emit_ready: impl FnOnce(BootstrapEvent),
+) -> Option<T> {
+    let _notification = notification_gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let installed = commit_ready(
+        status,
+        generation_is_current,
+        install,
+        mark_ready,
+        on_status,
+    )?;
+    // The status mutex is released by commit_ready before this notification;
+    // the notification gate only preserves commit-to-emission ordering.
+    emit_ready(BootstrapEvent::Ready);
+    Some(installed)
+}
+
 /// What a bootstrap event does to the engine status and to the Java side.
 pub(super) fn event_sink(
+    notification_gate: Arc<Mutex<()>>,
     reached_ready: Arc<AtomicBool>,
     failed_already_emitted: Arc<AtomicBool>,
-    set_status: impl Fn(EngineStatus) + Send + Sync + 'static,
+    set_status: impl Fn(EngineStatus) -> bool + Send + Sync + 'static,
     emit: impl Fn(BootstrapEvent) + Send + Sync + 'static,
 ) -> BootstrapEventCallback {
     let last_progress = AtomicU8::new(0);
     Arc::new(move |event| {
+        // Failures are terminal and must not wait behind a progress/readiness
+        // notification that is currently inside a Java callback.
+        if matches!(&event, BootstrapEvent::Failed(_)) {
+            if failed_already_emitted.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            emit(event);
+            return;
+        }
+
+        let _notification = notification_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if is_upkeep(&event, reached_ready.load(Ordering::SeqCst)) {
             return;
         }
@@ -29,19 +103,25 @@ pub(super) fn event_sink(
                 // then a 15% consensus update). Never make the user-visible status go
                 // backwards or overwrite a later stage with an older one.
                 let previous = last_progress.fetch_max(pct, Ordering::SeqCst);
-                if pct < previous {
+                if pct < previous || !crate::callback::admit_nonterminal(&failed_already_emitted) {
                     return;
                 }
-                set_status(EngineStatus::Starting(pct));
+                if !set_status(EngineStatus::Starting(pct)) {
+                    return;
+                }
             }
             // The bootstrap watcher's Ready is not the engine's: that one is emitted after
             // the listener is bound.
             BootstrapEvent::Ready => return,
             // Non-fatal: the status stays.
             BootstrapEvent::Blocked(_) => {}
-            // bootstrap_with_notify already relayed this; tell engine_main's catch-all not
-            // to emit a second onFailed for the same error.
-            BootstrapEvent::Failed(_) => failed_already_emitted.store(true, Ordering::SeqCst),
+            // Handled before acquiring the notification gate above.
+            BootstrapEvent::Failed(_) => unreachable!("Failed handled before notification lock"),
+        }
+        // A failure can race with the status commit above. Recheck for every
+        // non-terminal notification immediately before it reaches Java.
+        if !crate::callback::admit_nonterminal(&failed_already_emitted) {
+            return;
         }
         emit(event);
     })

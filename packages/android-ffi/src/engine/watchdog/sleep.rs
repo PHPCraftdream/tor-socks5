@@ -20,13 +20,17 @@ impl SleepDetector {
     }
 
     pub(super) fn poll(&mut self) -> Option<Duration> {
-        let (boottime, monotonic) = clocks()?;
+        self.poll_sample(clocks())
+    }
+
+    pub(super) fn poll_sample(&mut self, sample: Option<(Duration, Duration)>) -> Option<Duration> {
+        let (boottime, monotonic) = sample?;
         self.observe(boottime, monotonic)
     }
 }
 
 #[cfg(target_os = "android")]
-fn clocks() -> Option<(Duration, Duration)> {
+pub(super) fn clocks() -> Option<(Duration, Duration)> {
     fn read(clock: libc::clockid_t) -> Option<Duration> {
         let mut time = libc::timespec {
             tv_sec: 0,
@@ -45,7 +49,7 @@ fn clocks() -> Option<(Duration, Duration)> {
 }
 
 #[cfg(not(target_os = "android"))]
-fn clocks() -> Option<(Duration, Duration)> {
+pub(super) fn clocks() -> Option<(Duration, Duration)> {
     None
 }
 

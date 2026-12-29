@@ -396,8 +396,8 @@ async fn async_bridge_store_persistence_runs_on_blocking_pool() {
 
 /// Serializes the generation-guard tests below: they touch the process-global
 /// `STATUS` and `ENGINE_GENERATION` statics, so they must not interleave with
-/// each other.
-static GENERATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// each other or readiness tests.
+pub(super) static GENERATION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// TS3-05 regression -- "поздний статус не затрагивает новое поколение": a
 /// stale engine generation's teardown (`clear_shared_state` +
