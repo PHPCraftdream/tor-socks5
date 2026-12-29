@@ -98,6 +98,12 @@ if [ "$prerelease" = true ]; then
   done
 fi
 
+# New release tags; v0.2.0 is retained only for pre-existing legacy assets.
+if [ "$tag" = "v0.2.0" ]; then
+  echo "ОШИБКА: тег v0.2.0 зарезервирован для legacy-ассетов; новые релизы под этим тегом запрещены" >&2
+  exit 1
+fi
+
 # Манифест-гейт: точное равенство версии тега (без 'v', включая prerelease)
 # и [package].version из переданного Cargo.toml (argv[2]). Только после полной
 # валидации формата тега.

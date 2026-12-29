@@ -3,8 +3,8 @@
 помеченной строкой в $HOME/.profile и $HOME/.bashrc (на macOS ещё и в
 $HOME/.zshrc), владение строками через маркер установки (параметр может
 содержать НЕСКОЛЬКО записей path-profile), точные инструкции для ТЕКУЩЕЙ
-оболочки, вызов 'disable --now' при uninstall (сбой прерывает удаление ДО
-отката PATH и каких-либо изменений).
+оболочки, вызов 'stop' при uninstall (matching registration отклоняется до
+остановки; отказ stop прерывает удаление ДО отката PATH и каких-либо изменений).
 
 Всё — на МОКАХ: curl/uname/sysctl — stub'ы (fixtures.make_fakebin), tor-socks5
 в архиве — mock-скрипт, который только ЖУРНАЛИТ argv и завершается сам.
@@ -26,7 +26,7 @@ SH = shutil.which("sh")
 
 # Mock «установленного бинарника»: НЕ tor-socks5. Пишет argv в журнал
 # (TORSOCKS5_STOP_LOG) и завершается с заданным кодом — только для того,
-# чтобы проверить, что uninstall вызывает `disable --now` и падает от его
+# чтобы проверить, что uninstall вызывает `stop` и падает от его
 # сбоя ДО отката PATH и удаления.
 STOP_MOCK_TMPL = (
     b"#!/bin/sh\n"
@@ -37,7 +37,7 @@ STOP_MOCK_OK = STOP_MOCK_TMPL % 0
 STOP_MOCK_FAIL = STOP_MOCK_TMPL % 3
 
 # Неисполняемый marker (fx.MARKER) на uninstall НЕ годится: install.sh делает
-# бинарник +x и вызывает 'disable --now' — сбой запуска прерывает удаление
+# бинарник +x и вызывает 'stop' — сбой запуска прерывает удаление
 # ДО любых изменений (по дизайну). Поэтому build() по умолчанию кладёт в архив
 # УСПЕШНЫЙ stop-мок, а не fx.MARKER.
 
@@ -427,27 +427,49 @@ class ShInstallPathTests(unittest.TestCase):
     def test_uninstall_invokes_service_stop_via_installed_binary(self):
         ctx, dest, user, snapshot = self.install_full(binary_data=STOP_MOCK_OK)
         self.assertEqual(self.install(ctx, "--uninstall").returncode, 0)
-        # мок журналирует argv: ровно `disable --now`
-        self.assertEqual(fx.file_bytes(ctx["stop_log"]), b"disable\n--now\n")
+        # мок журналирует argv: ровно `stop`
+        self.assertEqual(fx.file_bytes(ctx["stop_log"]), b"stop\n")
         self.assertFalse(os.path.exists(self.default_bin(ctx)))
 
     def test_uninstall_stop_failure_aborts_before_deletion(self):
         ctx, dest, user, snapshot = self.install_full(binary_data=STOP_MOCK_FAIL)
         p = self.install(ctx, "--uninstall")
         self.assertNotEqual(p.returncode, 0)
-        # мок журналирует argv: ровно `disable --now` (как при успехе)
-        self.assertEqual(fx.file_bytes(ctx["stop_log"]), b"disable\n--now\n")
+        # мок журналирует argv: ровно `stop` (как при успехе)
+        self.assertEqual(fx.file_bytes(ctx["stop_log"]), b"stop\n")
         # abort ДО удаления: бинарник, маркер, лицензии и профиль не тронуты
         self.assertTrue(os.path.exists(self.default_bin(ctx)))
         self.assertTrue(os.path.exists(self.marker_path(ctx, dest)))
         self.assertTrue(os.path.exists(os.path.join(dest, "tor-socks5-licenses",
                                                     "LICENSE-MIT")))
+        self.assertTrue(os.path.exists(os.path.join(dest, "tor-socks5-licenses",
+                                                    "LICENSE-APACHE")))
         msg = p.stderr.decode("utf-8")
         self.assertIn("остановите службу вручную", msg)
-        self.assertIn("самого старого релиза", msg)
+        self.assertIn("обновите tor-socks5", msg)
         # abort ДО отката PATH: профиль равен снимку ПОСЛЕ установки
         # (user + наша строка)
         self.assertEqual(self.profile_bytes(ctx), snapshot)
+        # Upgrade in the same install directory replaces the legacy binary;
+        # retry then succeeds without changing the preserved user files.
+        upgraded = self.build(binary_data=STOP_MOCK_OK)
+        upgraded["env"]["HOME"] = ctx["home"]
+        upgraded["env"]["TORSOCKS5_STOP_LOG"] = ctx["stop_log"]
+        p = self.install(upgraded, "--from-dir", upgraded["dl"],
+                         "--install-dir", dest, "--no-path")
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertEqual(fx.file_bytes(os.path.join(dest, "tor-socks5")), STOP_MOCK_OK)
+        p = self.install(upgraded, "--uninstall", "--install-dir", dest)
+        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertFalse(os.path.exists(os.path.join(dest, "tor-socks5")))
+        self.assertFalse(os.path.exists(self.marker_path(ctx, dest)))
+        for license_name in ("LICENSE-MIT", "LICENSE-APACHE"):
+            self.assertFalse(os.path.exists(os.path.join(
+                dest, "tor-socks5-licenses", license_name)))
+        self.assertEqual(fx.file_bytes(os.path.join(dest, "tor-socks5.conf")), b"key=value\n")
+        self.assertEqual(fx.file_bytes(os.path.join(dest, "tor-socks5-licenses",
+                                                     "user-note.txt")), b"keep\n")
+        self.assertEqual(self.profile_bytes(ctx), user)
 
     def test_uninstall_missing_profile_succeeds(self):
         ctx, dest, user, snapshot = self.install_full()

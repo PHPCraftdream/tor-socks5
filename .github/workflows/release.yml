@@ -130,6 +130,12 @@ jobs:
           cp "$src" "$tmp/tor-socks5"
           cp LICENSE-MIT LICENSE-APACHE "$tmp"
           tar czf "$archive" -C "$tmp" tor-socks5 LICENSE-MIT LICENSE-APACHE
+          args=(--archive "$archive" --binary "$src" --tag "$GH_REF_NAME" --target "${{ matrix.target }}" --format tar.gz)
+          case "${{ matrix.target }}" in
+            x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) args+=(--run-version --gnu-inspect) ;;
+            *) args+=(--installer-smoke) ;;
+          esac
+          python3 -I .github/release/archive/check_archive.py "${args[@]}"
           shasum -a 256 "$archive" > "$archive.sha256"
 
       - name: Package (windows)
@@ -143,6 +149,8 @@ jobs:
           $tmp = New-Item -ItemType Directory -Path ([System.IO.Path]::GetTempPath() + [System.Guid]::NewGuid().ToString())
           Copy-Item $src "$tmp/tor-socks5.exe"
           Compress-Archive -Path "$tmp/tor-socks5.exe", "$PWD/LICENSE-MIT", "$PWD/LICENSE-APACHE" -DestinationPath $archive
+          python -I .github/release/archive/check_archive.py --archive "$archive" --binary "$src" --tag "$env:GH_REF_NAME" --target ${{ matrix.target }} --format zip --installer-smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
           "$hash *$archive" | Out-File -NoNewline -Encoding ascii "$archive.sha256"
 

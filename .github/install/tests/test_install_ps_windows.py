@@ -3,13 +3,13 @@
 test_install_ps.py, чтобы каждый файл оставался <= 1000 строк): Path ПО
 УМОЛЧАНИЮ (-NoAddToPath opt-out) с ownership-aware отменой при -Uninstall,
 ТОЧНЫЕ команды обновления Path ТЕКУЩЕГО терминала и остановка сервиса командой
-"disable --now" УСТАНОВЛЕННОГО бинарника (как в install.sh). Общий harness
+"stop" УСТАНОВЛЕННОГО бинарника (без изменения автозапуска). Общий harness
 лежит ЗДЕСЬ и импортируется основным файлом. Запуск (python -I):
   python -I .github/install/tests/test_install_ps_windows.py PowerShellWindowsSliceTests
 
 Реальный HKCU НЕ затрагивается НИКОГДА (даже в CI): powershell_mock.ps1
 заменяет точные registry-обращения в загруженном исходнике install.ps1 на
-fake-хранилище в temp-файле теста (scenario registry_store).
+fake-хранилища Path и Run в temp-файлах теста.
 """
 
 import json
@@ -28,10 +28,9 @@ PS_WRAPPER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 class _PowerShellHarness(unittest.TestCase):
-    """Общий harness для обоих сьютов: запуск НАСТОЯЩЕГО install.ps1 как
-    дочернего процесса через powershell_mock.ps1; HKCU\\Environment\\Path
-    подменяется fake-хранилищем в temp-файле (см. powershell_mock.ps1),
-    реальный реестр не читается и не пишется. Без тестов."""
+    """Общий harness запускает настоящий install.ps1 через powershell_mock.ps1.
+    HKCU Environment\\Path и Run calls заменяются fake-хранилищами в temp-файлах;
+    реестр и реальные процессы не трогаются."""
     def setUp(self):
         fx.require_ci_gate()
         self.area = fx.TempArea(self)
@@ -39,6 +38,8 @@ class _PowerShellHarness(unittest.TestCase):
         # fake-хранилище HKCU\Environment\Path этого теста (temp-файл);
         # все сборки сценария в рамках теста разделяют его (install -> uninstall)
         self.reg_store = os.path.join(self.area.path, "hkcu-environment.json")
+        self.run_store = os.path.join(self.area.path, "hkcu-run.json")
+        self._write_run_values({})
 
     # --- helpers -------------------------------------------------------
 
@@ -77,6 +78,7 @@ class _PowerShellHarness(unittest.TestCase):
                 "joinpath_mode": joinpath_mode or "none",
                 "joinpath_path": joinpath_path,
                 "registry_store": self.reg_store,
+                "run_store": self.run_store,
                 "log": os.path.join(self.area.path,
                                     "ps-log-%d.jsonl" % self._build_n)}
         scen_path = self.area.file("scenario.json",
@@ -139,11 +141,32 @@ class _PowerShellHarness(unittest.TestCase):
             json.dump(data, f)
 
 
+    @staticmethod
+    def extended_path(path):
+        path = os.path.abspath(path)
+        if path.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + path[2:]
+        return "\\\\?\\" + path
+
+    def _write_run_values(self, values):
+        with open(self.run_store, "w", encoding="utf-8") as f:
+            json.dump(values, f)
+
+    def _read_run_values(self):
+        with open(self.run_store, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def unrelated_run_registration(self):
+        exe = self.area.file("unrelated-proxy.exe", b"")
+        config = self.area.file("unrelated-node.ktav", b"")
+        return '"%s" "--config" "%s"' % (exe, config)
+
     def build_fromdir(self):
         # Сценарий БЕЗ release/downloads, fail_api=true: FromDir сеть не трогает
         self._build_n += 1
         scen = {"fail_api": True,
                 "registry_store": self.reg_store,
+                "run_store": self.run_store,
                 "log": os.path.join(self.area.path,
                                     "ps-log-%d.jsonl" % self._build_n)}
         scen_path = self.area.file("scenario.json",
@@ -184,9 +207,9 @@ def read_log(path):
 class PowerShellWindowsSliceTests(_PowerShellHarness):
     """Срез Windows-установщика: Path ПО УМОЛЧАНИЮ (-NoAddToPath opt-out) с
     ownership-aware отменой при -Uninstall, ТОЧНЫЕ команды для ТЕКУЩЕГО
-    терминала и остановка сервиса: "disable --now" УСТАНОВЛЕННОГО бинарника
-    перед удалением. LEGACY-бинарник — ненулевой код выхода 2 (нет подкоманды
-    "disable"): удаление продолжается. ГЕНУИННЫЙ сбой ЗАПУСКА (исключение
+    терминала и остановка сервиса: только "stop" УСТАНОВЛЕННОГО бинарника,
+    без побочного отключения автозапуска. LEGACY-бинарник — ненулевой код выхода
+    2 (нет подкоманды "stop"): удаление продолжается. ГЕНУИННЫЙ сбой ЗАПУСКА
     Start-Process) и ГЕНУИННЫЙ сбой остановки (ненулевой код, таймаут)
     прерывают удаление, бинарник сохраняется. Остановка и реестр ПОЛНОСТЬЮ
     замоканы (powershell_mock.ps1):
@@ -229,15 +252,23 @@ class PowerShellWindowsSliceTests(_PowerShellHarness):
             os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
         return ctx
 
-    def uninstall(self, engine, dest, stop_behavior=None):
+    def uninstall(self, engine, dest, stop_behavior=None, quiet=False,
+                  destructive_default_config=None, env_extra=None):
         ctx = self.build_fromdir()
-        if stop_behavior is not None:
+        if stop_behavior is not None or destructive_default_config is not None:
             with open(ctx["scen"], "r", encoding="utf-8") as f:
                 scen = json.load(f)
-            scen["stop_behavior"] = stop_behavior
+            if stop_behavior is not None:
+                scen["stop_behavior"] = stop_behavior
+            if destructive_default_config is not None:
+                scen["destructive_default_config"] = destructive_default_config
             with open(ctx["scen"], "w", encoding="utf-8") as f:
                 json.dump(scen, f, ensure_ascii=False)
-        p = self.ps_run(ctx, dest, engine=engine, extra_args=["-Uninstall"])
+        args = ["-Uninstall"]
+        if quiet:
+            args.append("-Quiet")
+        p = self.ps_run(ctx, dest, engine=engine, env_extra=env_extra,
+                        extra_args=args)
         return p, ctx
 
     # --- Path по умолчанию + ТОЧНЫЕ инструкции текущего терминала ----------
@@ -327,7 +358,73 @@ class PowerShellWindowsSliceTests(_PowerShellHarness):
                 out = p.stdout.decode("utf-8", "replace")
                 self.assertNotIn("Where-Object", out)
 
-    # --- "disable --now" установленного бинарника ---------------------------
+    def test_uninstall_custom_config_registration_refuses_removal(self):
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                dest = self.area.subdir("dest-custom-one-" + engine)
+                self.install_no_add_to_path(engine, dest)
+                exe = os.path.join(dest, "tor-socks5.exe")
+                config = self.extended_path(self.area.file("custom-node.ktav", b""))
+                stored_exe = self.extended_path(exe)
+                values = {"tor-socks5-lc-custom": '"%s" "--config" "%s"' % (stored_exe, config)}
+                self._write_run_values(values)
+                p, ctx = self.uninstall(engine, dest, stop_behavior="exit0", quiet=True)
+                self.assertNotEqual(p.returncode, 0)
+                out = p.stdout.decode("utf-8", "replace")
+                self.assertEqual(p.stderr, b"")
+                self.assertIn("FAILED:", out)
+                self.assertIn("Remaining per-user HKCU Run registrations reference this executable", out)
+                self.assertIn("uninstall refused before stop", out)
+                self.assertIn("Disable this registration: & '" + exe + "' --config '" + config + "' disable --now", out)
+                self.assertTrue(os.path.exists(exe))
+                self.assertEqual(self._read_run_values(), values)
+                self.assertEqual(len(self.stop_log(ctx)), 0)
+
+    def test_uninstall_custom_only_keeps_unrelated_run_registration(self):
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                dest = self.area.subdir("dest-custom-only-" + engine)
+                self.install_no_add_to_path(engine, dest)
+                unrelated = self.unrelated_run_registration()
+                self._write_run_values({"unrelated-entry": unrelated})
+                p, ctx = self.uninstall(engine, dest, stop_behavior="exit0")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertFalse(os.path.exists(os.path.join(dest, "tor-socks5.exe")))
+                self.assertEqual(self._read_run_values(), {"unrelated-entry": unrelated})
+
+    def test_uninstall_refuses_remaining_configs_for_its_binary(self):
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                dest = self.area.subdir("dest-two-configs-" + engine)
+                self.install_no_add_to_path(engine, dest)
+                exe = os.path.join(dest, "tor-socks5.exe")
+                first = self.extended_path(self.area.file("config-one.ktav", b""))
+                second = self.extended_path(self.area.file("config-two.ktav", b""))
+                first_exe = self.extended_path(exe)
+                second_exe = self.extended_path(exe)
+                values = {
+                    "tor-socks5-lc-one": '"%s" "--config" "%s"' % (first_exe, first),
+                    "tor-socks5-lc-two": '"%s" "--config" "%s"' % (second_exe, second),
+                    "unrelated-entry": self.unrelated_run_registration(),
+                }
+                self._write_run_values(values)
+                p, ctx = self.uninstall(engine, dest, stop_behavior="exit0")
+                self.assertNotEqual(p.returncode, 0)
+                out = p.stdout.decode("utf-8", "replace")
+                self.assertEqual(p.stderr, b"")
+                self.assertIn("FAILED:", out)
+                self.assertIn("Remaining per-user HKCU Run registrations reference this executable", out)
+                self.assertIn("uninstall refused before stop", out)
+                self.assertIn(first, out)
+                self.assertIn(second, out)
+                self.assertIn("Disable this registration: & '" + exe + "' --config '" + first + "' disable --now", out)
+                self.assertIn("Disable this registration: & '" + exe + "' --config '" + second + "' disable --now", out)
+                self.assertTrue(os.path.exists(exe))
+                self.assertTrue(os.path.exists(self.marker_path(dest)))
+                self.assertEqual(self._read_run_values(), values)
+                self.assertEqual(self.stop_log(ctx), [])
+
+    # --- "stop" установленного бинарника -------------------------------
 
     def stop_log(self, ctx):
         return [r for r in self.ps_log(ctx) if r["fn"] == "Start-Process"]
@@ -337,11 +434,45 @@ class PowerShellWindowsSliceTests(_PowerShellHarness):
         self.assertEqual(len(calls), 1, calls)
         self.assertEqual(calls[0]["filePath"].lower(),
                          os.path.join(dest, "tor-socks5.exe").lower())
-        # "disable --now", как в install.sh: остановка экземпляра + снятие autostart
-        self.assertEqual(calls[0]["argumentList"], ["disable", "--now"])
+        # uninstall uses stop only; it must not mutate any Run registration.
+        self.assertEqual(calls[0]["argumentList"], ["stop"])
+
+    def test_uninstall_stop_preserves_foreign_default_config_registration(self):
+        # A default-config registration belongs to another executable. The old
+        # disable --now uninstall command silently removed it by config identity;
+        # this mock really deletes that fake Run value if those args are used.
+        for engine in self.for_each_engine():
+            with self.subTest(engine=engine):
+                dest = self.area.subdir("dest-foreign-default-" + engine)
+                self.install_no_add_to_path(engine, dest)
+                appdata = self.area.subdir("isolated-appdata-" + engine)
+                default_config = os.path.join(
+                    appdata, "tor-socks5", "tor-socks5.ktav")
+                os.makedirs(os.path.dirname(default_config), exist_ok=True)
+                with open(default_config, "wb") as f:
+                    f.write(b"# isolated default config identity\n")
+                foreign_exe = self.area.file(
+                    "foreign-tor-socks5-" + engine + ".exe", b"foreign")
+                foreign_registration = '"%s" "--config" "%s"' % (
+                    self.extended_path(foreign_exe),
+                    self.extended_path(default_config))
+                values = {"foreign-default-config": foreign_registration}
+                self._write_run_values(values)
+
+                p, ctx = self.uninstall(
+                    engine, dest, stop_behavior="destructive-disable-default",
+                    destructive_default_config=self.extended_path(default_config),
+                    env_extra={"APPDATA": appdata})
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assert_one_stop_call(ctx, dest)
+                self.assertEqual(self._read_run_values(), values)
+                self.assertNotIn("MockRemoveDefaultRunRegistration",
+                                 [r["fn"] for r in self.ps_log(ctx)])
+                self.assertFalse(os.path.exists(os.path.join(
+                    dest, "tor-socks5.exe")))
 
     def test_uninstall_stop_invoked_then_binary_removed(self):
-        # stop_behavior=exit0: единственный mocked вызов "<exe> disable --now",
+        # stop_behavior=exit0: единственный mocked вызов "<exe> stop",
         # затем бинарник удаляется
         for engine in self.for_each_engine():
             with self.subTest(engine=engine, behavior="exit0"):
@@ -411,7 +542,7 @@ class PowerShellWindowsSliceTests(_PowerShellHarness):
                     self.assertNotEqual(p.returncode, 0)
                     out = p.stdout.decode("utf-8", "replace")
                     self.assertIn("удаление не завершено", out)
-                    # остановка при этом прошла ("disable --now" — exit0)
+                    # остановка при этом прошла ("stop" — exit0)
                     self.assert_one_stop_call(ctx2, dest)
                     self.assertIn("сервис остановлен", out)
                     # бинарник, marker и лицензии сохранены
@@ -430,7 +561,7 @@ class PowerShellWindowsSliceTests(_PowerShellHarness):
 
     def test_uninstall_legacy_exit_code_2_proceeds_removal(self):
         # LEGACY-бинарник моделируется как НЕнулевой код выхода 2 (нет
-        # подкоманды "disable"): процесс не является запущенной службой,
+        # подкоманды "stop"): процесс не является запущенной службой,
         # код логируется и удаление ПРОДОЛЖАЕТСЯ
         for engine in self.for_each_engine():
             with self.subTest(engine=engine, behavior="legacy"):

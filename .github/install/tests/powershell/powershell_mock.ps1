@@ -20,21 +20,24 @@
 #   status404[]     — URL, на который Invoke-WebRequest бросает 404 (та же
 #                     ps51-форма Response, что у redirect'ов, но БЕЗ Location):
 #                     проверенный absence -> install.ps1 возвращает $false
-#   stop_behavior   — поведение mock-Start-Process (остановка при -Uninstall,
-#                     install.ps1 вызывает "<exe> disable --now", как в install.sh):
-#                     отсутствует или "exit0" — процесс-заглушка, WaitForExit
-#                     сразу true, код 0 (сервис остановлен, удаление
-#                     продолжается) — ЗНАЧЕНИЕ ПО УМОЛЧАНИЮ;
+#   stop_behavior   — mock-Start-Process uninstall behavior. install.ps1 runs
+#                     "<exe> stop":
+#                     absent or "exit0" — process stub, exit code 0 (default);
 #                     "reject" — запуск выбрасывает исключение
 #                     (ГЕНУИННЫЙ сбой запуска: неисполняемый файл и т.п. —
 #                     удаление ПРЕРЫВАЕТСЯ, бинарник сохраняется);
 #                     "legacy" — процесс-заглушка, код 2 (модель legacy-
-#                     бинарника без подкоманды "disable": удаление продолжается);
+#                     бинарника без подкоманды "stop": удаление продолжается);
 #                     "exit-nonzero" — заглушка с кодом 3 (ГЕНУИННЫЙ сбой
 #                     остановки, удаление прерывается, бинарник сохраняется);
 #                     "timeout" — WaitForExit возвращает false, Kill()
 #                     разрешён (заглушка; ГЕНУИННЫЙ сбой, удаление прерывается).
-#                     Реальный процесс НИКОГДА не запускается.
+#                     "destructive-disable-default" — if disable --now is
+#                     invoked, actually remove from run_store the registration
+#                     whose config matches destructive_default_config.
+#   destructive_default_config — config identity targeted by the destructive
+#                     disable mock; a foreign executable's registration for
+#                     that config must survive uninstall's stop.
 #   registry_store  — путь JSON-файла fake-хранилища HKCU\Environment\Path
 #                     (тестовая temp-область); ЕСЛИ СЦЕНАРИЙ ЕГО НЕ ЗАДАЁТ,
 #                     wrapper использует хранилище по умолчанию
@@ -43,7 +46,9 @@
 #                     registry-обращения в загруженном исходнике install.ps1
 #                     на fake-объект этого хранилища; реальный реестр не
 #                     читается и не пишется никогда (даже в CI).
-#   log            — путь JSONL-журнала фактических вызовов mock'ов
+#   run_store      — JSON object of isolated HKCU Run value names to REG_SZ text.
+#   log            — путь JSONL-журнала фактических вызовов mock'ов.
+#                     Реальный процесс НИКОГДА не запускается.
 #
 # Параметры установщика (-Version/-Proxy/-FromDir/-Quiet/-Help/-AddToPath/
 # -NoAddToPath/-Uninstall) пробрасываются в install.ps1 БЕЗ изменений; -Proxy дополнительно
@@ -200,7 +205,30 @@ if ($Scen.joinpath_mode -and $Scen.joinpath_mode -ne 'none') {
     }
 }
 
-# Mock остановки УСТАНОВЛЕННОГО бинарника: реальный процесс не создаётся.
+function Remove-FakeDefaultRunRegistration([string]$ConfigIdentity) {
+    $storeProp = $Scen.PSObject.Properties['run_store']
+    $storePath = if ($storeProp -and [string]$storeProp.Value) {
+        [string]$storeProp.Value
+    } else { $ScenarioPath + '.default-runstore.json' }
+    if (-not [System.IO.File]::Exists($storePath)) { return }
+    $values = [System.IO.File]::ReadAllText($storePath) | ConvertFrom-Json
+    $removed = $false
+    foreach ($prop in @($values.PSObject.Properties)) {
+        $command = [string]$prop.Value
+        $quoted = [regex]::Matches($command, '"([^"]*)"')
+        if ($quoted.Count -ge 3 -and $quoted[1].Groups[1].Value -ceq '--config' -and
+            [String]::Equals($quoted[2].Groups[1].Value, $ConfigIdentity,
+                [StringComparison]::OrdinalIgnoreCase)) {
+            $values.PSObject.Properties.Remove($prop.Name)
+            $removed = $true
+        }
+    }
+    if ($removed) {
+        [System.IO.File]::WriteAllText($storePath, ($values | ConvertTo-Json -Compress))
+        Write-MockLog @{ fn = 'MockRemoveDefaultRunRegistration'; config = $ConfigIdentity }
+    }
+}
+
 class MockStopProcess {
     hidden [int]$code
     hidden [bool]$exitNow
@@ -212,14 +240,18 @@ class MockStopProcess {
 }
 function Start-Process {
     param($FilePath, $ArgumentList, [switch]$Wait, [switch]$PassThru, $WindowStyle)
-    Write-MockLog @{
-        fn = 'Start-Process'; filePath = [string]$FilePath
-        argumentList = @($ArgumentList | ForEach-Object { [string]$_ })
-    }
+    $argStrings = @($ArgumentList | ForEach-Object { [string]$_ })
+    Write-MockLog @{ fn = 'Start-Process'; filePath = [string]$FilePath; argumentList = $argStrings }
     $behavior = 'exit0'   # поведение по умолчанию: сервис остановлен, код 0
     if ($Scen.PSObject.Properties['stop_behavior'] -and [string]$Scen.stop_behavior) { $behavior = [string]$Scen.stop_behavior }
+    if ($behavior -eq 'destructive-disable-default' -and
+        $argStrings.Count -eq 2 -and $argStrings[0] -ceq 'disable' -and
+        $argStrings[1] -ceq '--now') {
+        Remove-FakeDefaultRunRegistration ([string]$Scen.destructive_default_config)
+    }
     switch ($behavior) {
         'exit0' { return [MockStopProcess]::new(0, $true) }
+        'destructive-disable-default' { return [MockStopProcess]::new(0, $true) }
         'legacy' { return [MockStopProcess]::new(2, $true) }
         'exit-nonzero' { return [MockStopProcess]::new(3, $true) }
         'timeout' { return [MockStopProcess]::new(0, $false) }
@@ -227,15 +259,38 @@ function Start-Process {
     }
 }
 
+class FakeRunKey {
+    hidden [string]$storePath
+    FakeRunKey([string]$p) { $this.storePath = $p }
+    hidden [object] Load() {
+        if (-not [System.IO.File]::Exists($this.storePath)) { return [pscustomobject]@{} }
+        return [System.IO.File]::ReadAllText($this.storePath) | ConvertFrom-Json
+    }
+    [string[]] GetValueNames() {
+        $st = $this.Load()
+        if ($null -eq $st -or $st.PSObject.Properties.Count -eq 0) { return [string[]]@() }
+        return [string[]]@($st.PSObject.Properties | ForEach-Object { [string]$_.Name })
+    }
+    [object] GetValue([string]$name, [object]$defaultValue, [object]$options) {
+        $st = $this.Load()
+        $prop = $st.PSObject.Properties[$name]
+        if (-not $prop) { return $defaultValue }
+        return $prop.Value
+    }
+    [void] Dispose() { }
+}
+function Get-FakeRunKey {
+    $prop = $Scen.PSObject.Properties['run_store']
+    if ($prop -and [string]$prop.Value) { return [FakeRunKey]::new([string]$prop.Value) }
+    return [FakeRunKey]::new($ScenarioPath + '.default-runstore.json')
+}
+
 # --- Fake HKCU\Environment\Path (замена registry-обращений в install.ps1) ---
 #
-# Точные registry-обращения установщика — ДВА литеральных выражения
-#   [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $false)   # чтение
-#   [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)    # запись
-# Ниже они текстово заменяются в прочитанном исходнике install.ps1 на вызовы
-# Get-FakeEnvKey, возвращающие объект этого класса. Хранилище — JSON-файл
-# в temp-области теста (scenario registry_store): {exists, kind, raw}.
-# Реальный реестр не затрагивается; production install.ps1 не изменяется.
+# Точные registry-обращения установщика — Environment Path read/write и
+# HKCU Run read. Они заменяются на fake-объекты; все JSON-файлы живут в temp.
+# Get-FakeEnvKey использует scenario registry_store: {exists, kind, raw}.
+# Get-FakeRunKey использует scenario run_store: {valueName: REG_SZ commandLine}.
 class FakeEnvKey {
     hidden [string]$storePath
     hidden [bool]$writable
@@ -277,6 +332,7 @@ class FakeEnvKey {
     }
     [void] Dispose() { }
 }
+
 function Get-FakeEnvKey([bool]$writable) {
     $prop = $Scen.PSObject.Properties['registry_store']
     if ($prop -and [string]$prop.Value) {
@@ -304,15 +360,18 @@ try {
     $src = [System.IO.File]::ReadAllText($ScriptPath)
     $readExpr = '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(''Environment'', $false)'
     $writeExpr = '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(''Environment'', $true)'
+    $runExpr = '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey(''Software\Microsoft\Windows\CurrentVersion\Run'', $false)'
     if (-not $src.Contains($readExpr) -or
-        ([regex]::Matches($src, [regex]::Escape($writeExpr))).Count -ne 1) {
+        ([regex]::Matches($src, [regex]::Escape($writeExpr))).Count -ne 1 -or
+        ([regex]::Matches($src, [regex]::Escape($runExpr))).Count -ne 1) {
         throw [System.Exception]::new('mock: точные registry-обращения install.ps1 не найдены — установка wrapper''а сломана')
     }
     $src = $src.Replace($readExpr, 'Get-FakeEnvKey $false')
     $src = $src.Replace($writeExpr, 'Get-FakeEnvKey $true')
+    $src = $src.Replace($runExpr, 'Get-FakeRunKey')
     $fakeSites = [regex]::Matches($src, 'Get-FakeEnvKey').Count
-    if ($fakeSites -ne 2) {
-        throw [System.Exception]::new("mock: замена registry-обращений не удалась (найдено $fakeSites из 2)")
+    if ($fakeSites -ne 2 -or ([regex]::Matches($src, 'Get-FakeRunKey')).Count -ne 1) {
+        throw [System.Exception]::new('mock: замена registry-обращений не удалась')
     }
     . ([scriptblock]::Create($src)) @installerArgs
 }
