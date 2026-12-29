@@ -268,7 +268,7 @@ class FakeRunKey {
     }
     [string[]] GetValueNames() {
         $st = $this.Load()
-        if ($null -eq $st -or $st.PSObject.Properties.Count -eq 0) { return [string[]]@() }
+        if ($null -eq $st -or @($st.PSObject.Properties).Count -eq 0) { return [string[]]@() }
         return [string[]]@($st.PSObject.Properties | ForEach-Object { [string]$_.Name })
     }
     [object] GetValue([string]$name, [object]$defaultValue, [object]$options) {
