@@ -8,6 +8,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use ktav::value::Scalar;
@@ -59,6 +60,47 @@ fn resume_matches(existing: &str, wanted: &str, old_header: &str, new_header: &s
             .is_some_and(|body| wanted.strip_prefix(new_header) == Some(body))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PREFLIGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MIGRATE_FAULT: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn run_preflight() {
+    PREFLIGHT.with(|slot| {
+        if let Some(callback) = slot.borrow_mut().take() {
+            callback();
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn run_preflight() {}
+
+#[cfg(test)]
+fn is_test_fault(point: &str) -> bool {
+    MIGRATE_FAULT.with(|slot| slot.get() == Some(point))
+}
+
+#[cfg(not(test))]
+fn is_test_fault(_point: &str) -> bool {
+    false
+}
+
+fn maybe_fault(point: &'static str) -> Result<()> {
+    if is_test_fault(point) {
+        bail!("injected migration failure at {point}");
+    }
+    Ok(())
+}
+
 /// Convert the config at `path` to the current layout. Idempotent: a config
 /// that is already current is left untouched. Run it while the service is
 /// stopped.
@@ -74,6 +116,15 @@ pub fn migrate_config(path: &Path) -> Result<MigrationOutcome> {
     };
     let inline_bridges = map.shift_remove("bridges");
     let inline_onion = map.shift_remove("onion_services");
+    let onion_path = Config::onion_path(path);
+    let _onion_lock = if inline_onion.is_some() {
+        Some(
+            PathLock::acquire_bounded(&onion_path, CLI_LOCK_WAIT)
+                .context("onion services file lock while migrating the config")?,
+        )
+    } else {
+        None
+    };
     let masks_converted = convert_patterns(map)?;
     if inline_bridges.is_none() && inline_onion.is_none() && masks_converted == 0 {
         return Ok(MigrationOutcome::AlreadyCurrent);
@@ -118,7 +169,6 @@ pub fn migrate_config(path: &Path) -> Result<MigrationOutcome> {
             }
         }
     }
-    let onion_path = Config::onion_path(path);
     if let Some(services) = &onion {
         config.onion_services = services.clone();
         let wanted = crate::onion_file::onion_text(services)?;
@@ -148,14 +198,29 @@ pub fn migrate_config(path: &Path) -> Result<MigrationOutcome> {
         }
     }
 
+    let main_text = render_main_comment_preserving(&src, &config)?;
+    run_preflight();
+    maybe_fault("preflight")?;
     let backup = write_backup(path, &src)?;
+    let mut completed = Vec::new();
+
     if bridges.is_some() {
-        config.write_bridges(path)?;
+        let context = publication_context(&bridges_path, &backup, &completed);
+        maybe_fault("bridges-publication").with_context(|| context.clone())?;
+        config.write_bridges(path).with_context(|| context)?;
+        completed.push(bridges_path.clone());
     }
     if let Some(services) = &onion {
-        Config::write_onion_services(path, services)?;
+        let context = publication_context(&onion_path, &backup, &completed);
+        maybe_fault("onion-publication").with_context(|| context.clone())?;
+        Config::write_onion_services_locked(path, services).with_context(|| context)?;
+        completed.push(onion_path.clone());
     }
-    write_main_comment_preserving(path, &src, &config)?;
+
+    let context = publication_context(path, &backup, &completed);
+    maybe_fault("main-publication").with_context(|| context.clone())?;
+    crate::bridges_file::write_atomic(path, &main_text).with_context(|| context)?;
+
     Ok(MigrationOutcome::Migrated(MigrationReport {
         backup,
         bridges_file: bridges.is_some().then_some(bridges_path),
@@ -165,6 +230,24 @@ pub fn migrate_config(path: &Path) -> Result<MigrationOutcome> {
         onion_file: onion.is_some().then_some(onion_path),
         onion_services: onion.as_ref().map_or(0, Vec::len),
     }))
+}
+
+fn publication_context(target: &Path, backup: &Path, completed: &[PathBuf]) -> String {
+    let completed = if completed.is_empty() {
+        "none".to_owned()
+    } else {
+        completed
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "publishing {}; backup {}; completed files: {}; retry migration",
+        target.display(),
+        backup.display(),
+        completed
+    )
 }
 
 /// The old `onion_services` list as entries, validated by the same rules a
@@ -203,12 +286,12 @@ fn convert_patterns(root: &mut ObjectMap) -> Result<usize> {
     Ok(converted)
 }
 
-/// Write the converted main config, keeping the comments of the old file.
+/// Render the converted main config, keeping the comments of the old file.
 /// [`persist_lock::render_update`] cuts the removed sections (`bridges`,
 /// `onion_services`) out by point edits; when those fail, the genuine
 /// whole-line `##` comments collected by [`comment_header`] are the
 /// fallback header of a fresh rendering.
-fn write_main_comment_preserving(path: &Path, src: &str, config: &Config) -> Result<()> {
+fn render_main_comment_preserving(src: &str, config: &Config) -> Result<String> {
     let header = comment_header(src).unwrap_or_default();
     let canonical = ktav::to_string(config).context("serialise config to Ktav")?;
     let body = persist_lock::render_update(Some(src), config, &header)
@@ -218,7 +301,7 @@ fn write_main_comment_preserving(path: &Path, src: &str, config: &Config) -> Res
     if ktav::parse(&body)? != ktav::parse(&canonical)? {
         bail!("the rewritten config would not parse to the migrated document; not written");
     }
-    crate::bridges_file::write_atomic(path, &body)
+    Ok(body)
 }
 
 /// The genuine whole-line `##` comments of `src`. They are only offered as
@@ -244,16 +327,33 @@ fn comment_header(src: &str) -> Option<String> {
     (ktav::parse(&stripped).ok()? == ktav::parse(src).ok()?).then_some(header)
 }
 
+static BACKUP_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct StagedFile {
+    path: Option<PathBuf>,
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        if let Some(path) = &self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Write `src` to `<name>.bak-N` next to `path` — the first free N, created
-/// with `create_new` so a backup never overwrites anything, private
-/// (0o600 on Unix) and flushed to disk before the migration touches any
-/// other file.
+/// without replacing anything, private (0o600 on Unix) and flushed to disk
+/// before the migration touches any other file.
 fn write_backup(path: &Path, src: &str) -> Result<PathBuf> {
     let name = path.file_name().unwrap_or_default();
-    for n in 1.. {
-        let mut candidate = name.to_os_string();
-        candidate.push(format!(".bak-{n}"));
-        let backup = path.with_file_name(candidate);
+    // Declare the cleanup guard before the file so the file is dropped first
+    // on every return path. The guard is armed only after create_new succeeds.
+    let mut guard = StagedFile { path: None };
+    let (stage, mut file) = loop {
+        let seq = BACKUP_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut stage_name = name.to_os_string();
+        stage_name.push(format!(".bak-stage-{}-{seq}", std::process::id()));
+        let candidate = path.with_file_name(stage_name);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -261,18 +361,54 @@ fn write_backup(path: &Path, src: &str) -> Result<PathBuf> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        match options.open(&backup) {
-            Ok(mut file) => {
-                file.write_all(src.as_bytes())
-                    .with_context(|| format!("writing backup {}", backup.display()))?;
-                file.sync_all()
-                    .with_context(|| format!("syncing backup {}", backup.display()))?;
-                return Ok(backup);
+        match options.open(&candidate) {
+            Ok(file) => {
+                guard.path = Some(candidate.clone());
+                break (candidate, file);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("creating backup next to {}", path.display()))
+                return Err(error).with_context(|| {
+                    format!("creating backup staging file next to {}", path.display())
+                })
+            }
+        }
+    };
+
+    if is_test_fault("backup-partial") {
+        file.write_all(&src.as_bytes()[..src.len() / 2])
+            .with_context(|| format!("partially writing backup stage {}", stage.display()))?;
+        bail!("injected backup-partial failure at {}", stage.display());
+    }
+    file.write_all(src.as_bytes())
+        .with_context(|| format!("writing backup stage {}", stage.display()))?;
+    if is_test_fault("backup-sync") {
+        bail!("injected backup-sync failure at {}", stage.display());
+    }
+    file.sync_all()
+        .with_context(|| format!("syncing backup stage {}", stage.display()))?;
+    drop(file);
+
+    for n in 1.. {
+        let mut candidate_name = name.to_os_string();
+        candidate_name.push(format!(".bak-{n}"));
+        let backup = path.with_file_name(candidate_name);
+        let publication = if is_test_fault("backup-publication") {
+            Err(std::io::Error::other("injected backup-publication failure"))
+        } else {
+            fs::hard_link(&stage, &backup)
+        };
+        match publication {
+            Ok(()) => return Ok(backup),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "publishing backup {} from staging file {}",
+                        backup.display(),
+                        stage.display()
+                    )
+                })
             }
         }
     }

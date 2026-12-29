@@ -78,7 +78,9 @@ pub struct PathLock {
 impl PathLock {
     /// Sibling lock file for `target`.
     pub fn lock_path(target: &Path) -> PathBuf {
-        let mut name = target.as_os_str().to_os_string();
+        // A trailing separator must not name another lock file.
+        let target: PathBuf = target.components().collect();
+        let mut name = target.into_os_string();
         name.push(".lock");
         PathBuf::from(name)
     }

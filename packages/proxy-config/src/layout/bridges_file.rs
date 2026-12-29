@@ -82,6 +82,7 @@ impl Config {
         let config = Config {
             bridges: load(path)?,
             onion_services: crate::onion_file::load(path)?,
+            onion_services_loaded: true,
             // Both helpers fall back to their built-in defaults when the
             // sibling file is missing, so this is safe for a fresh install.
             ..Self::default()
