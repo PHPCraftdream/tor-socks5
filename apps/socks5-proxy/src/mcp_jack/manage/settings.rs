@@ -185,10 +185,7 @@ mod tests {
         for (key, value) in [
             ("listen", json!(["127.0.0.1:1081"])),
             ("security.block_onion", json!(false)),
-            (
-                "security.client_access.allowed_clients",
-                json!(["127.0.0.1"]),
-            ),
+            ("security.client_access.allowed_clients", json!("127.*")),
             ("post_proxies", json!(["192.0.2.4:1080"])),
             ("dns_server.enabled", json!(true)),
             ("dns_server.disable_builtin_providers", json!(false)),

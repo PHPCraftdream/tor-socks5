@@ -61,14 +61,14 @@ fn write_setting_reaches_every_depth_and_null_restores_the_default() {
     assert!(set(&path, "post_proxies", ["192.0.2.4:1080"]));
     // A missing level inside a section that is written with dots.
     let clients = "security.client_access.allowed_clients";
-    assert!(set(&path, clients, ["192.0.2.0/24"]));
+    assert!(set(&path, clients, "192.0.2.*"));
     let cfg = load();
     assert_eq!(cfg.listen, ["127.0.0.1:1081", "127.0.0.1:1082"]);
     assert!(cfg.post_proxies.is_some());
     assert!(!cfg.security.block_onion);
     let body = std::fs::read_to_string(&path).unwrap();
     assert!(
-        body.contains("## keep me") && body.contains("192.0.2.0/24"),
+        body.contains("## keep me") && body.contains("192.0.2.*"),
         "{body}"
     );
 

@@ -602,10 +602,7 @@ async fn mcp_jack_disable_persists_audits_and_hides_secret_arguments() {
     let rejected = send(
         &service,
         request(
-            call_with(
-                "config_set",
-                json!({"key": "security.block_onion", "value": false}),
-            ),
+            call_with("config_set", json!({"key": "listen", "value": []})),
             &signer,
             3,
         ),
