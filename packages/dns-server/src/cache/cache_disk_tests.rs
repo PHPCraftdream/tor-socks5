@@ -320,47 +320,204 @@ fn disk_cap_and_payload_budget_bound_restored_state() {
 }
 
 #[tokio::test]
+async fn save_with_clock_ages_packet_for_short_imposed_lease() {
+    let scratch = Scratch::new();
+    let resolved_at = epoch();
+    let start = Instant::now();
+    let query = query("www.example.", RecordType::TXT, DNSClass::IN);
+
+    let after_ten = resolved_at + time::Duration::seconds(10);
+    // Saved wall time, sampling noise, persisted lease, remaining lease.
+    let cases = [
+        (after_ten, 0, 20_000_000, 10_000_000),
+        (resolved_at, 0, 10_000_000, 10_000_000),
+        (after_ten, 500, 19_999_500, 9_999_500),
+    ];
+    for (index, (saved_wall, noise, lease, left)) in cases.into_iter().enumerate() {
+        let mut original = negative(&query, ResponseCode::NXDomain, 120, 45);
+        normalize_negative_soa_ttl(&query, &mut original.message);
+        original.ttl = Duration::from_secs(20);
+        original.resolved_at = resolved_at;
+        let cache = DnsCache::new();
+        cache.insert_at(&query, &original, resolved_at, start);
+
+        let saved_instant = start + Duration::from_secs(10) + Duration::from_micros(noise);
+        let path = scratch.0.join(format!("clock-case-{index}.bin"));
+        cache
+            .save_with_clock(&path, move || (saved_wall, saved_instant))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            cache
+                .get_at(&query, resolved_at, start)
+                .unwrap()
+                .message
+                .authorities[0]
+                .ttl,
+            45
+        );
+        let persisted = disk::load(&path, saved_wall, saved_instant);
+        assert_eq!(persisted.entries[&query].ttl, Duration::from_micros(lease));
+        let restored = DnsCache::from_entries(persisted);
+        let hit = restored.get_at(&query, saved_wall, saved_instant).unwrap();
+        assert_eq!(hit.ttl, Duration::from_micros(left));
+        assert_eq!(hit.message.authorities[0].ttl, 35);
+        assert!(restored
+            .get_at(&query, saved_wall, start + Duration::from_secs(20))
+            .is_none());
+    }
+}
+
+#[tokio::test]
 async fn save_after_clamped_wall_age_republishes_instead_of_skipping() {
     let scratch = Scratch::new();
-    let cache = DnsCache::new();
-    let instant = Instant::now();
     let resolved_at = epoch();
-    let mut original = answer(&q(), 60);
-    original.resolved_at = resolved_at;
-    cache.insert_at(&q(), &original, resolved_at, instant);
+    let start = Instant::now();
     let path = scratch.file();
-    // First save samples a wall clock that rolled back 20 s: the entry's wall
-    // age clamps to zero and the persisted lease is the monotonic remainder.
+
+    let cache = DnsCache::new();
+    let mut mixed = answer(&q(), 60);
+    mixed.resolved_at = resolved_at;
+    mixed.message.authorities.push(Record::from_rdata(
+        Name::from_ascii("example.").unwrap(),
+        90,
+        RData::TXT(TXT::new(vec!["authority".into()])),
+    ));
+    mixed.message.additionals.push(Record::from_rdata(
+        Name::from_ascii("ns.example.").unwrap(),
+        120,
+        RData::A(A::new(5, 6, 7, 8)),
+    ));
+    mixed.message.edns = Some(hickory_proto::op::Edns::new());
+    cache.insert_at(&q(), &mixed, resolved_at, start);
     cache
         .save_with_clock(&path, move || {
             (
                 resolved_at - time::Duration::seconds(20),
-                instant + Duration::from_secs(10),
+                start + Duration::from_secs(10),
             )
         })
         .await
         .unwrap();
     assert_eq!(
-        disk::load(&path, resolved_at, instant).entries[&q()].ttl,
-        Duration::from_secs(50),
-        "first save persisted the clamped 50 s lease"
+        disk::load(&path, resolved_at, start).entries[&q()].ttl,
+        Duration::from_secs(50)
     );
-    // Back at the entry's wall stamp with 20 s more monotonic time, the
-    // previous publication's elapsed equality must not let it skip: the
-    // snapshot now carries a 30 s lease, which the old code never published.
-    let republish_at = instant + Duration::from_secs(30);
     cache
-        .save_with_clock(&path, move || (resolved_at, republish_at))
+        .save_with_clock(&path, move || {
+            (resolved_at, start + Duration::from_secs(30))
+        })
         .await
         .unwrap();
-    let loaded = DnsCache::from_entries(disk::load(&path, resolved_at, republish_at));
     assert_eq!(
-        loaded.get_at(&q(), resolved_at, republish_at).unwrap().ttl,
-        Duration::from_secs(30),
-        "reload must see the republished 30 s lease, not the stale 50 s"
+        disk::load(&path, resolved_at, start).entries[&q()].ttl,
+        Duration::from_secs(30)
     );
-    let end = instant + Duration::from_secs(60);
-    assert!(loaded.get_at(&q(), resolved_at, end).is_none());
+
+    let restored_at = start + Duration::from_secs(30);
+    let restored = DnsCache::from_entries(disk::load(&path, resolved_at, restored_at));
+    let first = restored.get_at(&q(), resolved_at, restored_at).unwrap();
+    assert_eq!(first.ttl, Duration::from_secs(30));
+    assert_eq!(first.message.answers[0].ttl, 30);
+    let mut request = Message::new(
+        17,
+        hickory_proto::op::MessageType::Query,
+        hickory_proto::op::OpCode::Query,
+    );
+    request.queries.push(q());
+    let bytes = crate::server::encode_cached_for_test(&request, first.message.clone()).unwrap();
+    let encoded = Message::from_vec(&bytes).unwrap();
+    assert_eq!(encoded.answers[0].ttl, 30);
+    assert_eq!(first.message.authorities[0].ttl, 60);
+    assert_eq!(first.message.additionals[0].ttl, 90);
+    let expected_edns = Message::from_vec(&mixed.message.to_vec().unwrap())
+        .unwrap()
+        .edns;
+    assert_eq!(first.message.edns, expected_edns);
+
+    let next_wall = resolved_at + time::Duration::seconds(5);
+    let next_instant = restored_at + Duration::from_secs(5);
+    restored
+        .save_with_clock(&path, move || (next_wall, next_instant))
+        .await
+        .unwrap();
+    let second = DnsCache::from_entries(disk::load(&path, next_wall, next_instant));
+    let second_hit = second.get_at(&q(), next_wall, next_instant).unwrap();
+    assert_eq!(second_hit.ttl, Duration::from_secs(25));
+    let bytes =
+        crate::server::encode_cached_for_test(&request, second_hit.message.clone()).unwrap();
+    let encoded = Message::from_vec(&bytes).unwrap();
+    assert_eq!(encoded.answers[0].ttl, 25);
+    assert_eq!(second_hit.message.authorities[0].ttl, 55);
+    assert_eq!(second_hit.message.additionals[0].ttl, 85);
+    let wall_expiry = resolved_at + time::Duration::seconds(30);
+    assert!(second.get_at(&q(), wall_expiry, next_instant).is_none());
+
+    let negative_path = scratch.0.join("negative.bin");
+    let negative_cache = DnsCache::new();
+    let negative_query = query("www.example.", RecordType::TXT, DNSClass::IN);
+    let mut negative = negative(&negative_query, ResponseCode::NXDomain, 120, 45);
+    negative.resolved_at = resolved_at;
+    negative_cache.insert_at(&negative_query, &negative, resolved_at, start);
+    negative_cache
+        .save_with_clock(&negative_path, move || {
+            (resolved_at, start + Duration::from_secs(15))
+        })
+        .await
+        .unwrap();
+    let negative_at = start + Duration::from_secs(15);
+    let negative_restored =
+        DnsCache::from_entries(disk::load(&negative_path, resolved_at, negative_at));
+    let negative_hit = negative_restored
+        .get_at(&negative_query, resolved_at, negative_at)
+        .unwrap();
+    let mut negative_request = Message::new(
+        17,
+        hickory_proto::op::MessageType::Query,
+        hickory_proto::op::OpCode::Query,
+    );
+    negative_request.queries.push(negative_query.clone());
+    let bytes =
+        crate::server::encode_cached_for_test(&negative_request, negative_hit.message.clone())
+            .unwrap();
+    let encoded = Message::from_vec(&bytes).unwrap();
+    assert_eq!(encoded.metadata.response_code, ResponseCode::NXDomain);
+    assert_eq!(encoded.authorities[0].ttl, 30);
+    assert_eq!(negative_hit.ttl, Duration::from_secs(30));
+    assert_eq!(negative_hit.message.authorities[0].ttl, 30);
+
+    let negative_next_wall = resolved_at + time::Duration::seconds(5);
+    let negative_next_instant = negative_at + Duration::from_secs(5);
+    negative_restored
+        .save_with_clock(&negative_path, move || {
+            (negative_next_wall, negative_next_instant)
+        })
+        .await
+        .unwrap();
+    let negative_second = DnsCache::from_entries(disk::load(
+        &negative_path,
+        negative_next_wall,
+        negative_next_instant,
+    ));
+    let negative_second_hit = negative_second
+        .get_at(&negative_query, negative_next_wall, negative_next_instant)
+        .unwrap();
+    assert_eq!(negative_second_hit.ttl, Duration::from_secs(25));
+    let negative_second_bytes = crate::server::encode_cached_for_test(
+        &negative_request,
+        negative_second_hit.message.clone(),
+    )
+    .unwrap();
+    let negative_second_encoded = Message::from_vec(&negative_second_bytes).unwrap();
+    assert_eq!(negative_second_encoded.authorities[0].ttl, 25);
+    assert!(negative_second
+        .get_at(
+            &negative_query,
+            negative_next_wall,
+            start + Duration::from_secs(45)
+        )
+        .is_none());
 }
 
 #[tokio::test]
