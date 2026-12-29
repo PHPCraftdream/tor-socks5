@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use resocks5_net::connect::AnyUpstream;
 use resocks5_net::server::Reply;
 use socks5_proto::client::Credentials;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -79,7 +80,7 @@ async fn open(
     login: &str,
     password: &str,
     target: SocketAddr,
-) -> Option<TcpStream> {
+) -> Option<AnyUpstream> {
     let stream = TcpStream::connect(("127.0.0.1", server.port()))
         .await
         .unwrap();
@@ -93,14 +94,7 @@ async fn open(
     let mut answer = [0; 4];
     opened.read_exact(&mut answer).await.ok()?;
     assert_eq!(&answer, b"ping");
-    Some(into_tcp(opened))
-}
-
-fn into_tcp(stream: resocks5_net::connect::AnyUpstream) -> TcpStream {
-    match stream {
-        resocks5_net::connect::AnyUpstream::Direct(stream) => stream,
-        _ => panic!("a plain connection is expected"),
-    }
+    Some(opened)
 }
 
 /// The server owns a runtime, which must not be dropped inside another one.
