@@ -52,6 +52,35 @@ impl Config {
     /// `services`, after the same validation a load applies.
     pub fn write_onion_services(config_path: &Path, services: &[OnionServiceEntry]) -> Result<()> {
         let path = Config::onion_path(config_path);
+        let _lock = acquire_writer_lock(&path)?;
+        Self::write_onion_services_locked(config_path, services)
+    }
+
+    /// Write onion services while the caller holds the onion file lock.
+    pub(crate) fn write_onion_services_locked(
+        config_path: &Path,
+        services: &[OnionServiceEntry],
+    ) -> Result<()> {
+        let path = Config::onion_path(config_path);
+        write_private_atomic(&path, &updated_text(&path, services)?)
+    }
+
+    /// Save a loaded config's onion snapshot. Empty snapshots clear an
+    /// existing sibling, but do not create a file when none existed.
+    pub(crate) fn write_onion_snapshot(
+        config_path: &Path,
+        services: &[OnionServiceEntry],
+    ) -> Result<()> {
+        let path = Config::onion_path(config_path);
+        let _lock =
+            PathLock::acquire_bounded(&path, CLI_LOCK_WAIT).context("onion services file lock")?;
+        if services.is_empty()
+            && !path
+                .try_exists()
+                .with_context(|| format!("checking onion services file {}", path.display()))?
+        {
+            return Ok(());
+        }
         write_private_atomic(&path, &updated_text(&path, services)?)
     }
 
@@ -63,13 +92,33 @@ impl Config {
         change: impl FnOnce(&mut Vec<OnionServiceEntry>) -> Result<R>,
     ) -> Result<R> {
         let path = Config::onion_path(config_path);
-        let _lock =
-            PathLock::acquire_bounded(&path, CLI_LOCK_WAIT).context("onion services file lock")?;
+        let _lock = acquire_writer_lock(&path)?;
         let mut services = load(config_path)?;
         let outcome = change(&mut services)?;
         write_private_atomic(&path, &updated_text(&path, &services)?)?;
         Ok(outcome)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WRITER_LOCK_PROBE: std::cell::RefCell<Option<std::sync::mpsc::Sender<bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_writer_lock_probe(sender: Option<std::sync::mpsc::Sender<bool>>) {
+    WRITER_LOCK_PROBE.with(|probe| *probe.borrow_mut() = sender);
+}
+
+fn acquire_writer_lock(path: &Path) -> Result<PathLock> {
+    #[cfg(test)]
+    if let Some(sender) = WRITER_LOCK_PROBE.with(|probe| probe.borrow_mut().take()) {
+        let locked = PathLock::acquire_bounded(path, std::time::Duration::ZERO).is_err();
+        let _ = sender.send(locked);
+    }
+
+    PathLock::acquire_bounded(path, CLI_LOCK_WAIT).context("onion services file lock")
 }
 
 /// Read the onion services file of the main config at `config_path`. A

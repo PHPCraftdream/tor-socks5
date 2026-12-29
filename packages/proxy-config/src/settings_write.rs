@@ -8,6 +8,18 @@ use serde::Serialize;
 
 use crate::{Config, ConfigFile};
 
+/// The requested setting already has the requested value (or is already absent).
+#[derive(Debug)]
+pub struct SettingUnchanged;
+
+impl std::fmt::Display for SettingUnchanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("setting unchanged")
+    }
+}
+
+impl std::error::Error for SettingUnchanged {}
+
 /// Update one value of the main config while preserving everything else in the
 /// file. `key` is the dotted path, at any depth; `null` removes the value,
 /// which restores the default. `check` sees the configuration as it would load.
@@ -29,10 +41,17 @@ pub fn write_setting<T: Serialize>(
     let Value::Object(root) = &mut expected else {
         anyhow::bail!("config root is not a Ktav object")
     };
+    if matches!(replacement, Value::Null) && !remove(root, &segments) {
+        let default =
+            ktav::ser::to_value(&Config::default()).context("serialize default config")?;
+        let Value::Object(default_root) = default else {
+            anyhow::bail!("default config is not a Ktav object")
+        };
+        validate_known_path(&default_root, &segments)?;
+        ConfigFile::Main.check_locked(path, &old, check)?;
+        return Err(SettingUnchanged.into());
+    }
     let body = if matches!(replacement, Value::Null) {
-        if !remove(root, &segments) {
-            return Ok(());
-        }
         remove_value_segments(&old, &segments).context("targeted Ktav removal")?
     } else if let Some(depth) = set(root, &segments, replacement.clone())? {
         // The first missing level comes with everything below it.
@@ -90,6 +109,35 @@ fn remove(node: &mut ObjectMap, segments: &[&str]) -> bool {
         },
         [] => false,
     }
+}
+
+fn validate_known_path(root: &ObjectMap, segments: &[&str]) -> Result<()> {
+    let mut node = root;
+    for (index, name) in segments.iter().enumerate() {
+        let value = match node.get(*name) {
+            Some(value) => value,
+            None if index == 0 && matches!(*name, "pre_proxies" | "post_proxies") => {
+                anyhow::ensure!(segments.len() == 1, "{} is not a section", name);
+                return Ok(());
+            }
+            None if index == 2 && segments.starts_with(&["log", "targets"]) => {
+                anyhow::ensure!(
+                    segments.len() == 3,
+                    "{} is not a section",
+                    segments[..=index].join(".")
+                );
+                return Ok(());
+            }
+            None => anyhow::bail!("unknown setting `{}`", segments[..=index].join(".")),
+        };
+        if index + 1 < segments.len() {
+            let Value::Object(inner) = value else {
+                anyhow::bail!("{} is not a section", segments[..=index].join("."));
+            };
+            node = inner;
+        }
+    }
+    Ok(())
 }
 
 fn append_dotted<T: Serialize>(old: &str, segments: &[&str], value: &T) -> Result<String> {

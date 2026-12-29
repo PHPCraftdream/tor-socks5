@@ -61,12 +61,21 @@ impl ConfigFile {
         text: &str,
         check: impl FnOnce(&Config) -> Result<()>,
     ) -> Result<()> {
-        check(&self.compose(config_path, text)?)?;
+        self.check_locked(config_path, text, check)?;
         let path = self.path(config_path);
         match self {
             Self::Onion => onion_file::write_private_atomic(&path, text),
             Self::Main | Self::Bridges => bridges_file::write_atomic(&path, text),
         }
+    }
+
+    pub(crate) fn check_locked(
+        self,
+        config_path: &Path,
+        text: &str,
+        check: impl FnOnce(&Config) -> Result<()>,
+    ) -> Result<()> {
+        check(&self.compose(config_path, text)?)
     }
 
     /// The configuration on disk, with `text` in place of this file.
@@ -86,6 +95,7 @@ impl ConfigFile {
             Self::Onion => onion_file::parse(text).context("parse the onion services file")?,
             _ => onion_file::load(config_path)?,
         };
+        cfg.onion_services_loaded = true;
         Ok(cfg)
     }
 }

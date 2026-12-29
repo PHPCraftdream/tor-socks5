@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{migrate_config, MigrationOutcome};
+use super::{migrate_config, MigrationOutcome, MIGRATE_FAULT, PREFLIGHT};
 use crate::bridges_file::{HEADER as BRIDGES_HEADER, OLD_HEADER as BRIDGES_OLD_HEADER};
 use crate::onion_file::{HEADER as ONION_HEADER, OLD_HEADER as ONION_OLD_HEADER};
 use crate::Config;
@@ -90,7 +90,7 @@ fn an_old_header_bridges_file_with_the_same_body_is_resumed() {
     assert_eq!(report.bridges_file, Some(Config::bridges_path(&path)));
     let pool = fs::read_to_string(Config::bridges_path(&path)).unwrap();
     assert_eq!(pool, body, "the same file is kept as it is");
-    assert!(Config::load_with_override(Some(&path)).is_ok());
+    assert!(Config::from_file(&path).is_ok());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -124,7 +124,7 @@ fn moves_the_pool_out_and_rewrites_the_masks() {
     let dir = tmp_dir("full");
     let path = dir.join("tor-socks5.ktav");
     fs::write(&path, old_config()).unwrap();
-    assert!(Config::load_with_override(Some(&path)).is_err());
+    assert!(Config::from_file(&path).is_err());
 
     let report = migrated(migrate_config(&path).unwrap());
     assert_eq!(report.bridge_lines, 2);
@@ -133,9 +133,7 @@ fn moves_the_pool_out_and_rewrites_the_masks() {
     assert_eq!(report.bridges_file, Some(Config::bridges_path(&path)));
     assert_eq!(fs::read_to_string(&report.backup).unwrap(), old_config());
 
-    let config = Config::load_with_override(Some(&path))
-        .unwrap()
-        .into_config();
+    let config = Config::from_file(&path).unwrap();
     assert_eq!(
         config.bridges.lines,
         vec![LINE_A.to_owned(), LINE_B.to_owned()]
@@ -154,6 +152,167 @@ fn moves_the_pool_out_and_rewrites_the_masks() {
         !main.contains("bridges") && !main.contains(LINE_A),
         "{main}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migration_holds_onion_lock_while_concurrent_update_waits() {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let dir = tmp_dir("onion-update-barrier");
+    let path = dir.join("tor-socks5.ktav");
+    let old = format!("{}{}", old_config(), ONION_SECTION);
+    fs::write(&path, &old).unwrap();
+    let (probe_tx, probe_rx) = mpsc::channel();
+    let writer = Arc::new(Mutex::new(None));
+    let writer_in_hook = Arc::clone(&writer);
+    let path_for_writer = path.clone();
+
+    PREFLIGHT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let handle = std::thread::spawn(move || {
+                crate::onion_file::set_writer_lock_probe(Some(probe_tx));
+                Config::update_onion_services(&path_for_writer, |services| {
+                    let web = services
+                        .iter_mut()
+                        .find(|service| service.nickname == "web")
+                        .expect("the migrated web service is present");
+                    assert_eq!(web.ports[0].target, "127.0.0.1:8080");
+                    web.ports[0].target = "127.0.0.1:9090".to_owned();
+                    Ok(())
+                })
+            });
+            assert!(
+                probe_rx.recv().expect("writer bypassed the lock helper"),
+                "migration should hold onion lock"
+            );
+            *writer_in_hook.lock().unwrap() = Some(handle);
+        }));
+    });
+
+    let report = migrated(migrate_config(&path).unwrap());
+    let update = writer.lock().unwrap().take().unwrap().join().unwrap();
+    update.unwrap();
+    assert_eq!(report.onion_services, 2);
+    let onion_file = fs::read_to_string(Config::onion_path(&path)).unwrap();
+    assert!(onion_file.contains("80=127.0.0.1:9090"), "{onion_file}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn public_onion_replacement_waits_for_migration_lock() {
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let dir = tmp_dir("onion-replace-barrier");
+    let path = dir.join("tor-socks5.ktav");
+    let old = format!("{}{}", old_config(), ONION_SECTION);
+    fs::write(&path, &old).unwrap();
+    let (probe_tx, probe_rx) = mpsc::channel();
+    let writer = Arc::new(Mutex::new(None));
+    let writer_in_hook = Arc::clone(&writer);
+    let path_for_writer = path.clone();
+
+    PREFLIGHT.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let handle = std::thread::spawn(move || {
+                crate::onion_file::set_writer_lock_probe(Some(probe_tx));
+                Config::write_onion_services(&path_for_writer, &[])
+            });
+            assert!(
+                probe_rx.recv().expect("writer bypassed the lock helper"),
+                "migration should hold onion lock"
+            );
+            *writer_in_hook.lock().unwrap() = Some(handle);
+        }));
+    });
+
+    let report = migrated(migrate_config(&path).unwrap());
+    let replacement = writer.lock().unwrap().take().unwrap().join().unwrap();
+    replacement.unwrap();
+    assert_eq!(report.onion_services, 2);
+    assert!(Config::read_onion_services(&path).unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn backup_stage_failures_leave_original_and_remove_stage() {
+    for point in ["backup-partial", "backup-sync", "backup-publication"] {
+        let dir = tmp_dir(point);
+        let path = dir.join("tor-socks5.ktav");
+        let old = old_config();
+        fs::write(&path, &old).unwrap();
+        MIGRATE_FAULT.with(|slot| slot.set(Some(point)));
+        let error = migrate_config(&path).unwrap_err().to_string();
+        MIGRATE_FAULT.with(|slot| slot.set(None));
+        if point == "backup-publication" {
+            let numbered_backup = dir.join("tor-socks5.ktav.bak-1");
+            assert!(
+                error.contains(numbered_backup.to_string_lossy().as_ref()),
+                "{error}"
+            );
+        } else {
+            assert!(error.contains(point), "{error}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+        assert_eq!(file_names(&dir), ["tor-socks5.ktav"]);
+        migrated(migrate_config(&path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn publication_failures_preserve_exact_completed_files_and_retry() {
+    let old = format!("{}{}", old_config(), ONION_SECTION);
+    for point in [
+        "bridges-publication",
+        "onion-publication",
+        "main-publication",
+    ] {
+        let dir = tmp_dir(point);
+        let path = dir.join("tor-socks5.ktav");
+        fs::write(&path, &old).unwrap();
+        MIGRATE_FAULT.with(|slot| slot.set(Some(point)));
+        let error = migrate_config(&path).unwrap_err().to_string();
+        MIGRATE_FAULT.with(|slot| slot.set(None));
+        let backup = dir.join("tor-socks5.ktav.bak-1");
+        assert!(error.contains(backup.to_string_lossy().as_ref()), "{error}");
+        assert_eq!(fs::read(&backup).unwrap(), old.as_bytes());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            old.as_bytes(),
+            "main untouched on {point}"
+        );
+        let bridges = Config::bridges_path(&path);
+        let onion = Config::onion_path(&path);
+        if point == "bridges-publication" {
+            assert!(!bridges.exists());
+            assert!(!onion.exists());
+        } else if point == "onion-publication" {
+            assert!(bridges.exists());
+            assert!(!onion.exists());
+        } else {
+            assert!(bridges.exists());
+            assert!(onion.exists());
+        }
+        migrated(migrate_config(&path).unwrap());
+        assert!(Config::from_file(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn preflight_failure_does_not_create_backup_or_publish() {
+    let dir = tmp_dir("preflight-fault");
+    let path = dir.join("tor-socks5.ktav");
+    let old = old_config();
+    fs::write(&path, &old).unwrap();
+    MIGRATE_FAULT.with(|slot| slot.set(Some("preflight")));
+    assert!(migrate_config(&path).is_err());
+    MIGRATE_FAULT.with(|slot| slot.set(None));
+    assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+    assert_eq!(file_names(&dir), ["tor-socks5.ktav"]);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -208,9 +367,7 @@ fn masks_only_config_creates_no_bridges_file() {
     assert_eq!(report.bridges_file, None);
     assert_eq!(report.masks_converted, 1);
     assert!(!Config::bridges_path(&path).exists());
-    let config = Config::load_with_override(Some(&path))
-        .unwrap()
-        .into_config();
+    let config = Config::from_file(&path).unwrap();
     assert_eq!(config.dns_server.overrides[0].patterns, ["*.ru"]);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -226,9 +383,7 @@ fn bridges_only_config_keeps_the_rest_intact() {
     .unwrap();
     let report = migrated(migrate_config(&path).unwrap());
     assert_eq!(report.masks_converted, 0);
-    let config = Config::load_with_override(Some(&path))
-        .unwrap()
-        .into_config();
+    let config = Config::from_file(&path).unwrap();
     assert_eq!(config.listen, vec!["127.0.0.1:2080"]);
     assert_eq!(config.bridges.lines, vec![LINE_A.to_owned()]);
     let _ = fs::remove_dir_all(&dir);
@@ -265,7 +420,7 @@ fn a_run_that_stopped_after_the_bridges_file_can_be_repeated() {
 
     let report = migrated(migrate_config(&path).unwrap());
     assert_eq!(report.bridge_lines, 2);
-    assert!(Config::load_with_override(Some(&path)).is_ok());
+    assert!(Config::from_file(&path).is_ok());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -338,9 +493,7 @@ fn migrated_main_keeps_the_header_comment_and_the_backup_holds_the_old_text() {
     assert!(main.contains("## my settings"), "{main}");
     // The rewritten main must parse to the same document the migrated
     // config holds — in particular, no key may end up commented out.
-    let config = Config::load_with_override(Some(&path))
-        .unwrap()
-        .into_config();
+    let config = Config::from_file(&path).unwrap();
     assert_eq!(
         ktav::parse(&main).unwrap(),
         ktav::parse(&ktav::to_string(&config).unwrap()).unwrap(),
@@ -359,16 +512,14 @@ fn moves_the_onion_services_into_their_own_file() {
     let dir = tmp_dir("onion");
     let path = dir.join("tor-socks5.ktav");
     fs::write(&path, format!("listen: 127.0.0.1:1080\n{ONION_SECTION}")).unwrap();
-    assert!(Config::load_with_override(Some(&path)).is_err());
+    assert!(Config::from_file(&path).is_err());
 
     let report = migrated(migrate_config(&path).unwrap());
     assert_eq!(report.onion_services, 2);
     assert_eq!(report.onion_file, Some(Config::onion_path(&path)));
     assert_eq!(report.bridges_file, None);
 
-    let config = Config::load_with_override(Some(&path))
-        .unwrap()
-        .into_config();
+    let config = Config::from_file(&path).unwrap();
     let names: Vec<(&str, bool)> = config
         .onion_services
         .iter()

@@ -76,6 +76,7 @@ pub use client_acl::{
 mod config_text;
 mod settings_write;
 pub use config_text::ConfigFile;
+pub use settings_write::SettingUnchanged;
 pub(crate) static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Startup settings. Load with [`Config::load_with_override`], save with
@@ -145,6 +146,10 @@ pub struct Config {
     /// client queries through public DoH providers reached over the live
     /// Tor tunnel. See [`DnsServerConfig`].
     pub dns_server: DnsServerConfig,
+    /// Onion services loaded from the sibling file, when this config came
+    /// from disk. Controls whether an empty list is a snapshot to persist.
+    #[serde(skip)]
+    pub onion_services_loaded: bool,
     /// Onion services published by this proxy (see [`OnionServiceEntry`]).
     /// Not part of the main config file: they are read from and written to
     /// the onion services file ([`Config::onion_path`]); an `onion_services`
@@ -816,6 +821,7 @@ impl Default for Config {
             tor: TorConfig::default(),
             dns_server: DnsServerConfig::default(),
             onion_services: Vec::new(),
+            onion_services_loaded: false,
         }
     }
 }
@@ -856,6 +862,7 @@ impl Config {
         cfg.set_config_dir(path)?;
         cfg.bridges = bridges_file::load(path)?;
         cfg.onion_services = onion_file::load(path)?;
+        cfg.onion_services_loaded = true;
         Ok(cfg)
     }
 
@@ -866,7 +873,9 @@ impl Config {
     pub fn write(&self, path: &Path) -> Result<()> {
         self.mcp_jack.validate()?;
         self.write_bridges(path)?;
-        if !self.onion_services.is_empty() {
+        if self.onion_services_loaded {
+            Self::write_onion_snapshot(path, &self.onion_services)?;
+        } else if !self.onion_services.is_empty() {
             Self::write_onion_services(path, &self.onion_services)?;
         }
         self.write_main(path)
