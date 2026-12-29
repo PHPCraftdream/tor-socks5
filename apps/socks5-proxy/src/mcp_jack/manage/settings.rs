@@ -187,6 +187,8 @@ mod tests {
             ("security.block_onion", json!(false)),
             ("security.client_access.allowed_clients", json!("127.*")),
             ("post_proxies", json!(["192.0.2.4:1080"])),
+            // Back to the default: the DNS listener needs the exit through Tor.
+            ("post_proxies", Value::Null),
             ("dns_server.enabled", json!(true)),
             ("dns_server.disable_builtin_providers", json!(false)),
             ("log.default", json!("debug")),
@@ -201,11 +203,11 @@ mod tests {
         assert_eq!(cfg.listen, ["127.0.0.1:1081"]);
         assert!(!cfg.security.block_onion && !cfg.watchdog.enabled);
         assert!(cfg.dns_server.enabled && cfg.warm_pool.enabled);
-        assert!(cfg.post_proxies.is_some());
+        assert!(cfg.post_proxies.is_none());
         assert_eq!(cfg.log.default, "debug");
         assert_eq!(cfg.conn_health.interval_secs, 90);
-        set(&path, "post_proxies", Value::Null).expect("back to the default");
-        assert!(load(&path).post_proxies.is_none());
+        let hop = json!(["192.0.2.4:1080"]);
+        assert_eq!(set(&path, "post_proxies", hop), Err(REFUSED));
         assert!(std::fs::read_to_string(&path).unwrap().contains("## mine"));
     }
 
