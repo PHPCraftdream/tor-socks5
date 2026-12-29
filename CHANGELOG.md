@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Saving a loaded configuration without onion services removes them, the config migration publishes a complete backup or none, and resetting a setting that does not exist is refused.
 - DNS: after a clock correction a restored cache entry is no longer offered for longer than it has left.
 - A statistics row with invalid UTF-8 is discarded instead of disabling statistics and popular prefetch.
+- Android: late bootstrap progress no longer turns a ready or stopping engine back into starting; the notice that the Tor network dropped this version no longer waits for the engine to stop; a probe that finishes across a device suspend is discarded; the tunnel is there before the engine reports it is on.
+- Login: two first connections racing for one account no longer invalidate pending logins of others, and publishing a changed user list no longer blocks the threads that admit connections.
 
 ## [0.3.0] - 2026-12-29
 
