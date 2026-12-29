@@ -1,5 +1,5 @@
 #!/bin/sh
-# Установщик готовых бинарников tor-socks5. POSIX sh. Без sudo. Источники (плоская раскладка: <base>/<имя-ассета>): по умолчанию — GitHub releases (latest или --version); --base-url — свой URL (https://, http://), file:// или локальный каталог, для удалённого источника без --version тег latest берётся из официальных GitHub releases этого проекта; --from-dir — локальный каталог с ассетами релиза. Контроль целостности: SHA256SUMS; при верифицированном отсутствии (HTTP 404 или отсутствующий локальный файл) — строгий парсинг <archive>.sha256. Сетевой сбой, malformed или mismatch checksum — БЕЗ fallback, установка прерывается. По умолчанию каталог установки добавляется одной помеченной строкой в $HOME/.profile и $HOME/.bashrc, а на macOS также в $HOME/.zshrc (оболочка по умолчанию там zsh), чтобы PATH был постоянным для bash и zsh (opt-out: --no-path / TOR_SOCKS5_NO_PATH); при uninstall убираются только строки, записанные этим установщиком (записи path-profile в маркере владения); конфигурация приложения не изменяется.
+# POSIX sh installer for Linux/macOS. Sources are flat; checksums are mandatory.
 set -eu
 REPO_OWNER=PHPCraftdream
 REPO_NAME=tor-socks5
@@ -27,35 +27,23 @@ say() {
 usage() {
     cat <<EOF
 Установка tor-socks5 (готовые бинарники из GitHub releases)
-
 Использование: sh install.sh [ОПЦИИ]
-
 Опции:
   --install-dir DIR   каталог установки (по умолчанию \$HOME/.local/bin)
   --dir DIR           алиас --install-dir
-  --version VER       версия релиза ('v' в начале опционален; по умолчанию latest)
-  --base-url URL      свой источник: https://, http://, file:// или локальный
-                      каталог с плоской раскладкой <base>/<asset>;
-                      завершающий «/» допускается; для удалённого источника
-                      без --version тег latest берётся из официальных
-                      GitHub releases; для локального источника без --version
-                      версия выводится из имён файлов, если она однозначна
-  --from-dir DIR      автономная установка из локального каталога с ассетами
-                      релиза (плоско: архив + SHA256SUMS/.sha256); без --version
-                      версия выводится из имён файлов, если она однозначна;
-                      взаимоисключимо с --base-url
+  --version VER       версия релиза ('v' в начале опционален; для зеркала обязательна)
+  --base-url URL      плоский источник assets: https://, http://, file:// или каталог;
+                      для зеркал всегда укажите --version
+  --from-dir DIR      автономная установка из каталога ассетов релиза;
+                      только здесь версия может выводиться из имени архива
   --quiet             подавить обычный вывод (ошибки выводятся всегда)
   --no-path           не добавлять каталог установки в $HOME/.profile (см. ниже)
-  --uninstall         удалить бинарник и лицензии, отслеживаемые маркером
-                      установки (чужие пути не затрагиваются); также убирается
-                      добавленная установщиком строка PATH и вызывается
-                      'disable --now' установленного бинарника
+  --uninstall         удалить бинарник/лицензии и свою строку PATH; вызвать 'stop'.
+                      При отказе остановите службу вручную, обновите бинарник в том же каталоге и повторите --uninstall
   --help, -h          эта справка
-
 Переменные окружения (аргументы командной строки имеют приоритет):
   TOR_SOCKS5_VERSION, TOR_SOCKS5_INSTALL_DIR, TOR_SOCKS5_BASE_URL,
   TOR_SOCKS5_FROM_DIR, TOR_SOCKS5_NO_PATH, краткие INSTALL_DIR/BASE_URL/FROM_DIR.
-
 PATH: по умолчанию каталог установки добавляется одной помеченной строкой в
 $HOME/.profile и $HOME/.bashrc (на macOS ещё и в $HOME/.zshrc — там zsh,
 оболочка по умолчанию), чтобы PATH был постоянным для bash и zsh. Если правка
@@ -67,13 +55,11 @@ EOF
 detect_target() {
     uname_s=$(uname -s)
     uname_m=$(uname -m)
-
     case "$uname_s" in
         Linux) os=linux ;;
         Darwin) os=macos ;;
         *) err "неподдерживаемая ОС: $uname_s (поддерживаются Linux и macOS)" ;;
     esac
-
     case "$uname_m" in
         x86_64|amd64) arch=x86_64 ;;
         arm64|aarch64) arch=aarch64 ;;
@@ -81,14 +67,12 @@ detect_target() {
             err "неподдерживаемая архитектура: $uname_m"
             ;;
     esac
-
     # macOS: надёжное определение нативного ARM под Rosetta
     if [ "$os" = macos ] && [ "$arch" = x86_64 ]; then
         if sysctl -n hw.optional.arm64 2>/dev/null | grep -qx 1; then
             arch=aarch64
         fi
     fi
-
     case "$os" in
         linux)
             target="$arch-unknown-linux-musl"
@@ -98,7 +82,6 @@ detect_target() {
             ;;
     esac
 }
-
 # '1.2.3' / 'v1.2.3' -> тег 'v1.2.3'; safe-tag: ASCII alnum/./_/-, первый символ alnum (/, %, ?, # исключены набором — reject)
 normalize_version() {
     ver=$1
@@ -110,7 +93,6 @@ normalize_version() {
     esac
     tag="v$ver"
 }
-
 # Извлечение тега из финального URL redirect-цепочки /releases/latest. Принимается ТОЛЬКО URL вида https://github.com/<owner>/<repo>/releases/tag/<safe-tag>
 latest_tag() {
     final_url=$(curl -fsSL --globoff --proto '=https' --proto-redir '=https' --max-time 60 -o /dev/null -w '%{url_effective}' \
@@ -126,7 +108,6 @@ latest_tag() {
         ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) err "некорректный тег релиза: $tag" ;;
     esac
 }
-
 # Скачивание по URL с определением HTTP-статуса. -L: переход по redirect-цепочке (GitHub отдаёт ассеты через redirect); границы redirect'ов задаёт --proto-redir (только исходная схема). --globoff: скобки в base-URL трактуются буквально. Без -f: статус читается из -w '%{http_code}': 200 -> 0; 404 -> NOT_FOUND (верифицированное отсутствие); прочие статусы и транспортные сбои -> err (fallback ЗАПРЕЩЁН). $1 — URL, $2 — файл вывода, $3 — значение --proto/--proto-redir.
 fetch_remote() {
     url=$1
@@ -141,7 +122,6 @@ fetch_remote() {
         *) err "неожидаемый HTTP-статус $code при скачивании: $url" ;;
     esac
 }
-
 # Локальное копирование. Отсутствующий обычный файл -> NOT_FOUND (это верифицированное отсутствие, допускает fallback на .sha256). Каталог, символическая ссылка (в том числе «висячая») и любой не-regular путь — жёсткая ошибка, а НЕ «отсутствие».
 fetch_local() {
     src=$1
@@ -156,7 +136,6 @@ fetch_local() {
     fi
     return "$NOT_FOUND"
 }
-
 # Получить ассет по имени в текущем источнике. 0 — получен, NOT_FOUND — верифицированное отсутствие, иначе err. $1 — имя ассета, $2 — файл вывода
 get_asset() {
     name=$1
@@ -169,7 +148,6 @@ get_asset() {
         *) err "внутренняя ошибка: неизвестный источник: $src_mode" ;;
     esac
 }
-
 # Строгий парсер одиночного checksum-файла (<archive>.sha256): ровно ОДНА строка; 64 hex; затем РОВНО "  " (Unix) или " *" (Windows); затем точное имя архива; опционально один финальный LF или CRLF. Любая вторая строка (в т.ч. пустая) — reject.
 expected_hash() {
     sumfile=$1
@@ -205,7 +183,6 @@ expected_hash() {
         *) err "не удалось разобрать checksum-файл" ;;
     esac
 }
-
 # Строгий парсер SHA256SUMS: КАЖДАЯ строка — 64 hex + "  "/" *" + имя; пустые строки (в т.ч. между строками) — reject; строка с точным именем архива должна быть РОВНО одна; хеш берётся из неё.
 expected_hash_sums() {
     sumfile=$1
@@ -241,7 +218,6 @@ expected_hash_sums() {
         *) err "не удалось разобрать SHA256SUMS" ;;
     esac
 }
-
 # Контрольная сумма архива: SHA256SUMS; при верифицированном отсутствии (404/нет файла) — fallback на <archive>.sha256.
 resolve_expected_hash() {
     sums_path=$1
@@ -261,7 +237,6 @@ resolve_expected_hash() {
     fi
     exit 1
 }
-
 # SHA256 архива. stdin-редирект: имена с пробелами не влияют. sha256sum/shasum: hash — ПЕРВОЕ поле; openssl dgst — ПОСЛЕДНЕЕ.
 sha256_of() {
     f=$1
@@ -283,32 +258,26 @@ sha256_of() {
     [ "${#sum}" -eq 64 ] || err "утилита sha256 вернула некорректную сумму: $sum"
     printf '%s\n' "$sum"
 }
-
 # Список членов tar.gz: только точные плоские имена; ровно один regular $BIN_NAME, не более одного LICENSE-MIT/APACHE; дубликаты, ссылки, не-regular (первый символ tar -tv не '-') — reject.
 check_archive_members() {
     archive=$1
     members=$(tar -tzf "$archive") || err "не удалось прочитать архив"
     [ -n "$members" ] || err "архив пуст"
-
     dup=$(printf '%s\n' "$members" | awk '$0 in seen { print $0 } { seen[$0] = 1 }') \
         || err "не удалось проверить дубликаты членов архива"
     [ -z "$dup" ] || err "дубликаты членов архива: $dup"
-
     bin_count=$(printf '%s\n' "$members" | grep -cFx "$BIN_NAME") || bin_count=0
     [ "$bin_count" -eq 1 ] || err "в архиве должно быть ровно одно '$BIN_NAME', найдено: $bin_count"
-
     mit_count=$(printf '%s\n' "$members" | grep -cFx "LICENSE-MIT") || mit_count=0
     [ "$mit_count" -le 1 ] || err "в архиве несколько LICENSE-MIT"
     apa_count=$(printf '%s\n' "$members" | grep -cFx "LICENSE-APACHE") || apa_count=0
     [ "$apa_count" -le 1 ] || err "в архиве несколько LICENSE-APACHE"
-
     for m in $members; do
         case $m in
             "$BIN_NAME"|"LICENSE-MIT"|"LICENSE-APACHE") ;;
             *) err "в архиве неожидаемый файл: $m" ;;
         esac
     done
-
     long_list=$(tar -tvzf "$archive") || err "не удалось прочитать архив (список)"
     n_long=$(printf '%s\n' "$long_list" | wc -l | tr -d ' ')
     n_members=$(printf '%s\n' "$members" | wc -l | tr -d ' ')
@@ -318,7 +287,6 @@ check_archive_members() {
         [ "$type_flag" = '-' ] || err "член архива не является обычным файлом"
     done
 }
-
 # Безопасное извлечение известного члена в файл (tar -xO, имя валидировано).
 extract_member() {
     archive=$1
@@ -327,7 +295,6 @@ extract_member() {
     tar -xOzf "$archive" "$member" > "$out" || { rm -f "$out"; err "не удалось извлечь: $member"; }
     [ -s "$out" ] || { rm -f "$out"; err "извлечённый файл пуст: $member"; }
 }
-
 # Версия из имён файлов локального источника: tor-socks5-<ver>-<target>.tar.gz; legacy v0.2.0 (Linux x86_64, glibc) — GNU-имя. Только однозначная версия.
 infer_version() {
     dir=$1
@@ -361,7 +328,6 @@ infer_version() {
     [ "$n_unique" -eq 1 ] || err "в $dir несколько версий без --version; укажите --version явно. Найдены: $(printf '%s' "$unique" | tr '\n' ' ')"
     tag="v$(printf '%s' "$unique" | tr -d '\n')"
 }
-
 # Удаляем ТОЛЬКО пути, сохранённые в переменные после нашего собственного создания
 # cleanup (EXIT): откат выполняется ЗДЕСЬ, ровно один раз (tx_active=1 и staging ещё не закоммичен).
 cleanup() {
@@ -374,7 +340,6 @@ cleanup() {
     if [ -n "${backup_dir:-}" ] && [ "${rb_keep:-0}" != 1 ] && [ -d "$backup_dir" ]; then rm -rf "$backup_dir"; fi
     if [ -n "${tmp_dir:-}" ] && [ -d "$tmp_dir" ]; then rm -rf "$tmp_dir"; fi
 }
-
 # HUP/INT/TERM: exit 130; EXIT-trap (cleanup) выполнит откат и уборку.
 on_signal() {
     exit 130
@@ -390,7 +355,6 @@ parse_args() {
         1|true|TRUE|yes|YES) opt_no_path=1 ;;
     esac
     do_uninstall=0; path_profiles=   # set -u: пусто до первого разбора маркера
-
     while [ $# -gt 0 ]; do
         case $1 in
             --install-dir|--dir)
@@ -438,7 +402,6 @@ parse_args() {
                 ;;
         esac
     done
-
     if [ -n "$opt_from_dir" ] && [ -n "$opt_base_url" ]; then
         err "--from-dir и --base-url взаимоисключающие"
     fi
@@ -456,12 +419,10 @@ resolve_install_dir() {
         *) install_dir="$(pwd)/$install_dir" ;;
     esac
 }
-
 strip_trailing_slashes() {
     while [ "$1" != / ] && [ "${1%/}" != "$1" ]; do set -- "${1%/}"; done
     printf '%s' "$1"
 }
-
 # Выбрать источник: режим и корень. Тег должен быть известен К ДОКТачанию. Все источники — ПЛОСКАЯ раскладка <root>/<имя ассета>; завершающий «/» в --base-url допускается; file:// требует абсолютного пути.
 resolve_source() {
     if [ -n "$opt_from_dir" ]; then
@@ -473,7 +434,6 @@ resolve_source() {
         [ -d "$src_root" ] || err "--from-dir: каталог не существует: $src_root"
         return
     fi
-
     if [ -n "$opt_base_url" ] && [ "$opt_base_url" != "$DEFAULT_BASE_URL" ]; then
         base=$opt_base_url
         case $base in
@@ -509,12 +469,10 @@ resolve_source() {
         fi
         return
     fi
-
     # Дефолт: GitHub releases — каноническая раскладка releases/download/<tag>/
     src_mode=url-github
     src_root=$DEFAULT_BASE_URL
 }
-
 # Разбор маркера установки: строгое содержимое, только известные имена. TRACKED: b=бинарник, m/a=лицензии, P=записи path-profile=.
 parse_state() {
     f=$1
@@ -548,12 +506,10 @@ parse_state() {
         *) err "маркер установки не отслеживает бинарник: $f" ;;
     esac
 }
-
 # Точная строка PATH в профиле: детерминирована от каталога; uninstall убирает только побайтовое совпадение целой строки.
 path_line_for() {
     printf 'PATH="%s:$PATH"; export PATH  # %s\n' "$1" "$PATH_TOKEN"
 }
-
 # Символы, небезопасные в двойных кавычках строки профиля: правка не выполняется.
 path_quote_unsafe() {
     case $1 in
@@ -561,12 +517,10 @@ path_quote_unsafe() {
     esac
     return 1
 }
-
 # POSIX-цитирование одиночными кавычками: безопасно для $, ", `, ' (' -> '\'').
 sh_quote() {
     printf "'%s'" "$(printf '%s\n' "$1" | sed "s/'/'\\\\''/g")"
 }
-
 # PATH: одной помеченной строкой в .profile и .bashrc (macOS: ещё и .zshrc); opt-out — --no-path; правка нефатальна.
 path_setup() {
     path_added=0; path_modified_list=; path_owned_prior_list=; path_created_list=
@@ -580,7 +534,6 @@ path_setup() {
     path_add_one "$HOME/.bashrc"
     path_own_list="$path_modified_list$path_owned_prior_list$path_created_list"
 }
-
 # Один профиль ($1). Строгие категории: modified — дописали строку (копия в
 # backup_dir); owned_prior — УЖЕ наша по прежнему маркеру: не трогаем при
 # откате; created — создали мы. Профиль попадает в список ДО правки.
@@ -622,7 +575,6 @@ $path_profile
         say "не удалось добавить строку PATH в профиль — PATH не изменялся: $path_profile"
     fi
 }
-
 # Откат строк PATH: только записи path-profile маркера, побайтно; отсутствующий профиль — не нужен.
 path_unreverse() {
     uline=$(path_line_for "$install_dir")
@@ -652,8 +604,92 @@ path_unreverse() {
 $path_profiles
 UREOF
 }
-
-# Удаление только отслеживаемых маркером путей; без маркера — ничего. Сначала 'disable --now' (сбой, включая старейший релиз без подкоманды, прерывает удаление ДО любых изменений — с инструкцией по ручной остановке).
+xdg_config_for() {
+    EXPECTED_BIN="$2" awk '
+        function parse_exec(s, a, i, c, bs, once, n, token, quoted, started) {
+            bs = sprintf("%c", 92); once = ""
+            for (i = 1; i <= length(s); i++) {
+                c = substr(s, i, 1)
+                if (c == bs && substr(s, i + 1, 1) == bs) {
+                    once = once bs; i++
+                } else once = once c
+            }
+            n = 0; token = ""; quoted = 0; started = 0
+            for (i = 1; i <= length(once); i++) {
+                c = substr(once, i, 1)
+                if (c == "\"") { quoted = !quoted; started = 1 }
+                else if (c == bs && quoted && i < length(once)) {
+                    token = token substr(once, ++i, 1); started = 1
+                } else if (c == "%" && quoted && substr(once, i + 1, 1) == "%") {
+                    token = token "%"; i++; started = 1
+                } else if ((c == " " || c == "\t") && !quoted) {
+                    if (started) { a[++n] = token; token = ""; started = 0 }
+                } else { token = token c; started = 1 }
+            }
+            if (quoted) return 0
+            if (started) a[++n] = token
+            return n
+        }
+        /^Exec=/ {
+            n = parse_exec(substr($0, 6), args)
+            if (n >= 3 && args[1] == ENVIRON["EXPECTED_BIN"] && args[2] == "--config" && args[3] != "") {
+                print args[3]; exit
+            }
+        }
+    ' "$1"
+}
+plist_config_for() {
+    EXPECTED_BIN="$2" awk '
+        function decode(s) {
+            gsub(/&quot;/, "\"", s)
+            gsub(/&gt;/, ">", s)
+            gsub(/&lt;/, "<", s)
+            gsub(/&amp;/, "\\&", s)
+            return s
+        }
+        /<array>/ { inside = 1; next }
+        inside && /<\/array>/ { exit }
+        inside {
+            value = $0
+            sub(/^[[:space:]]*<string>/, "", value)
+            sub(/<\/string>[[:space:]]*$/, "", value)
+            if (value == $0) next
+            count++
+            if (count == 1 && decode(value) != ENVIRON["EXPECTED_BIN"]) exit
+            if (count == 2 && decode(value) != "--config") exit
+            if (count == 3) { print decode(value); exit }
+        }
+    ' "$1"
+}
+refuse_registered_configs() {
+    if [ "$os" = linux ]; then
+        reg_pattern='tor-socks5-lc-*.desktop'
+        config_parser=xdg_config_for
+        case ${XDG_CONFIG_HOME:-} in
+            /*) reg_dir=$XDG_CONFIG_HOME/autostart ;;
+            *) [ -n "${HOME:-}" ] || err "не удалось определить каталог регистраций автозапуска: задайте абсолютный XDG_CONFIG_HOME или HOME"
+               reg_dir=$HOME/.config/autostart ;;
+        esac
+    else
+        [ -n "${HOME:-}" ] || err "не удалось определить каталог регистраций автозапуска: HOME не задан"
+        reg_dir=$HOME/Library/LaunchAgents
+        reg_pattern='app.tor-socks5.lc-*.plist'
+        config_parser=plist_config_for
+    fi
+    found=0
+    installed_dir=$(CDPATH= cd "$install_dir" && pwd -P) || err "не удалось определить каталог установки"
+    registered_bin=$installed_dir/$BIN_NAME
+    for reg in "$reg_dir"/$reg_pattern; do
+        [ -f "$reg" ] || continue
+        config=$("$config_parser" "$reg" "$registered_bin") \
+            || err "не удалось разобрать регистрацию автозапуска: $reg"
+        [ -n "$config" ] || continue
+        printf 'Config %s из %s нужно отключить: %s --config %s disable --now\n' "$(sh_quote "$config")" "$reg" "$(sh_quote "$registered_bin")" "$(sh_quote "$config")" >&2
+        found=1
+    done
+    [ "$found" -eq 0 ] || err "для этого бинарника остались регистрации автозапуска; удаление НЕ выполнено. Отключите показанные конфигурации по очереди (disable --now), затем повторите --uninstall"
+}
+# Удаление только отслеживаемых путей; matching registrations are refused before stop.
 do_uninstall_cmd() {
     state_file=$install_dir/$STATE_NAME
     if [ ! -e "$state_file" ] && [ ! -L "$state_file" ]; then
@@ -662,9 +698,7 @@ do_uninstall_cmd() {
     [ -f "$state_file" ] && [ ! -L "$state_file" ] \
         || err "маркер установки не является обычным файлом: $state_file"
     parse_state "$state_file"
-
     removed=0
-
     # Остановка: ДО отката PATH и любых удалений (сбой — abort до изменений).
     stopped=0
     case $TRACKED in
@@ -673,18 +707,17 @@ do_uninstall_cmd() {
             if [ -d "$dest" ] || [ -L "$dest" ]; then
                 err "путь бинарника не является обычным файлом: $dest"
             fi
+            refuse_registered_configs
             if [ -f "$dest" ] && [ -x "$dest" ]; then
-                "$dest" disable --now </dev/null >/dev/null 2>&1 \
-                    || err "не удалось остановить работающий экземпляр: $(sh_quote "$dest") disable --now завершился с ошибкой; удаление НЕ выполнено — остановите службу вручную ($(sh_quote "$dest") disable --now; для самого старого релиза, где подкоманды нет, — средствами ОС/диспетчера служб) и повторите --uninstall"
+                "$dest" stop </dev/null >/dev/null 2>&1 \
+                    || err "не удалось остановить работающий экземпляр: $(sh_quote "$dest") stop завершился с ошибкой; удаление НЕ выполнено — остановите службу вручную средствами ОС/диспетчера служб, обновите tor-socks5 в том же каталоге установки, затем повторите --uninstall"
             fi
             stopped=1
             ;;
     esac
-
     # Откат PATH после остановки: только записи path-profile маркера, побайтно.
     path_removed=0
     case $TRACKED in *P*) path_unreverse ;; esac
-
     case $TRACKED in
         *b*)
             if [ "$stopped" = 1 ]; then
@@ -692,7 +725,6 @@ do_uninstall_cmd() {
                 say "Удалён бинарник: $dest"; removed=1
             fi ;;
     esac
-
     lic_dir=$install_dir/$LICENSE_DIR_NAME
     if [ -L "$lic_dir" ]; then
         err "каталог лицензий является символической ссылкой: $lic_dir"
@@ -715,16 +747,13 @@ do_uninstall_cmd() {
         rmdir "$lic_dir" 2>/dev/null \
             || say "Каталог $lic_dir содержит посторонние файлы — оставлен без изменений"
     fi
-
     rm -f "$state_file" || err "не удалось удалить маркер: $state_file"
-
     if [ "$removed" -eq 0 ]; then
         err "в $install_dir нет файлов, отслеживаемых маркером; ничего не удалено"
     fi
     if [ "$path_removed" = 1 ]; then
         say "Строка PATH убрана из:"; say "$path_profiles"; fi
 }
-
 # Откат частичной установки: лицензии из копий, удаление созданного нами, маркер, PATH; при сбое копии сохраняются (rb_keep=1).
 install_rollback() {
     tx_active=0   # одноразовость: cleanup/on_signal не откатят повторно
@@ -770,7 +799,6 @@ RBL
         rm -rf "$backup_dir" 2>/dev/null || rb_keep=1
     fi
 }
-
 # Коммит лицензий из staging (без бинарника); заменённые — в backup_dir.
 commit_licenses() {
     if [ ! -d "$lic_dir" ]; then
@@ -797,33 +825,24 @@ commit_licenses() {
             || { install_rollback; err "не удалось установить лицензию: $t"; }
     done
 }
-
 main() {
     parse_args "$@"
     detect_target
     resolve_install_dir
-
     if [ "$do_uninstall" = 1 ]; then
         do_uninstall_cmd
         return 0
     fi
-
     resolve_source
-
-    case $src_mode in
-        url-https|url-http)
-            [ -n "$opt_version" ] || err "с --base-url требуется --version (latest у стороннего источника определить нельзя)"
-            ;;
-    esac
-
+    [ -z "$opt_base_url" ] || [ -n "$opt_version" ] \
+        || err "не указан --version для зеркала --base-url (включая file:// и локальный каталог)"
     if [ -n "$opt_version" ]; then
         normalize_version "$opt_version"
-    elif [ "$src_mode" = dir ]; then
+    elif [ -n "$opt_from_dir" ]; then
         infer_version "$src_root"
     else
         latest_tag
     fi
-
     # Legacy v0.2.0: Linux x86_64 — только GNU-ассет с подтверждённой glibc
     if [ "$os" = linux ] && [ "$tag" = v0.2.0 ]; then
         [ "$arch" = x86_64 ] || err "релиз v0.2.0 содержит Linux GNU только для x86_64"
@@ -831,32 +850,25 @@ main() {
             || err "релиз v0.2.0 требует явно подтверждённую GNU libc"
         target=x86_64-unknown-linux-gnu
     fi
-
     # umask 077: наши файлы (в т.ч. staging) недоступны другим пользователям
     umask 077
-
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/tor-socks5.XXXXXX") || err "не удалось создать временный каталог"
     trap cleanup EXIT
     trap on_signal HUP INT TERM
-
     archive_name="$BIN_NAME-$tag-$target.tar.gz"
     rc=0
     get_asset "$archive_name" "$tmp_dir/$archive_name" || err "не удалось скачать $archive_name"
-
     sums_path=$tmp_dir/SHA256SUMS
     sha_path=$tmp_dir/$archive_name.sha256
     resolve_expected_hash "$sums_path" "$sha_path" "$archive_name"
     actual=$(sha256_of "$tmp_dir/$archive_name")
     [ "$actual" = "$EXPECTED_SUM" ] || err "SHA256 не совпадает (ожидалось $EXPECTED_SUM, получено $actual)"
-
     check_archive_members "$tmp_dir/$archive_name"
-
     if [ -e "$install_dir" ] && [ ! -d "$install_dir" ]; then
         err "путь установки существует и не является каталогом: $install_dir"
     fi
     mkdir -p "$install_dir" || err "не удалось создать каталог установки: $install_dir"
     [ -d "$install_dir" ] || err "каталог установки недоступен: $install_dir"
-
     # Отказ: назначение — существующий каталог (в т.ч. symlink-to-dir), иначе mv вложит candidate внутрь.
     if [ -d "$install_dir/$BIN_NAME" ] || [ -L "$install_dir/$BIN_NAME" ]; then
         if [ -L "$install_dir/$BIN_NAME" ]; then
@@ -864,7 +876,6 @@ main() {
         fi
         err "путь назначения является каталогом: $install_dir/$BIN_NAME"
     fi
-
     state_file=$install_dir/$STATE_NAME
     lic_dir=$install_dir/$LICENSE_DIR_NAME
     lic_names=
@@ -873,7 +884,6 @@ main() {
             LICENSE-MIT|LICENSE-APACHE) lic_names="$lic_names $m" ;;
         esac
     done
-
     # Каталог лицензий: только real-dir (не symlink) и только с ВАЛИДНЫМ
     # маркером; при переустановке наши лицензии сохраняются (state — объединение).
     prior_lic=
@@ -894,12 +904,10 @@ main() {
         [ -n "$prior_lic" ] \
             || err "каталог лицензий создан не этим установщиком (нет маркера $STATE_NAME): $lic_dir"
     fi
-
     # Извлечение бинарника в staging рядом с destination (та же ФС = атомарный mv); бинарник — ПОСЛЕДНИМ.
     staging=$(mktemp "$install_dir/.tor-socks5.XXXXXX") || err "не удалось создать staging-файл"
     extract_member "$tmp_dir/$archive_name" "$BIN_NAME" "$staging"
     chmod 755 "$staging"
-
     lic_stage=
     if [ -n "$lic_names" ]; then
         lic_stage=$(mktemp -d "$install_dir/.tor-socks5-lic.XXXXXX") || err "не удалось создать staging каталога лицензий"
@@ -908,17 +916,14 @@ main() {
             chmod 644 "$lic_stage/$n"
         done
     fi
-
     backup_dir=$(mktemp -d "$install_dir/.tor-socks5-bak.XXXXXX") \
         || err "не удалось создать каталог резервных копий"
-
     lic_dir_created=0; state_committed=0; lic_new=; lic_replaced=
     path_added=0; path_modified_list=; path_owned_prior_list=; path_created_list=
     path_own_list=
     # Откат активен ДО правок PATH и до конца транзакции (через staging маркера).
     tx_active=1
     path_setup   # PATH: внутри транзакции, до коммита маркера
-
     # Маркер: staging и коммит ДО атомарной замены бинарника; откат восстанавливает.
     state_tmp=$(mktemp "$install_dir/.tor-socks5.XXXXXX") || err "не удалось создать staging маркера"
     state_names=
@@ -957,11 +962,9 @@ PPEOF
         install_rollback
         err "не удалось установить маркер: $state_file"
     fi
-
     if [ -n "$lic_names" ]; then
         commit_licenses
     fi
-
     # Атомарная замена бинарника — последняя операция установки
     if mv -f "$staging" "$install_dir/$BIN_NAME"; then
         staging=
@@ -971,7 +974,6 @@ PPEOF
         install_rollback
         err "не удалось установить бинарник"
     fi
-
     # успех: временные пути больше не нужны
     rm -rf "$backup_dir" 2>/dev/null || :; backup_dir=
     if [ -n "$lic_stage" ] && [ -d "$lic_stage" ]; then rm -rf "$lic_stage"; fi
@@ -979,7 +981,6 @@ PPEOF
     tx_active=0
     trap - EXIT HUP INT TERM
     rm -rf "$tmp_dir"; tmp_dir=
-
     say "Установлено: $install_dir/$BIN_NAME (релиз $tag)"
     say "Запуск: $(sh_quote "$install_dir/$BIN_NAME")"
     if [ "$opt_no_path" = 1 ]; then

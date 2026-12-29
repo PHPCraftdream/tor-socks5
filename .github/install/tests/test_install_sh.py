@@ -26,7 +26,7 @@ import fixtures as fx
 SH = shutil.which("sh")
 
 # Неисполняемый marker (fx.MARKER) на uninstall НЕ годится: install.sh делает
-# бинарник +x и вызывает 'disable --now' — сбой запуска прерывает удаление
+# бинарник +x и вызывает 'stop' — сбой запуска прерывает удаление
 # ДО любых изменений (по дизайну). Тесты uninstall-успеха используют
 # stop-мок (журналирует argv в TORSOCKS5_STOP_LOG, завершается 0).
 STOP_MOCK_OK = (

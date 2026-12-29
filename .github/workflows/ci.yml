@@ -58,6 +58,9 @@ jobs:
       - name: Release script + workflow guard suite (mocked file/readelf, no network)
         run: python3 -I .github/release/tests/test_guards.py
         shell: bash
+      - name: Release archive checker regression suite (offline)
+        run: python3 -I .github/release/tests/test_check_archive.py
+        shell: bash
       - id: plan
         env:
           EVENT: ${{ github.ref_type == 'tag' && 'workflow_dispatch' || github.event_name }}
@@ -333,6 +336,9 @@ jobs:
       - name: install.sh offline suite (real POSIX sh as child process)
         run: python3 -I .github/install/tests/test_install_sh.py ShInstallTests
         shell: bash
+      - name: install.sh targeted POSIX regressions (offline)
+        run: python3 -I .github/install/tests/path/test_install_sh_regressions.py
+        shell: bash
       - name: install.sh PATH/uninstall offline suite (real POSIX sh as child process)
         run: python3 -I .github/install/tests/path/test_install_ShPath.py ShInstallPathTests
         shell: bash
@@ -423,6 +429,9 @@ jobs:
         shell: bash
       - name: Project archive regression
         run: python3 -I .github/release/tests/test_project_archive.py
+        shell: bash
+      - name: Release draft inventory regressions (offline)
+        run: python3 -I .github/release/tests/test_release_inventory.py
         shell: bash
       - name: Pinned musl source-material regressions
         run: python3 -I .github/release/test_source_companion.py NativeMuslSourceTests
