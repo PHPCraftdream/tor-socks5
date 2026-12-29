@@ -27,6 +27,8 @@ mcp-jack.audience: tor-socks5
 
 Only `mcp-jack.enabled` opens the listener, on normal proxy startup. Use a literal IP and nonzero port. Even when disabled, a non-loopback bind requires **both** `mcp-jack.allow_non_loopback: true` and `mcp-jack.encryption: true`. Set client `encryption` to `required` in that case. Jack encrypts payloads, not the HTTP transport; enrollment sends a proof, not the code, but is never session-encrypted. Enroll over a trusted path.
 
+The unencrypted loopback example is for monitoring. Prefer the redacted `config_read` for diagnostics. Log masking is partial: `log_tail` and `log_search` may still return sensitive data. Whole-file administration requires an encrypted session, but `config_file_read` returns secrets unchanged. Keep raw responses out of shared transcripts.
+
 ## Bootstrap once
 
 Run these POSIX examples from the config directory as the service account, under trusted ancestors. Relative `mcp-jack.directory` resolves beside the config, not against the launch directory. Use an absent or empty directory. Stop the proxy before any credential-writing command (`init`, `add`, `import`, `recover-admin`) and start (or restart) it afterwards.
@@ -52,7 +54,13 @@ tor-socks5 --config tor-socks5.ktav mcp-jack add operator --admin --out "$PWD/mc
 tor-socks5 --config tor-socks5.ktav mcp-jack add reader --out "$PWD/mcp-jack/reader.json"
 ```
 
-With `--url` these commands write one credential file, the transfer format of the mcp-jack SDKs, instead of the pair.
+With `--url` these commands write one credential file, the transfer format of the mcp-jack SDKs, instead of the pair. To turn a transfer file received from `add --url`, `recover-admin --url`, or netivri into the local SDK client config and raw seed pair, use:
+
+```sh
+tor-socks5 mcp-jack import-credential transfer.json --out "$PWD/mcp-jack/operator.json"
+```
+
+This is offline and needs no server config: it does not contact or change the server registry. The SDK validates that the credential's client key and pinned server identity agree, but the credential itself is the source of that pin—only import a transfer credential obtained from a trusted source. Transfer credentials contain no encryption mode. Imported configs use `optional` for HTTP URLs with a literal loopback host and for HTTPS URLs: the client negotiates encryption first, and a signed 403 `operation_denied` on session open allows signed plain requests; `required` would fail against a server with encryption off. Non-loopback HTTP, including onion URLs, requires encryption under the SDK URL policy. Both output files are created without overwriting existing files in the existing private output directory; transfer the config and `.seed` privately and never share or print the transfer credential. The command reports only output paths.
 
 A client that makes its own key, like the Android app, keeps the private half to itself: give the server only the public one. `import` prints the connection data for the client as JSON; none of it is secret.
 

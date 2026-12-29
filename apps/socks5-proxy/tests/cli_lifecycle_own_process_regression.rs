@@ -398,6 +398,128 @@ fn lifecycle_survives_runtime_dir_set_unset_transitions_with_long_roots() {
     exercise_runtime_environment_transition(false, false);
 }
 
+#[cfg(windows)]
+fn create_private_output_dir(path: &std::path::Path) {
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$dir = $env:MCP_JACK_TEST_PRIVATE_DIR
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true, $false)
+$owner = [IO.Directory]::GetAccessControl($dir).GetOwner([Security.Principal.SecurityIdentifier])
+if (!$sid.Equals($owner)) { $acl.SetOwner($sid) }
+$rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')
+$acl.AddAccessRule($rule)
+[IO.Directory]::SetAccessControl($dir, $acl)
+"#;
+    std::fs::create_dir(path).unwrap();
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("MCP_JACK_TEST_PRIVATE_DIR", path)
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "failed to make new output directory private"
+    );
+}
+
+#[cfg(unix)]
+fn create_private_output_dir(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn mcp_jack_import_credential_is_offline_private_and_non_overwriting() {
+    let case = Case::new("mcp-import-credential");
+    let private = case.node.join("private");
+    create_private_output_dir(&private);
+    let transfer = private.join("source.json");
+    let url = "http://127.0.0.1:8765/mcp-jack";
+    let server_key = mcp_jack::user_key::ServerSigningKey::from_seed(&[7; 32]).unwrap();
+    let connection = mcp_jack::user_key::ConnectionData::new(
+        url,
+        "tor-socks5",
+        mcp_jack::encoding::encode_b64url(&server_key.public_key()),
+        server_key.kid(),
+    )
+    .unwrap();
+    let issued =
+        mcp_jack::user_key::server::issue_user_key(&connection, &mut |_| Ok(vec![9; 32])).unwrap();
+    let transfer_bytes = issued.credential_bytes();
+    let transfer_json: serde_json::Value = serde_json::from_slice(&transfer_bytes).unwrap();
+    let transfer_client: serde_json::Value =
+        serde_json::from_str(transfer_json["client_key"].as_str().unwrap()).unwrap();
+    let secret_d = transfer_client["d"].as_str().unwrap().to_owned();
+    std::fs::write(&transfer, &transfer_bytes).unwrap();
+    let output = private.join("recovered.json");
+    let mut import = case.command(&[]);
+    import
+        .args(["mcp-jack", "import-credential"])
+        .arg(&transfer)
+        .arg("--out")
+        .arg(&output);
+    let imported = run(&mut import);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&imported.stdout).contains(&secret_d));
+    assert!(!String::from_utf8_lossy(&imported.stderr).contains(&secret_d));
+    let client: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&output).unwrap()).unwrap();
+    assert_eq!(client["endpoint"], url);
+    assert_eq!(client["aud"], "tor-socks5");
+    assert_eq!(client["key_format"], "raw-seed");
+    assert!(client.get("client_key").is_none());
+    let expected_seed = mcp_jack::encoding::decode_b64url_fixed(&secret_d, 32).unwrap();
+    let seed_path = private.join("recovered.json.seed");
+    assert_eq!(std::fs::read(&seed_path).unwrap(), expected_seed);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&seed_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    assert!(!case.cwd_default().exists());
+    assert!(!case.home.join("tor-socks5").exists());
+    assert!(output.exists());
+    let mut again = case.command(&[]);
+    again
+        .args(["mcp-jack", "import-credential"])
+        .arg(&transfer)
+        .arg("--out")
+        .arg(&output);
+    assert!(!run(&mut again).status.success());
+
+    let seed_only = private.join("seed-only.json.seed");
+    let sentinel = b"existing seed file";
+    std::fs::write(&seed_only, sentinel).unwrap();
+    let mut collision = case.command(&[]);
+    collision
+        .args(["mcp-jack", "import-credential"])
+        .arg(&transfer)
+        .arg("--out")
+        .arg(private.join("seed-only.json"));
+    assert!(!run(&mut collision).status.success());
+    assert!(!private.join("seed-only.json").exists());
+    assert_eq!(std::fs::read(seed_only).unwrap().as_slice(), sentinel);
+}
+
 #[test]
 fn fresh_stop_is_a_noop_success_and_creates_nothing() {
     let case = Case::new("fresh-stop");
