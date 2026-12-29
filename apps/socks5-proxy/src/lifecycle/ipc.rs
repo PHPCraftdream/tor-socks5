@@ -37,7 +37,7 @@
 //! actually finished), so the reply read is bounded only by the caller's
 //! outer timeout ([`MAX_REPLY_BYTES`] still caps buffering).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -59,7 +59,7 @@ pub(super) const STEP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Cap on reply length accepted by the controller (length bound only — the
 /// outer timeout is the time bound).
 const MAX_REPLY_BYTES: usize = 4096;
-/// Total budget for one synchronous [`probe`] round trip (connect, STATUS,
+/// Total budget for one synchronous [`probe_attempt`] round trip (connect, STATUS,
 /// reply): short enough that a dead/hung channel cannot block `start` or
 /// `status` meaningfully.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -97,14 +97,26 @@ pub(super) async fn dispatch(
             // never a stale value replayed from the lock file. Readiness
             // comes from the owner's own published state record.
             let record = state_file::read(&session.dir).ok().flatten();
-            let reply = match record {
-                Some(rec) if rec.state == state_file::STATE_RUNNING => format!(
-                    "OK running pid={} address={} uptime={}",
+            let attempt = record.as_ref().map_or(0, |rec| rec.attempt);
+            let published = record.as_ref().is_some_and(|rec| {
+                rec.pid == std::process::id()
+                    && rec.state == state_file::STATE_RUNNING
+                    && rec
+                        .address
+                        .as_deref()
+                        .is_some_and(|address| session.readiness_is_published(attempt, address))
+            });
+            let reply = if published {
+                let rec = record.expect("published record exists");
+                format!(
+                    "OK running pid={} address={} uptime={} attempt={}",
                     std::process::id(),
                     rec.address.as_deref().unwrap_or("-"),
                     uptime_secs(rec.started),
-                ),
-                _ => "OK starting".to_owned(),
+                    rec.attempt,
+                )
+            } else {
+                format!("OK starting pid={} attempt={attempt}", std::process::id())
             };
             (reply, None)
         }
@@ -376,9 +388,16 @@ pub(super) struct Listener(
 pub(super) fn prepare(dir: &Path) -> Result<Listener> {
     #[cfg(unix)]
     {
-        let path = dir.join(state_dir::SOCKET_FILE);
+        let path = state_dir::socket_path(dir, true)?;
         state_dir::validate_private_dir(dir)?;
-        let _ = std::fs::remove_file(&path);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("removing stale command socket {}", path.display()))
+            }
+        }
         let listener = tokio::net::UnixListener::bind(&path)
             .with_context(|| format!("binding command socket {}", path.display()))?;
         Ok(Listener(listener))
@@ -430,7 +449,7 @@ pub(crate) async fn listen(
     spec: LaunchSpec,
     hooks: std::sync::Arc<dyn GracefulStop>,
 ) -> Result<Outcome> {
-    let path = session.dir.join(state_dir::SOCKET_FILE);
+    let path = state_dir::socket_path(&session.dir, false)?;
     let outcome = loop {
         let (mut stream, _) = listener
             .0
@@ -527,7 +546,7 @@ pub(crate) async fn listen(
 #[cfg(unix)]
 pub(super) async fn transact(dir: &Path, request: &str, timeout: Duration) -> Result<String> {
     state_dir::validate_private_dir(dir)?;
-    let path = dir.join(state_dir::SOCKET_FILE);
+    let path = state_dir::socket_path(dir, false)?;
     let mut stream = tokio::time::timeout(timeout, tokio::net::UnixStream::connect(&path))
         .await
         .context("timed out connecting to owner")?
@@ -605,48 +624,51 @@ async fn read_reply(
 }
 
 /// Decide whether an owner's STATUS reply means *this* owner is ready with
-/// the expected pid. The dispatcher answers `OK running pid=<pid>
-/// address=<addr> uptime=<secs>` when running and `OK starting` otherwise.
-/// Matching is token-exact: the `pid=` field must equal `pid` verbatim, so
-/// trailing fields are ignored but prefix collisions (`pid=1` vs `pid=12`)
-/// are impossible.
-fn status_reply_matches_pid(reply: &str, pid: u32) -> bool {
+/// the expected pid. The pid must be the first field after `OK running`;
+/// exactly one `attempt=` field must match the expected attempt. Other
+/// metadata fields are ignored, but duplicate pid/attempt fields are rejected.
+fn status_reply_matches_attempt(reply: &str, pid: u32, expected_attempt: u64) -> bool {
     let mut tokens = reply.split_whitespace();
-    if tokens.next() != Some("OK") || tokens.next() != Some("running") {
+    let expected_pid = format!("pid={pid}");
+    if tokens.next() != Some("OK")
+        || tokens.next() != Some("running")
+        || tokens.next() != Some(expected_pid.as_str())
+    {
         return false;
     }
-    tokens.next() == Some(&format!("pid={pid}"))
+
+    let mut found_attempt = false;
+    for token in tokens {
+        if token.starts_with("pid=") {
+            return false;
+        }
+        if token.starts_with("attempt=") {
+            if found_attempt || token != format!("attempt={expected_attempt}") {
+                return false;
+            }
+            found_attempt = true;
+        }
+    }
+    found_attempt
 }
 
-/// Synchronous controller probe: connect to the owner's command channel for
-/// `dir`, send `STATUS`, and return `true` only if the live owner answers
-/// [`status_reply_matches_pid`] positively — i.e. readiness verified against the owner
-/// itself, never against a stale lock/state record. The match is against
-/// the dispatcher's actual reply format: the pid token must equal the
-/// expected pid exactly, while trailing fields (`address=`, `uptime=`)
-/// are tolerated — but a bare prefix match is never enough (`pid=1` must
-/// not satisfy `pid=12`). Intended for the
-/// synchronous `start`/`status` ctl paths. Bounded by [`PROBE_TIMEOUT`] in
-/// total; safe to call from inside a tokio runtime (it runs on a dedicated
-/// thread with its own current-thread runtime, so it never blocks the
-/// caller's workers or trips `block_on`-inside-runtime panics).
-pub(super) fn probe(dir: &Path, pid: u32) -> bool {
-    let dir: PathBuf = dir.to_owned();
+/// Synchronous controller probe bound to an owner attempt token.
+pub(super) fn probe_attempt(dir: &Path, pid: u32, attempt: u64) -> bool {
+    let dir = dir.to_owned();
     let worker = std::thread::Builder::new()
         .name("lifecycle-probe".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-            {
-                Ok(rt) => rt,
-                Err(_) => return false,
+            else {
+                return false;
             };
             rt.block_on(async move {
                 match tokio::time::timeout(PROBE_TIMEOUT, transact(&dir, "STATUS", PROBE_TIMEOUT))
                     .await
                 {
-                    Ok(Ok(reply)) => status_reply_matches_pid(&reply, pid),
+                    Ok(Ok(reply)) => status_reply_matches_attempt(&reply, pid, attempt),
                     _ => false,
                 }
             })
@@ -687,38 +709,86 @@ mod tests {
         Ok(())
     }
 
-    /// `probe` must match the dispatcher's actual STATUS reply format: the
-    /// pid token must equal the expected pid exactly while trailing fields
-    /// (`address=`, `uptime=`) are tolerated; wrong pids, non-running and
+    /// `probe_attempt` must match the dispatcher's actual STATUS reply format:
+    /// the pid and attempt tokens must equal the expected values exactly while
+    /// trailing fields (`address=`, `uptime=`) are tolerated; wrong pids, non-running and
     /// malformed replies must all probe false.
     #[test]
     fn probe_parsing_matches_dispatcher_status_format() -> Result<()> {
         let pid = std::process::id();
         // Exactly what dispatch() answers for a running owner.
-        let live = format!("OK running pid={pid} address=127.0.0.1:9050 uptime=42");
-        assert!(super::status_reply_matches_pid(&live, pid), "matching pid");
+        let live = format!("OK running pid={pid} address=127.0.0.1:9050 uptime=42 attempt=3");
+        assert!(super::status_reply_matches_attempt(&live, pid, 3));
+        assert!(!super::status_reply_matches_attempt(&live, pid, 4));
         assert!(
-            !super::status_reply_matches_pid(&live, pid.wrapping_add(1)),
+            !super::status_reply_matches_attempt(&live, pid.wrapping_add(1), 3),
             "wrong pid with trailing fields must not match"
         );
         // Token-exact: no prefix confusion (`pid=1` must not satisfy `pid=12`).
-        assert!(!super::status_reply_matches_pid(
-            "OK running pid=1 address=- uptime=0",
-            12
+        assert!(!super::status_reply_matches_attempt(
+            "OK running pid=1 address=- uptime=0 attempt=3",
+            12,
+            3
         ));
         // Non-running and malformed replies never count as ready.
-        assert!(!super::status_reply_matches_pid("OK starting", pid));
-        assert!(!super::status_reply_matches_pid("ERR unknown command", pid));
-        assert!(!super::status_reply_matches_pid("", pid));
+        assert!(!super::status_reply_matches_attempt("OK starting", pid, 3));
+        assert!(!super::status_reply_matches_attempt(
+            "ERR unknown command",
+            pid,
+            3
+        ));
+        assert!(!super::status_reply_matches_attempt("", pid, 3));
         Ok(())
     }
 
-    /// With no live owner endpoint, `probe` must return `false`, not hang or
-    /// error.
     #[test]
-    fn probe_without_owner_is_false() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        assert!(!super::probe(dir.path(), std::process::id()));
+    fn probe_parser_requires_attempt_generation() -> Result<()> {
+        let reply = "OK running pid=9 address=127.0.0.1:1 uptime=4 attempt=12";
+        assert!(super::status_reply_matches_attempt(reply, 9, 12));
+        assert!(!super::status_reply_matches_attempt(reply, 9, 13));
+        assert!(!super::status_reply_matches_attempt(
+            "OK running pid=12 address=127.0.0.1:9050 uptime=42 attempt=4 pid=1 attempt=3",
+            1,
+            3
+        ));
+        // PID must immediately follow `OK running`; later pid fields are duplicates.
+        assert!(!super::status_reply_matches_attempt(
+            "OK running address=- pid=9 attempt=12",
+            9,
+            12
+        ));
+        assert!(!super::status_reply_matches_attempt(
+            "OK running pid=9 address=- attempt=12 pid=9",
+            9,
+            12
+        ));
+        // Exactly one attempt is required, even when duplicate values agree.
+        assert!(!super::status_reply_matches_attempt(
+            "OK running pid=9 attempt=12 attempt=12",
+            9,
+            12
+        ));
+        assert!(!super::status_reply_matches_attempt(
+            "OK running pid=9 attempt=13 attempt=12",
+            9,
+            12
+        ));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_without_owner_is_false() {
+        let dir = std::path::Path::new("/tmp").join(format!(
+            "tor-socks5-probe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).expect("create probe test directory");
+        assert!(!super::probe_attempt(&dir, std::process::id(), 1));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

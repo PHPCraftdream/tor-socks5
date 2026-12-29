@@ -18,9 +18,8 @@
 //! # Security model
 //!
 //! * The state directory is derived from the *canonicalised* config path and
-//!   is owner-private: on Unix it lives under `XDG_RUNTIME_DIR` (tmpfs, per
-//!   user) when available, else `XDG_DATA_HOME`, and is chmod'ed `0700` on
-//!   every use. On Windows it lives under the per-user `%LOCALAPPDATA%`
+//!   is owner-private: on Unix it lives under `XDG_DATA_HOME`, or
+//!   `$HOME/.local/share` when unset, and is chmod'ed `0700` on every use. On Windows it lives under the per-user `%LOCALAPPDATA%`
 //!   profile, whose inherited ACLs already restrict access to that user (and
 //!   administrators). No custom DACL is applied to the directory: the
 //!   per-user profile inheritance is the boundary there, and this module
@@ -86,8 +85,8 @@ pub(crate) mod autostart;
 mod tests;
 
 pub(crate) use ctl::{
-    publish_running, restart, serve_commands, start, status, stop, Outcome, OwnerHooks,
-    StartOutcome, StartReport, StatusReport,
+    restart, serve_commands, start, status, stop, Outcome, OwnerHooks, StartOutcome, StartReport,
+    StatusReport,
 };
 pub(crate) use ownership::OwnerSession;
 pub(crate) use spawn::current_launch_spec;
@@ -98,11 +97,7 @@ pub(crate) use spawn::current_launch_spec;
 /// can address an entry whose config file was deleted.
 pub(crate) use state_dir::canonical_config_for;
 
-/// Environment variable set on a replacement process spawned by a restart.
-/// Its value is the owning state directory; the replacement must call
-/// `replacement_acquire` (which blocks on [`OwnerSession::await_acquire`])
-/// before starting the server so it waits until the old owner has released
-/// the lock by actually exiting.
+/// Replacement coordination environment variable.
 pub(crate) const REPLACE_ENV_VAR: &str = "TOR_SOCKS5_LIFECYCLE_REPLACE";
 
 /// Replacement start-up: block until the previous owner's lock is released
