@@ -127,6 +127,8 @@ use bridge_store::BridgeStore;
 
 #[path = "tor_watchdog_health.rs"]
 mod health;
+#[path = "tor_watchdog_readiness.rs"]
+mod readiness;
 #[path = "tor_watchdog_runtime.rs"]
 mod runtime;
 #[path = "tor_watchdog_status.rs"]

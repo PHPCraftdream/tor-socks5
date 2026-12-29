@@ -1,3 +1,4 @@
+use super::pre_refresh::{pre_refresh_candidates, PreRefreshCandidates};
 use super::*;
 use proxy_config::Socks5Endpoint;
 
@@ -120,6 +121,161 @@ async fn drive_observer<F: Future>(
         }
     }).await.expect("наблюдение не завершилось");
     result.unwrap()
+}
+
+#[tokio::test]
+async fn pre_refresh_does_not_retain_changed_pt_arguments() {
+    let pt = |cert: &str| {
+        format!("obfs4 192.0.2.1:99 1111111111111111111111111111111111111111 cert={cert}")
+            .parse::<BridgeLine>()
+            .unwrap()
+    };
+    let active = Settings {
+        bridges: vec![pt("AAA")],
+        ..Settings::default()
+    };
+    let plain: BridgeLine = "192.0.2.2:443 2222222222222222222222222222222222222222"
+        .parse()
+        .unwrap();
+    let candidates = [pt("BBB"), plain.clone()];
+    let mut cursor = 0;
+    let PreRefreshCandidates::Ready(ready) =
+        pre_refresh_candidates(&candidates, &active, &mut cursor, |_| {
+            std::future::ready(true)
+        })
+        .await
+    else {
+        panic!("expected plain candidates");
+    };
+    assert_eq!(ready, vec![plain]);
+}
+
+#[tokio::test]
+async fn pre_candidates_filter_pt_before_thirty_and_preserve_active_routes() {
+    let candidates: Vec<_> = std::iter::once(
+        "obfs4 192.0.2.1:99 1111111111111111111111111111111111111111 cert=AAA"
+            .parse::<BridgeLine>()
+            .unwrap(),
+    )
+    .chain((1..=31).map(|port| {
+        format!("192.0.2.1:{port} {port:040X}")
+            .parse::<BridgeLine>()
+            .unwrap()
+    }))
+    .collect();
+    let active_pt = candidates[0].clone();
+    let active_plain = candidates[31].clone();
+    let active = Settings {
+        bridges: vec![active_pt.clone(), active_plain.clone()],
+        ..Settings::default()
+    };
+    let mut cursor = 0;
+    let checked_31 = std::cell::Cell::new(false);
+    let first = pre_refresh_candidates(&candidates, &active, &mut cursor, |bridge| {
+        if bridge.addr.port() == 31 {
+            checked_31.set(true);
+        }
+        std::future::ready(bridge.addr.port() == 1)
+    })
+    .await;
+    let first = match first {
+        PreRefreshCandidates::Ready(bridges) => bridges,
+        PreRefreshCandidates::UnsupportedPtOnly => unreachable!(),
+    };
+    assert!(first.contains(&active_pt));
+    assert!(first.contains(&active_plain));
+    assert!(!checked_31.get());
+    let checked_31 = std::cell::Cell::new(false);
+    let second = pre_refresh_candidates(&candidates, &active, &mut cursor, |bridge| {
+        if bridge.addr.port() == 31 {
+            checked_31.set(true);
+        }
+        std::future::ready(bridge.addr.port() == 31)
+    })
+    .await;
+    let PreRefreshCandidates::Ready(second) = second else {
+        panic!("expected plain candidates")
+    };
+    assert_eq!(second, vec![active_plain, active_pt]);
+    assert!(
+        checked_31.get(),
+        "the 31st candidate was checked on the next round"
+    );
+}
+
+#[tokio::test]
+async fn pre_pt_only_pool_keeps_active_and_never_probes_pt() {
+    use futures::FutureExt;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("proxy.ktav");
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = proxy.local_addr().unwrap().to_string();
+    let mut cfg = Config {
+        pre_proxies: Some(endpoint.parse::<Socks5Endpoint>().unwrap().into()),
+        ..Config::default()
+    };
+    cfg.bridges.use_seeds = false;
+    cfg.bridges.auto_fetch = false;
+    cfg.warm_pool.enabled = false;
+    cfg.bridges.lines = vec![format!(
+        "obfs4 {} 1111111111111111111111111111111111111111 cert=AAA iat-mode=0",
+        bridge_target(&direct)
+    )];
+    let mut active = crate::tor_setup::build_tor_settings(&cfg, &path)
+        .await
+        .unwrap();
+    assert!(active.stock_pt_proxy);
+    let candidates = active.bridges.clone();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].transport.as_deref(), Some("obfs4"));
+    // A distinct live route makes accidental application of the pool observable.
+    active.bridges = vec![format!(
+        "obfs4 {} 2222222222222222222222222222222222222222 cert=BBB iat-mode=0",
+        direct.local_addr().unwrap()
+    )
+    .parse()
+    .unwrap()];
+    let original = active.clone();
+    let tor = arti_wrapper::TorTunnel::create_unbootstrapped_with(active.clone()).unwrap();
+    let handle = TorHandle::new(tor.clone());
+    handle.set_active_bridges(original.bridges.clone());
+    let mut cursor = 0;
+    let ready = pre_refresh_candidates(
+        &candidates,
+        &active,
+        &mut cursor,
+        |_: BridgeLine| -> std::future::Ready<bool> {
+            panic!("PT bridge must not be probed through pre")
+        },
+    )
+    .await;
+    assert!(matches!(ready, PreRefreshCandidates::UnsupportedPtOnly));
+
+    let probe = probe(true);
+    PRE_PROBE
+        .scope(
+            probe.clone(),
+            refresh_pre(
+                &handle,
+                &path,
+                &mut active,
+                &cfg,
+                &tor,
+                tor.configured_pre_endpoint().unwrap().unwrap(),
+            ),
+        )
+        .await
+        .expect("unsupported PT-only refresh must be a successful no-op");
+    assert_eq!(probe.entered.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(handle.active_bridges(), original.bridges);
+    assert_eq!(active.bridges, original.bridges);
+    assert_eq!(active.pre_endpoint, original.pre_endpoint);
+    assert_eq!(active.pt_binary, original.pt_binary);
+    assert!(active.stock_pt_proxy);
+    assert!(proxy.accept().now_or_never().is_none());
+    assert!(direct.accept().now_or_never().is_none());
 }
 
 #[tokio::test]

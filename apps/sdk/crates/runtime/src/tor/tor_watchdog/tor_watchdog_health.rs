@@ -1,6 +1,12 @@
 use super::runtime::unix_secs;
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct SuccessSnapshot {
+    pub(super) generation: u64,
+    pub(super) instant: Option<tokio::time::Instant>,
+}
+
 /// Shared connection health, including monotonic evidence of recent success.
 #[derive(Clone, Default)]
 pub struct TorHealth {
@@ -8,7 +14,9 @@ pub struct TorHealth {
     /// the first success — the watchdog substitutes the start time in that
     /// case so the stale window still elapses from boot, not from the epoch.
     last_success: Arc<AtomicU64>,
-    last_success_instant: Arc<Mutex<Option<tokio::time::Instant>>>,
+    success: Arc<Mutex<SuccessSnapshot>>,
+    #[cfg(test)]
+    pub(super) pending_pre: Arc<std::sync::OnceLock<Notify>>,
     /// Monotonic count of `TorTunnel::connect` calls (success or failure).
     /// The watchdog compares this between ticks to detect "attempts are
     /// still being made" — the difference between *no traffic* and
@@ -48,19 +56,21 @@ impl TorHealth {
 
     /// Stamp "now" as the last successful connect. Called only on success.
     pub fn record_success(&self) {
+        let mut last = self.success.lock().unwrap_or_else(|e| e.into_inner());
+        last.generation = last.generation.wrapping_add(1);
+        last.instant = Some(tokio::time::Instant::now());
         self.last_success.store(unix_secs(), Ordering::Relaxed);
-        if let Ok(mut last) = self.last_success_instant.lock() {
-            *last = Some(tokio::time::Instant::now());
-        }
+    }
+
+    pub(super) fn success_snapshot(&self) -> SuccessSnapshot {
+        *self.success.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// True when the last recorded success is newer than `window`; used to
     /// decide whether Tor still looks responsive.
     pub fn successful_within(&self, window: Duration) -> bool {
-        self.last_success_instant
-            .lock()
-            .ok()
-            .and_then(|last| *last)
+        self.success_snapshot()
+            .instant
             .is_some_and(|last| last.elapsed() < window)
     }
 
@@ -348,6 +358,14 @@ impl TorHandle {
         self.slot.read().await.clone()
     }
 
+    // Fail closed if a slot writer is active; never wait after validation.
+    pub(super) fn still_current(&self, checked: &TorTunnel) -> bool {
+        self.slot.try_read().is_ok_and(|slot| {
+            slot.as_ref()
+                .is_some_and(|tor| std::ptr::eq(tor.raw(), checked.raw()))
+        })
+    }
+
     /// Circuit-level health counters shared with the watchdog.
     pub fn health(&self) -> &TorHealth {
         &self.health
@@ -376,11 +394,7 @@ impl TorHandle {
     /// seen its first successful connect — callers should wait instead of
     /// treating the route as broken.
     pub fn route_is_settling(&self) -> bool {
-        let last_success = *self
-            .health
-            .last_success_instant
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let last_success = self.health.success_snapshot().instant;
         self.active_bridges
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -404,6 +418,24 @@ impl TorHandle {
 mod sdk14_tests {
     use super::*;
     use std::sync::Once;
+
+    #[tokio::test(start_paused = true)]
+    async fn unix_clock_jumps_do_not_change_success_age() {
+        use super::super::readiness::success_age;
+        let started = tokio::time::Instant::now();
+        let health = TorHealth::default();
+        tokio::time::advance(Duration::from_secs(10)).await;
+        health.record_success();
+        for (wall, elapsed) in [(u64::MAX, 1), (1, 2)] {
+            health.last_success.store(wall, Ordering::Relaxed);
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(health.last_success_secs(), wall);
+            assert_eq!(
+                success_age(started, health.success_snapshot().instant).as_secs(),
+                elapsed
+            );
+        }
+    }
 
     #[tokio::test]
     async fn new_leaves_active_bridges_empty_while_new_with_settings_seeds_them() {
