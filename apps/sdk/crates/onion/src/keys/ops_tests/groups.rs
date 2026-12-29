@@ -463,7 +463,8 @@ fn remove_and_reimport_clear_group_keystore_copies() {
 fn leftover_quarantine_does_not_hide_a_restored_identity() {
     let t = temp();
     new_plain(&t.config, &t.keystore, "svc", false).expect("new");
-    let mut configured = service(&t, "svc");
+    let saved = service(&t, "svc");
+    let mut configured = saved.clone();
     configured.enabled = true;
     identity::prepare_all(None, &t.keystore, &[configured.clone()]);
     let nick = store::nickname("svc").expect("nickname");
@@ -477,7 +478,7 @@ fn leftover_quarantine_does_not_hide_a_restored_identity() {
     assert!(quarantine.exists());
 
     Config::update_onion_services(&t.config, |services| {
-        services.push(configured.clone());
+        services.push(saved);
         Ok(true)
     })
     .expect("restore the service");
