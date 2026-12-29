@@ -268,9 +268,10 @@ impl Registry {
         self.insert(new.into_user(hash))
     }
 
-    /// Create an account in trust-on-first-use mode: no password is set,
-    /// the first non-empty one presented at login is adopted and persisted
-    /// as the real hash.
+    /// Create an account in trust-on-first-use mode: no password is set;
+    /// the non-empty password of the first claim to complete successfully
+    /// in the serialized transition (not simply the first to arrive) is
+    /// adopted and persisted as the real hash.
     pub fn add_init(&self, new: NewUser) -> Result<(), RegistryError> {
         validate_name(&new.name).map_err(|_| RegistryError::InvalidName)?;
         self.insert(new.into_user(INIT_SENTINEL.to_string()))

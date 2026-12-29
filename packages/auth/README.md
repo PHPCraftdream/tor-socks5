@@ -2,7 +2,7 @@
 
 SOCKS5 user accounts and password authentication for a proxy's SOCKS5 listener: Argon2id password hashing, an on-disk Ktav user registry, a runtime RFC 1929 verifier, and trust-on-first-use provisioning.
 
-Built for SOCKS5 servers that authenticate humans rather than scripts. Passwords get a per-user salt and PHC serialisation; repeated successful logins are answered from a process-local HMAC-SHA256 cache bound to the hash snapshot, so the second login skips the expensive Argon2id pass — and failures are never cached, so brute-force attackers get no equivalent speed-up. An account whose stored hash is the `init` sentinel adopts the first non-empty password presented at login and persists the real hash back to disk.
+Built for SOCKS5 servers that authenticate humans rather than scripts. Passwords get a per-user salt and PHC serialisation; repeated successful logins are answered from a process-local HMAC-SHA256 cache bound to the hash snapshot, so the second login skips the expensive Argon2id pass — and failures are never cached, so brute-force attackers get no equivalent speed-up. An account whose stored hash is the `init` sentinel adopts the non-empty password of the first claim to complete successfully in the serialized transition (not simply the first to arrive) and persists the real hash back to disk.
 
 ## Usage
 

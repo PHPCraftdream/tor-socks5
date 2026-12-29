@@ -209,6 +209,81 @@ fn admission_does_not_wait_for_a_publication_in_progress() {
 }
 
 #[test]
+fn current_thread_admission_yields_during_publication_contention() {
+    let alice_hash = compute_hash("alicepw").unwrap();
+    let bob_hash = compute_hash("bobpw").unwrap();
+    let cfg = UsersConfig {
+        users: vec![user("alice", &alice_hash)],
+    };
+    let state = Arc::new(AuthState::build(&cfg).unwrap());
+    assert!(state.verify("alice", "alicepw"));
+    let old_proof = state.verify_proof("alice", "alicepw").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let old_lease = rt.block_on(state.admit(&old_proof)).unwrap();
+
+    let replacement = UsersConfig {
+        users: vec![user("bob", &bob_hash)],
+    };
+    let publisher = state.clone();
+    let (locked, lock_ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let (draining, drain_ready) = mpsc::channel();
+    let (done, result) = mpsc::channel();
+    let fail_safe_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_safe_for_writer = fail_safe_released.clone();
+    let fail_safe = LIMIT;
+    std::thread::spawn(move || {
+        let index = Snapshot::build_index(&replacement);
+        let (retired_snapshot, retired_gate) = {
+            let mut users = publisher.users.write().unwrap();
+            let (_, retired_snapshot) = publisher.swap_snapshot(&mut users, replacement, index);
+            let retired_gate = std::mem::replace(&mut users.gate, Arc::new(AsyncRwLock::new(())));
+            locked.send(()).unwrap();
+            if resume.recv_timeout(fail_safe).is_err() {
+                fail_safe_for_writer.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            (retired_snapshot, retired_gate)
+        };
+        drop(retired_snapshot);
+        draining.send(()).unwrap();
+        drain(&retired_gate);
+        done.send(()).unwrap();
+    });
+    lock_ready.recv_timeout(LIMIT).unwrap();
+
+    rt.block_on(async {
+        let mut admission = std::pin::pin!(state.admit(&old_proof));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(admission.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        tokio::spawn(async move {
+            release.send(()).unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(admission.await.is_none());
+    });
+    assert!(!fail_safe_released.load(std::sync::atomic::Ordering::SeqCst));
+    drain_ready.recv_timeout(LIMIT).unwrap();
+    assert_eq!(state.cache_len(), 0, "removed account cache was pruned");
+
+    let fresh_proof = state.verify_proof("bob", "bobpw").unwrap();
+    let fresh_lease = rt.block_on(state.admit(&fresh_proof)).unwrap();
+    assert!(
+        result.try_recv().is_err(),
+        "old lease still holds the retired gate"
+    );
+    drop(fresh_lease);
+    drop(old_lease);
+    result.recv_timeout(LIMIT).unwrap();
+}
+
+#[test]
 fn task_cancellation_drops_held_lease() {
     let cfg = UsersConfig {
         users: vec![user("alice", &compute_hash("pw").unwrap())],
@@ -269,6 +344,88 @@ fn tofu_invalidates_other_account_proof_and_updates_policy() {
     );
     drop(lease);
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+fn serialized_tofu_loser_reuses_winners_generation(contender_password: &'static str) {
+    let path = path();
+    let cfg = UsersConfig {
+        users: vec![
+            user("alice", &compute_hash("alicepw").unwrap()),
+            user("bob", INIT_SENTINEL),
+        ],
+    };
+    cfg.save(&path).unwrap();
+    let state = Arc::new(AuthState::build_persistent(&cfg, path.clone()).unwrap());
+    let before_win = state.verify_proof("alice", "alicepw").unwrap();
+    let (entered, wait) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let first = std::sync::atomic::AtomicBool::new(true);
+    state.set_lock_hook(Box::new(move || {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            entered.send(()).unwrap();
+            resume.lock().unwrap().recv_timeout(LIMIT).unwrap();
+        }
+    }));
+    let save_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempts = save_attempts.clone();
+    state.set_save_hook(Box::new(move || {
+        attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }));
+
+    let loser_state = state.clone();
+    let (loser_done, loser_result) = mpsc::channel();
+    std::thread::spawn(move || {
+        loser_done
+            .send(loser_state.verify_proof("bob", contender_password))
+            .unwrap();
+    });
+    wait.recv_timeout(LIMIT).unwrap();
+
+    let winner = state.verify_proof("bob", "winner").unwrap();
+    let unrelated_after_win = state.verify_proof("alice", "alicepw").unwrap();
+    assert!(runtime().block_on(state.admit(&before_win)).is_none());
+    assert_eq!(save_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let persisted_winner_hash = UsersConfig::load(&path)
+        .unwrap()
+        .find("bob")
+        .unwrap()
+        .hash
+        .clone();
+    assert!(crate::compute_hash::verify_hash(&persisted_winner_hash, "winner").unwrap());
+
+    release.send(()).unwrap();
+    let loser = loser_result.recv_timeout(LIMIT).unwrap();
+    assert_eq!(save_attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    assert_eq!(loser.is_some(), contender_password == "winner");
+    assert!(
+        Arc::ptr_eq(&winner.generation, &unrelated_after_win.generation),
+        "unrelated proof captured after the winner remains admissible"
+    );
+    if let Some(loser) = loser {
+        assert!(Arc::ptr_eq(&winner.generation, &loser.generation));
+        assert!(runtime().block_on(state.admit(&loser)).is_some());
+    }
+    let rt = runtime();
+    assert!(rt.block_on(state.admit(&winner)).is_some());
+    assert!(rt.block_on(state.admit(&unrelated_after_win)).is_some());
+    let disk = UsersConfig::load(&path).unwrap();
+    assert_eq!(disk.users, state.users.read().unwrap().config.users);
+    assert_eq!(disk.find("bob").unwrap().hash, persisted_winner_hash);
+    assert_eq!(state.cache_len(), 2);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn serialized_tofu_loser_reuses_winners_generation_same_password() {
+    serialized_tofu_loser_reuses_winners_generation("winner");
+}
+
+#[test]
+fn serialized_tofu_loser_reuses_winners_generation_distinct_password() {
+    serialized_tofu_loser_reuses_winners_generation("loser");
 }
 
 #[test]
