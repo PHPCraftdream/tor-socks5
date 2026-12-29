@@ -48,6 +48,7 @@ enum Tool {
     BridgeList,
     BridgeAdd,
     BridgeRemove,
+    ConfigGet,
     ConfigSet,
     ConfigFileRead,
     ConfigFileWrite,
@@ -80,6 +81,7 @@ const TOOLS: &[Tool] = &[
     Tool::BridgeList,
     Tool::BridgeAdd,
     Tool::BridgeRemove,
+    Tool::ConfigGet,
     Tool::ConfigSet,
     Tool::ConfigFileRead,
     Tool::ConfigFileWrite,
@@ -114,6 +116,7 @@ impl Tool {
             Self::BridgeList => "bridge_list",
             Self::BridgeAdd => "bridge_add",
             Self::BridgeRemove => "bridge_remove",
+            Self::ConfigGet => "config_get",
             Self::ConfigSet => "config_set",
             Self::ConfigFileRead => "config_file_read",
             Self::ConfigFileWrite => "config_file_write",
@@ -147,6 +150,7 @@ impl Tool {
             Self::BridgeList => BridgeList,
             Self::BridgeAdd => BridgeAdd,
             Self::BridgeRemove => BridgeRemove,
+            Self::ConfigGet => ConfigGet,
             Self::ConfigSet => ConfigSet,
             Self::ConfigFileRead => ConfigFileRead,
             Self::ConfigFileWrite => ConfigFileWrite,
@@ -178,6 +182,7 @@ impl Tool {
             Self::BridgeList => "List configured bridge identifiers.",
             Self::BridgeAdd => "Add a bridge line.",
             Self::BridgeRemove => "Remove a configured bridge by its opaque id.",
+            Self::ConfigGet => "Every setting of the saved main config with its value, defaults and secrets included.",
             Self::ConfigSet => "Set any setting of the main config by its dotted name, such as conn_health.interval_secs. null restores the default.",
             Self::ConfigFileRead => "Read a config file as it is, secrets included: main, bridges or onion.",
             Self::ConfigFileWrite => "Replace a config file: main, bridges or onion. A text the server would not start with is refused.",
@@ -215,6 +220,7 @@ impl Tool {
             | Self::Status
             | Self::Config
             | Self::PoolList
+            | Self::ConfigGet
             | Self::ConfigApply => {
                 json!({})
             }
@@ -397,6 +403,7 @@ impl Tools {
                 | Tool::UserSetPool
                 | Tool::BridgeAdd
                 | Tool::BridgeRemove
+                | Tool::ConfigGet
                 | Tool::ConfigFileRead
                 | Tool::ConfigFileWrite
         ) && !identity.encrypted()

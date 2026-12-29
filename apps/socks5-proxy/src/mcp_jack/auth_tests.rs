@@ -183,6 +183,7 @@ async fn non_admin_is_denied_every_management_tool() {
         "bridge_add",
         "bridge_remove",
         "bridge_settings_set",
+        "config_get",
         "config_set",
         "config_file_read",
         "config_file_write",
@@ -340,7 +341,7 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
         ]
     };
 
-    let refusals: [(&str, Value, &str); 13] = [
+    let refusals: [(&str, Value, &str); 14] = [
         ("user_remove", json!({"name": "nobody"}), "User not found"),
         (
             "user_set_enabled",
@@ -383,6 +384,11 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
             "config_set",
             json!({"key": "no.such.key", "value": "trace"}),
             "Not changed: unknown setting or value, or the server would not start with it",
+        ),
+        (
+            "config_get",
+            json!({}),
+            "Transport must be encrypted for credential changes",
         ),
         (
             "config_file_read",
@@ -732,14 +738,14 @@ async fn accepted_destinations_share_replay_state_and_only_http_allows_omitted_p
 
 #[cfg(feature = "onion-service")]
 #[tokio::test]
-async fn an_onion_name_is_a_destination_only_on_loopback() {
+async fn an_onion_name_is_a_destination() {
     let (signed, signer) = signed_fixture(false);
     let onion = tor_socks5::onion::address::onion_address(&[7; 32]);
     let ping = json!({"jsonrpc":"2.0", "id":1, "method":"ping"});
     let cases = [
         ("127.0.0.1:8181", onion.clone(), StatusCode::OK),
         ("[::1]:8181", format!("{onion}:8080"), StatusCode::OK),
-        ("192.0.2.1:8181", onion.clone(), StatusCode::FORBIDDEN),
+        ("192.0.2.1:8181", onion.clone(), StatusCode::OK),
         (
             "127.0.0.1:8181",
             format!("www.{onion}"),
@@ -766,6 +772,37 @@ async fn an_onion_name_is_a_destination_only_on_loopback() {
         let mut req = request(ping.clone(), &signer, (nonce + 1) as u8);
         req.headers_mut()
             .insert(header::HOST, host.parse().unwrap());
+        let status = service.oneshot(req).await.unwrap().status();
+        assert_eq!(status, expected, "{local} {host}");
+    }
+}
+
+/// A DNS name or the address of a router leads to a listener of the network;
+/// on loopback such a name can only come from DNS rebinding.
+#[tokio::test]
+async fn any_name_is_a_destination_except_on_loopback() {
+    let (signed, signer) = signed_fixture(false);
+    let ping = json!({"jsonrpc":"2.0", "id":1, "method":"ping"});
+    for (nonce, (local, host, expected)) in [
+        ("10.0.0.5:8765", "203.0.113.7:8765", StatusCode::OK),
+        ("[2001:db8::5]:8765", "example.org:8765", StatusCode::OK),
+        ("127.0.0.1:8765", "example.org:8765", StatusCode::FORBIDDEN),
+        ("[::1]:8765", "203.0.113.7:8765", StatusCode::FORBIDDEN),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let service = routed(signed.clone(), local.parse().unwrap());
+        let mut req = request(ping.clone(), &signer, (nonce + 1) as u8);
+        req.headers_mut()
+            .insert(header::HOST, host.parse().unwrap());
+        let mut from_page = req.clone();
+        from_page.headers_mut().insert(
+            header::ORIGIN,
+            header::HeaderValue::from_static("http://example.org"),
+        );
+        let refused = service.clone().oneshot(from_page).await.unwrap().status();
+        assert_eq!(refused, StatusCode::FORBIDDEN, "{local} {host} with Origin");
         let status = service.oneshot(req).await.unwrap().status();
         assert_eq!(status, expected, "{local} {host}");
     }

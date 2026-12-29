@@ -9,13 +9,17 @@ use super::*;
 /// Registers `public_key` (unpadded base64url) and prints what its client
 /// needs, as JSON with the members netivri answers. Nothing in it is secret.
 pub(crate) fn import(
-    cfg: &Config,
+    mut cfg: Config,
     name: &str,
     public_key: &str,
     admin: bool,
     url: Option<&str>,
+    enable: Option<Enable>,
 ) -> Result<()> {
-    let answer = register_public(cfg, name, public_key, admin, url)?;
+    let answer = match enable {
+        None => register_public(&cfg, name, public_key, admin, url)?,
+        Some(enable) => enable.register(&mut cfg, name, public_key, admin, url)?,
+    };
     writeln!(io::stdout().lock(), "{answer}")?;
     Ok(())
 }

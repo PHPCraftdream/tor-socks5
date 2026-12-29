@@ -1,6 +1,7 @@
 use super::*;
 use mcp_jack::server::state::StateStore;
 use mcp_jack::signing::invite_id;
+use serde_json::Value;
 
 const TS: i64 = 1_800_000_000;
 
@@ -130,6 +131,68 @@ fn restart_requires_clean_epoch_and_existing_files() -> Result<()> {
     assert!(layer(&cfg).is_err());
     assert!(init(&cfg).is_err());
     assert!(!dir.join(NONCES).try_exists()?);
+    Ok(())
+}
+
+/// A dead owner leaves its marker: the store never closed.
+fn crash(cfg: &Config) -> Result<PathBuf> {
+    let store = cfg.mcp_jack_dir().join(NONCES);
+    let owner = SharedDurableNonceStore::open(&store, &options(cfg), Box::new(|| TS))
+        .map_err(|e| anyhow!("{e:?}"))?;
+    drop(owner);
+    let marker = cfg.mcp_jack_dir().join(format!("{NONCES}.owner"));
+    check_file(&marker)?;
+    Ok(marker)
+}
+
+#[test]
+fn a_start_after_a_crash_waits_until_old_calls_have_expired() -> Result<()> {
+    use super::recover::recover_with_clock;
+    use std::time::Duration;
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let store = cfg.mcp_jack_dir().join(NONCES);
+    let recover_at = |at| recover_with_clock(&cfg, at, || TS);
+    let window = Duration::from_secs(2 * DEFAULT_WINDOW_SECONDS as u64 + 1);
+
+    // A clean stop needs nothing.
+    assert_eq!(recover_at(SystemTime::now())?, Duration::ZERO);
+
+    let marker = crash(&cfg)?;
+    assert!(layer_with_clock(&cfg, || TS).is_err());
+    let admitted = fs::metadata(&store)?.modified()?;
+    let second = Duration::from_secs(1);
+    assert_eq!(recover_at(admitted + second)?, window - second);
+    assert!(!marker.exists());
+    drop(layer_with_clock(&cfg, || TS)?);
+
+    // Long after the crash there is nothing to wait for; a clock that went
+    // back waits in full.
+    crash(&cfg)?;
+    let admitted = fs::metadata(&store)?.modified()?;
+    assert_eq!(recover_at(admitted + window)?, Duration::ZERO);
+    crash(&cfg)?;
+    assert_eq!(recover_at(UNIX_EPOCH)?, window);
+
+    // Interrupted between putting the old history away and making a new one.
+    crash(&cfg)?;
+    fs::rename(&store, cfg.mcp_jack_dir().join("nonces.bin.crashed"))?;
+    recover_at(SystemTime::now())?;
+    drop(layer_with_clock(&cfg, || TS)?);
+
+    // A lost history without a crash is still an error.
+    fs::remove_file(&store)?;
+    assert_eq!(recover_at(SystemTime::now())?, Duration::ZERO);
+    assert!(layer_with_clock(&cfg, || TS).is_err());
+
+    // A live owner is never taken for a dead one.
+    let other = config(&root.path().join("live"));
+    init_with_clock(&other, || TS)?;
+    let live = layer_with_clock(&other, || TS)?;
+    assert!(recover_with_clock(&other, SystemTime::now(), || TS).is_err());
+    drop(live);
     Ok(())
 }
 
@@ -370,6 +433,105 @@ fn import_registers_a_key_made_elsewhere() -> Result<()> {
         );
     }
     assert_eq!(state()?.keys.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn the_address_of_the_client_tells_where_to_listen() -> Result<()> {
+    use super::enable::listen_for;
+
+    for (url, listen) in [
+        ("http://127.0.0.1:9000/mcp-jack", Some("127.0.0.1:9000")),
+        ("http://localhost:9000/mcp-jack", Some("127.0.0.1:9000")),
+        ("http://203.0.113.7:9000/mcp-jack", Some("0.0.0.0:9000")),
+        ("http://example.org/mcp-jack", Some("0.0.0.0:80")),
+        ("http://[2001:db8::1]:9000/mcp-jack", Some("[::]:9000")),
+        ("http://[::1]/mcp-jack", Some("[::1]:80")),
+        ("http://abcdef.onion/mcp-jack", None),
+        ("https://example.org/mcp-jack", None),
+    ] {
+        let expected = listen.map(|listen| listen.parse().unwrap());
+        assert_eq!(listen_for(url)?, expected, "{url}");
+    }
+    for url in [
+        "example.org:9000",
+        "http://:9000/",
+        "http://a:0/",
+        "http://a@b/",
+    ] {
+        assert!(listen_for(url).is_err(), "{url}");
+    }
+    Ok(())
+}
+
+fn enable(config_path: &Path) -> Enable {
+    Enable {
+        config_path: config_path.to_owned(),
+        #[cfg(feature = "onion-service")]
+        onion: false,
+    }
+}
+
+fn new_public_key() -> Result<String> {
+    let key = IssuedClientKey::generate().map_err(|e| anyhow!("{e}"))?;
+    Ok(encode_b64url(&key.public_key()))
+}
+
+#[test]
+fn one_command_prepares_and_enables_the_management() -> Result<()> {
+    let root = test_root()?;
+    let path = root.path().join("tor-socks5.ktav");
+    fs::write(&path, "## mine\nlisten: 127.0.0.1:1080\n")?;
+    let url = "http://203.0.113.7:9000/mcp-jack";
+    let register = |key: &str, name: &str, url: &str| {
+        enable(&path).register(&mut Config::from_file(&path)?, name, key, true, Some(url))
+    };
+
+    let before = fs::read(&path)?;
+    assert!(register("AAAA", "phone", url).is_err());
+    assert_eq!(fs::read(&path)?, before, "a refused key changes no setting");
+
+    let answer = register(&new_public_key()?, "phone", url)?;
+    assert_eq!(answer["url"], url);
+    assert_eq!(answer["encryption"], "required");
+    let text = fs::read_to_string(&path)?;
+    assert!(text.contains("## mine"), "{text}");
+    let cfg = Config::from_file(&path)?;
+    assert!(cfg.mcp_jack.enabled && cfg.mcp_jack.encryption);
+    assert!(cfg.mcp_jack.allow_non_loopback);
+    assert_eq!(cfg.mcp_jack.listen, "0.0.0.0:9000".parse()?);
+    drop(layer(&cfg)?);
+
+    // The second key finds the management on and keeps its settings.
+    let other = "http://203.0.113.7:9443/mcp-jack";
+    assert_eq!(register(&new_public_key()?, "tablet", other)?["url"], other);
+    assert_eq!(fs::read_to_string(&path)?, text);
+    Ok(())
+}
+
+#[cfg(feature = "onion-service")]
+#[test]
+fn an_onion_service_can_lead_to_the_management() -> Result<()> {
+    let root = test_root()?;
+    let path = root.path().join("tor-socks5.ktav");
+    fs::write(&path, "listen: 127.0.0.1:1080\n")?;
+    let register = |name: &str| -> Result<Value> {
+        let mut enable = enable(&path);
+        enable.onion = true;
+        let key = new_public_key()?;
+        enable.register(&mut Config::from_file(&path)?, name, &key, true, None)
+    };
+    let url = register("phone")?["url"].clone();
+    let cfg = Config::from_file(&path)?;
+    assert!(cfg.mcp_jack.enabled && cfg.mcp_jack.listen.ip().is_loopback());
+    let service = &cfg.onion_services[0];
+    let address = service.address.as_deref().unwrap();
+    assert_eq!(url, format!("http://{address}{MCP_JACK_HTTP_PATH}"));
+    assert!(service.enabled);
+    assert_eq!(service.ports[0], "80=127.0.0.1:8765".parse().unwrap());
+
+    assert_eq!(register("tablet")?["url"], url, "the service is made once");
+    assert_eq!(Config::from_file(&path)?.onion_services.len(), 1);
     Ok(())
 }
 

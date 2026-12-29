@@ -1,6 +1,20 @@
 # Set up mcp-jack monitoring
 
-Start with a working proxy. mcp-jack is off by default. In `tor-socks5.ktav`, set:
+Start with a working proxy. mcp-jack is off by default.
+
+## One command
+
+For the Android app, or any client that makes its own key, no file has to be edited. The app shows this command with its key; run it from the config directory while the proxy is stopped, then start the proxy:
+
+```sh
+tor-socks5 mcp-jack import phone --admin --enable --onion --public-key "$public_key"
+```
+
+It creates the server key, turns the management on with encryption, makes an onion service that leads to it and prints the connection data for the client as JSON. No port is opened. For a direct connection give the address the client will use instead of `--onion`: `--url "http://<address>:<port>/mcp-jack"`. The proxy then listens on that port, on loopback only when the address is a loopback one. A management that is already on keeps its settings. The rest of this page is the same by hand.
+
+## By hand
+
+In `tor-socks5.ktav`, set:
 
 ```ktav
 mcp-jack.enabled: true
@@ -46,7 +60,7 @@ A client that makes its own key, like the Android app, keeps the private half to
 tor-socks5 --config tor-socks5.ktav mcp-jack import phone --admin --public-key "$public_key" --url "http://<address>/mcp-jack"
 ```
 
-`--admin` on `add` and `import` is optional; without it the identity is a non-admin reader. Point clients at the concrete configured `mcp-jack.listen` IP and port — for the loopback settings above that is `http://127.0.0.1:8765/mcp-jack` — never a wildcard or hostname alias: the listener checks `Host`, rejects `Origin` and accepts only signed `POST /mcp-jack` calls.
+`--admin` on `add` and `import` is optional; without it the identity is a non-admin reader. Point clients at the concrete configured `mcp-jack.listen` IP and port — for the loopback settings above that is `http://127.0.0.1:8765/mcp-jack`, never a wildcard: the listener rejects `Origin` and accepts only signed `POST /mcp-jack` calls, and on a loopback address it checks `Host` as well. A listener of the network, always encrypted, takes any host name, so a DNS name or a router may lead to it.
 
 If the admin key is lost, `tor-socks5 --config tor-socks5.ktav mcp-jack recover-admin <name> --out <file>` re-issues an admin credential, appending a fresh admin identity beside the existing ones. Use a new name and output path, then list identities and revoke the lost management key with the forwarded upstream commands:
 
@@ -113,6 +127,7 @@ User tools use the registry selected by `auth.users_file` at launch (the sibling
 
 | Tool | Effect |
 |---|---|
+| `config_get` | Every setting of the saved main config with its value, defaults and secrets included (encrypted connection required). Changes nothing |
 | `config_set` | Set any value of the main config (persisted) |
 | `config_file_read` | Read the file `main`, `bridges` or `onion` as it is, secrets included (encrypted connection required) |
 | `config_file_write` | Replace the file `main`, `bridges` or `onion` (encrypted connection required) |
@@ -169,4 +184,6 @@ The listener handles up to 32 concurrent connections. Tokio’s 15-second per-co
 
 ## Restart safely
 
-Keep one owner and stop cleanly. Never reset replay history, delete owner markers to force startup or rerun `init` over partial state. If the durable store refuses startup, stop the proxy and preserve the files. Use the Rust `tor-socks5 mcp-jack nonce-inspect` offline with a separate version-1 JSON config (`path`: absolute `nonces.bin` path, `deployment_id`: audience, `window`: 30), not a Go store tool. `nonce-reconcile-terminal` only marks an exact receipt against the current hash for no redelivery. Neither command clears dirty/unsafe state or authorizes restart. If serving cannot resume, provision a fresh deployment with new keys, pins and enrollment.
+After a crash or a power loss just start the proxy again. It starts at once; mcp-jack replaces the unfinished replay history and, when the crash was less than about a minute ago, stays closed until the calls admitted before it have expired, so none of them can run twice. The log says so.
+
+Keep one owner. Never delete files of the private directory or rerun `init` over partial state. If the durable store still refuses startup, stop the proxy and preserve the files. Use the Rust `tor-socks5 mcp-jack nonce-inspect` offline with a separate version-1 JSON config (`path`: absolute `nonces.bin` path, `deployment_id`: audience, `window`: 30), not a Go store tool. `nonce-reconcile-terminal` only marks an exact receipt against the current hash for no redelivery. Neither command clears dirty/unsafe state or authorizes restart. If serving cannot resume, provision a fresh deployment with new keys, pins and enrollment.

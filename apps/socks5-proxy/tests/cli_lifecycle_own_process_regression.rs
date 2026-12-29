@@ -89,6 +89,47 @@ fn fresh_stop_is_a_noop_success_and_creates_nothing() {
     assert_no_template(&case);
 }
 
+/// Stops the background instance even when the test fails.
+struct Started<'a>(&'a Case);
+
+impl Drop for Started<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.command(&["stop"]).output();
+    }
+}
+
+#[test]
+fn a_reader_of_the_start_output_does_not_wait_for_the_server() {
+    use std::io::Read;
+
+    let case = Case::new("start-pipe");
+    // Without Tor: the server only has to run.
+    std::fs::write(
+        case.cwd_default(),
+        "listen: 127.0.0.1:0\nupstream.enabled: true\nupstream.address: 127.0.0.1:9\n",
+    )
+    .unwrap();
+    let _started = Started(&case);
+    let mut child = case
+        .command(&["start"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = output.read_to_string(&mut text);
+        let _ = done.send(text);
+    });
+    let status = child.wait().unwrap();
+    let text = finished
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the server holds the output pipe of `start`");
+    assert!(status.success(), "{text}");
+    assert!(run(&mut case.command(&["status"])).status.success());
+}
+
 #[test]
 fn absent_status_shows_config_and_fails_creating_nothing() {
     let case = Case::new("absent-status");

@@ -7,8 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-29
+
+**Upgrading from 0.2.0:** onion services moved out of the main config into their own
+file. Stop the service and run `tor-socks5 config migrate --config <path>` once; the old
+file is kept as a backup. Rename `pre_socks5` and `post_socks5` to `pre_proxies` and
+`post_proxies` and write their values as lists. A config that needs either change is
+refused at start with a message that says so.
+
 ### Added
 
+- `mcp-jack import --enable` prepares the management and turns it on, so no config has to be edited. With `--onion` it also makes an onion service that leads to it: no address to enter and no open port. See docs/mcp-jack.md (One command).
+- `mcp-jack`: `config_get` lists every setting with its value, for clients that show the settings as a form.
+- `mcp-jack`: a listener of the network accepts any host name, so a DNS name or a router may lead to it. On loopback the check stays strict.
 - `mcp-jack`: an administrator key now gives full control. `config_set` takes any setting of the main config, `config_file_read` and `config_file_write` read and replace the main, bridges and onion files, and `onion_remove` works remotely. A change the server would not start with is refused before anything is written.
 - `mcp-jack import NAME --public-key KEY [--admin] [--url URL]` registers a key that its owner made, so the private half never leaves the client. It prints the connection data as JSON, as netivri does; the Android app reads it.
 - `mcp-jack add` and `recover-admin` take `--url`: they then write one credential file with the address, the server key and the client key, which the Android app (and any mcp-jack client) imports. netivri writes the same format.
@@ -108,8 +119,15 @@ one at a time; where a lossless edit does not exist, that part is replaced as a 
 - Android: one global pre proxy (SOCKS5 or HTTP CONNECT) through `pre_proxies` with a single member, for plain bridges. The engine makes no connection of its own to bridges in this mode: it skips the reachability probes, the rescue fetch, the warm-up and the background re-probe and circuit verifier, and the app's bridge probe and bridge check refuse to run. A pool of several endpoints, per-account pre routes (another endpoint or `none` next to a global one), pre with pluggable-transport bridges, no explicit bridge, or `bridges.auto_fetch: true` stop the start instead of going direct.
 - CI now checks the vendored Arti crates against their pristine crates.io archives (`.github/license/check_vendor_notices.py`, new `vendor-notices` job): archive checksums, that no copyright, license, holder or author line was removed or changed, that every modified or added file carries a change notice, and the blob ids of the delivered `LICENSE-MIT`/`LICENSE-APACHE`. Changes under `vendor/` and to `vendor/PROVENANCE.md` select that job.
 
+### Security
+
+- `curve25519-dalek` 5.1.1 (RUSTSEC-2026-0620). One copy of `resocks5-net` (0.6.1) instead of two: `ptrs-gesher` 0.10.1 uses it as well.
+
 ### Fixed
 
+- Windows: `tor-socks5 stop`, `restart` and `status` work every time; before, the running server understood only the first command after its start.
+- With `mcp-jack` on, the proxy starts again after a crash or a power loss. Before, it refused to start until its files were repaired by hand.
+- Windows: a program that reads the output of `tor-socks5 start` no longer waits until the server exits.
 - The watchdog counts only bridges in use as alive; a remembered bridge outside the working list no longer makes it reset channels.
 - DNS queries no longer name this program to the provider, and expired DNS history is overwritten in the database instead of staying in its free pages.
 - Android: `onFailed` is called before arti ends the process because the Tor network requires a newer version.

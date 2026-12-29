@@ -98,6 +98,7 @@ impl LaunchSpec {
             // this process.
             const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
             use std::os::windows::process::CommandExt;
+            keep_own_handles();
             let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
             cmd.creation_flags(if mark_replacement {
                 flags | CREATE_BREAKAWAY_FROM_JOB
@@ -133,6 +134,25 @@ impl LaunchSpec {
             args: without_launch_mode_flags(&self.args),
         };
         spec.spawn_detached(state_dir, true)
+    }
+}
+
+/// Windows hands every inheritable handle to a child. Without this the server
+/// would hold the caller's output pipe open, and whoever reads the output of
+/// `tor-socks5 start` would wait until the server exits.
+#[cfg(windows)]
+fn keep_own_handles() {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: both calls only read their arguments; a missing or closed
+        // handle makes SetHandleInformation return an error, which leaves
+        // nothing to undo.
+        unsafe {
+            SetHandleInformation(GetStdHandle(which), HANDLE_FLAG_INHERIT, 0);
+        }
     }
 }
 

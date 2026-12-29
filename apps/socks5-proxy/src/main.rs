@@ -106,13 +106,24 @@ fn main() -> Result<ExitCode> {
                     public_key,
                     admin,
                     url,
-                } => mcp_jack::credentials::import(
-                    &config,
-                    &name,
-                    &public_key,
-                    admin,
-                    url.as_deref(),
-                )?,
+                    enable,
+                    #[cfg(feature = "onion-service")]
+                    onion,
+                } => {
+                    let enable = enable.then(|| mcp_jack::credentials::Enable {
+                        config_path: config::Config::resolve_path(cli.config.as_deref()),
+                        #[cfg(feature = "onion-service")]
+                        onion,
+                    });
+                    mcp_jack::credentials::import(
+                        config,
+                        &name,
+                        &public_key,
+                        admin,
+                        url.as_deref(),
+                        enable,
+                    )?;
+                }
                 // recover-admin is always an admin credential.
                 cli::McpJackLocal::RecoverAdmin { name, out, url } => {
                     mcp_jack::credentials::add(&config, &name, &out, true, url.as_deref())?

@@ -242,6 +242,16 @@ pub(crate) enum McpJackLocal {
         /// Address the client will use (default: mcp-jack.listen).
         #[arg(long, value_name = "URL")]
         url: Option<String>,
+        /// Also prepare the management and turn it on if it is off, so no
+        /// file has to be edited: always encrypted, listening where --url
+        /// leads. Restart the proxy afterwards.
+        #[arg(long)]
+        enable: bool,
+        /// With --enable: reach the management through an onion service of
+        /// this proxy instead of --url. It is made here; no port is opened.
+        #[cfg(feature = "onion-service")]
+        #[arg(long, requires = "enable", conflicts_with = "url")]
+        onion: bool,
     },
     /// Re-issue the mcp-jack server's admin credential (offline), appending
     /// a fresh admin config and sibling `.seed` file without replacing the
@@ -268,6 +278,7 @@ info                              show the server's public connection info\n  \
 add <name> --out <file> [--admin] add a client config + .seed file (offline)\n  \
 recover-admin <name> --out <file> append a fresh admin config + .seed (offline)\n  \
 import <name> --public-key <key>  register a key made by its owner (offline; --admin, --url)\n  \
+import ... --enable [--onion]     also turn the management on, no config to edit\n  \
 add and recover-admin take --url <url>: one credential file for an app instead of the pair\n";
 
 #[derive(Subcommand)]

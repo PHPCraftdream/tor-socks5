@@ -36,6 +36,7 @@ pub(super) enum Action {
     BridgeList,
     BridgeAdd,
     BridgeRemove,
+    ConfigGet,
     ConfigSet,
     ConfigFileRead,
     ConfigFileWrite,
@@ -141,7 +142,8 @@ pub(super) fn run(
         Action::BridgeList | Action::BridgeAdd | Action::BridgeRemove => {
             bridges::run(path, action, args)
         }
-        Action::ConfigSet
+        Action::ConfigGet
+        | Action::ConfigSet
         | Action::ConfigFileRead
         | Action::ConfigFileWrite
         | Action::DnsOverridesSet
