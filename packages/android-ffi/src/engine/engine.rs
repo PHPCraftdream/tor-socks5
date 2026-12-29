@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::callback::JavaCallback;
+#[path = "shutdown/fatal.rs"]
+mod fatal;
 use anyhow::{Context, Result};
 use arti_wrapper::{BootstrapEvent, BootstrapEventCallback, TorTunnel};
 use auth::AuthState;
@@ -253,6 +255,9 @@ pub(crate) struct ConnectionPolicy {
 /// lives in the ENGINE slot's handle or in an in-flight nativeStop's parker,
 /// so it is never orphaned while a consumer could still need it.
 fn publish_final_status(generation: u64, status: EngineStatus) {
+    let mut current = crate::get_status()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if crate::current_engine_generation() != generation {
         info!(
             generation,
@@ -261,7 +266,21 @@ fn publish_final_status(generation: u64, status: EngineStatus) {
         );
         return;
     }
-    set_final_status(status);
+    if fatal::is_fatal_status(&current) {
+        return;
+    }
+    *current = status;
+}
+
+/// Status writes from nativeStop must not erase a fatal shutdown published for
+/// the current engine. A later nativeStart still resets the status to Starting.
+pub(crate) fn set_status_preserving_fatal(status: EngineStatus) {
+    let mut current = crate::get_status()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !fatal::is_fatal_status(&current) {
+        *current = status;
+    }
 }
 
 /// `engine_async`'s teardown side effects (clear CURRENT_TUNNEL + the
@@ -284,6 +303,45 @@ fn clear_shared_state(generation: u64, config_path: Option<&std::path::Path>) {
     }
     set_current_tunnel(None);
     crate::close_active_bridges(config_path, generation);
+}
+
+struct ReadinessContext<'a> {
+    generation: u64,
+    tunnel: &'a TorTunnel,
+    listen_addr: SocketAddr,
+    config_path: Option<&'a std::path::Path>,
+    bridges: &'a [BridgeLine],
+    reached_ready: &'a AtomicBool,
+    #[cfg(test)]
+    install_observer: Option<&'a dyn Fn()>,
+}
+
+fn publish_readiness(
+    notification_gate: &Mutex<()>,
+    readiness: ReadinessContext<'_>,
+    emit_ready: impl FnOnce(BootstrapEvent),
+) -> Option<watchdog::Registration> {
+    bootstrap::publish_ready(
+        notification_gate,
+        crate::get_status(),
+        || crate::current_engine_generation() == readiness.generation,
+        || {
+            crate::set_active_bridges(readiness.config_path, readiness.bridges);
+            set_current_tunnel(Some(readiness.tunnel.clone()));
+            #[cfg(test)]
+            if let Some(observer) = readiness.install_observer {
+                observer();
+            }
+            watchdog::register()
+        },
+        || readiness.reached_ready.store(true, Ordering::SeqCst),
+        EngineStatus::On(readiness.listen_addr),
+        |event| {
+            if matches!(event, BootstrapEvent::Ready) {
+                emit_ready(event);
+            }
+        },
+    )
 }
 
 /// Entry point for the dedicated engine thread.
@@ -332,12 +390,9 @@ pub(crate) fn engine_main(
         }
     };
 
-    // Tracks whether a `BootstrapEvent::Failed` was already relayed to Java
-    // from inside `engine_async` (`bootstrap_with_notify` emits it itself
-    // on a bootstrap-specific failure — see its doc comment). The catch-all
-    // below only emits `Failed` when this is still false, so a bootstrap
-    // failure doesn't fire `onFailed` twice with slightly different text.
-    let failed_already_emitted = Arc::new(AtomicBool::new(false));
+    // JavaCallback owns the per-run Failed latch; detached Failed delivery
+    // claims it too, preventing fatal/bootstrap/catch-all duplicate callbacks.
+    let failed_already_emitted = Arc::clone(&java_callback.failed);
     // Cloned out before `java_callback` moves into the async block below —
     // needed here, after `catch_unwind` returns, for the catch-all `emit`
     // calls. Both clones drop before `_attach` regardless (it is the first
@@ -471,12 +526,29 @@ async fn engine_async(
     // `nativeGetStatus() == "Starting:100"` while circuits were actively carrying live
     // traffic. Once On, no further Progress is real news for the user; the connection does
     // not depend on arti's internal directory-freshness bookkeeping fluctuating.
+    // The notification gate serializes progress and readiness from commit through Java emission.
+    let notification_gate = Arc::new(Mutex::new(()));
+    let ready_gate = Arc::clone(&notification_gate);
     let reached_ready = Arc::new(AtomicBool::new(false));
 
+    // Bootstrap progress commits through the same status mutex as terminal lifecycle states.
+    // Keep the generation check and monotonic Starting transition inside that critical section;
+    // callbacks admitted before a stop/readiness transition must not publish afterwards.
+    let status_generation = generation;
     let callback = bootstrap::event_sink(
+        Arc::clone(&notification_gate),
         Arc::clone(&reached_ready),
         Arc::clone(&failed_already_emitted),
-        set_final_status,
+        move |status| {
+            let EngineStatus::Starting(next) = status else {
+                return false;
+            };
+            bootstrap::commit_progress(
+                crate::get_status(),
+                || crate::current_engine_generation() == status_generation,
+                next,
+            )
+        },
         {
             let java = Arc::clone(&java_callback);
             move |event| java.emit(event)
@@ -486,12 +558,27 @@ async fn engine_async(
     // Weak: the handler outlives this run and must not keep the callback alive.
     let java = Arc::downgrade(&java_callback);
     let failed = Arc::clone(&failed_already_emitted);
+    let fatal_status = crate::get_status();
+    let fatal_slot = crate::get_engine();
     arti_wrapper::set_fatal_shutdown_handler(move || {
         let Some(java) = java.upgrade() else { return };
-        failed.store(true, Ordering::SeqCst);
-        let msg = "the Tor network no longer supports this version; update the app".to_owned();
-        set_final_status(EngineStatus::Error(msg.clone()));
-        java.emit_detached(BootstrapEvent::Failed(msg), generation);
+        let failed = Arc::clone(&failed);
+        let java_callback = Arc::clone(&java);
+        if let Err(error) = std::thread::Builder::new()
+            .name("torsocks5-callback".into())
+            .spawn(move || {
+                fatal::handle_fatal_shutdown(
+                    fatal_status,
+                    fatal_slot,
+                    &failed,
+                    generation,
+                    crate::current_engine_generation,
+                    move |event| java_callback.emit(event),
+                );
+            })
+        {
+            warn!(error = %error, "failed to spawn fatal callback thread");
+        }
     });
 
     // Full, pristine set of configured bridges -- captured before the probe below narrows
@@ -678,14 +765,23 @@ async fn engine_async(
 
     info!(listen_addr = %actual_addr, "SOCKS5 proxy is listening");
 
-    // Publish readiness after binding the listener.
-    crate::set_active_bridges(bridge_health.config_path.as_deref(), &settings.bridges);
-    // Registered before `On`, so `On` always has a health to report.
-    let watchdog_link = watchdog::register();
-    set_final_status(EngineStatus::On(actual_addr));
-    reached_ready.store(true, Ordering::SeqCst);
-    java_callback.emit_detached(BootstrapEvent::Ready, generation);
-    set_current_tunnel(Some(tunnel.clone()));
+    let Some(watchdog_link) = publish_readiness(
+        &ready_gate,
+        ReadinessContext {
+            generation,
+            tunnel: &tunnel,
+            listen_addr: actual_addr,
+            config_path: bridge_health.config_path.as_deref(),
+            bridges: &settings.bridges,
+            reached_ready: &reached_ready,
+            #[cfg(test)]
+            install_observer: None,
+        },
+        |event| java_callback.emit_detached(event, generation),
+    ) else {
+        clear_shared_state(generation, bridge_health.config_path.as_deref());
+        return Ok(());
+    };
 
     // A TorClient created with `create_unbootstrapped` is not in Arti's `running` state yet;
     // `TorTunnel::warm_bridge` consequently must run after bootstrap. Start it only after the

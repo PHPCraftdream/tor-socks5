@@ -100,8 +100,8 @@ fn repeated_events_coalesce() {
     assert!(monitor.network_changed(secs(1)));
     assert!(!monitor.network_changed(secs(1)));
     assert_eq!(monitor.next_action(secs(1)), Action::Reset);
-    // Inside the gap: delayed, not dropped.
-    assert!(!monitor.network_changed(secs(2)));
+    // Inside the gap: delayed, not dropped. It still invalidates an in-flight probe.
+    assert!(monitor.network_changed(secs(2)));
     assert_eq!(monitor.next_action(secs(2)), Action::Wait(secs(9)));
     assert!(!monitor.wake(secs(3)));
     assert_eq!(monitor.next_action(secs(11)), Action::Reset);

@@ -9,7 +9,8 @@
 //!   logins skip the expensive Argon2 step without giving brute-force
 //!   attackers any equivalent speed-up (failures are not cached).
 //! * An account whose stored hash is the `init` sentinel adopts the
-//!   first non-empty password presented at login (trust-on-first-use)
+//!   non-empty password of the first claim to complete successfully in
+//!   the serialized transition (not simply the first to arrive; trust-on-first-use)
 //!   and the real hash is written back to disk.
 #![warn(missing_docs)]
 

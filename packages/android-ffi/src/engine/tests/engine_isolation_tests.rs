@@ -82,6 +82,178 @@ fn touch(path: &std::path::Path) {
         .expect("write marker");
 }
 
+#[test]
+fn readiness_publishes_tunnel_health_and_ready_then_teardown_clears_it() {
+    use arti_wrapper::{Settings, TorTunnel};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _serial = super::lifecycle_tests::GENERATION_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _callback_serial = crate::callback::lock_callback_test_serial();
+    let _store_serial = super::bridges::lock_store_test_serial();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config_path = dir.path().join("readiness.ktav");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("offline tunnel runtime");
+    let tunnel = runtime.block_on(async {
+        TorTunnel::create_unbootstrapped_with(Settings {
+            state_dir: Some(dir.path().join("state")),
+            ..Default::default()
+        })
+        .expect("offline tunnel fixture construction")
+    });
+    let generation = crate::current_engine_generation();
+    super::set_current_tunnel(None);
+    super::set_final_status(super::EngineStatus::Starting(0));
+    let notification_gate = std::sync::Mutex::new(());
+    let reached_ready = AtomicBool::new(false);
+    let ready_count = AtomicBool::new(false);
+    let installation_observed = AtomicBool::new(false);
+    let address = "127.0.0.1:9050".parse().unwrap();
+    let local_slot = std::sync::Mutex::new(crate::callback::running_handle(true));
+
+    let watchdog_link = super::publish_readiness(
+        &notification_gate,
+        super::ReadinessContext {
+            generation,
+            tunnel: &tunnel,
+            listen_addr: address,
+            config_path: Some(&config_path),
+            bridges: &[],
+            reached_ready: &reached_ready,
+            install_observer: Some(&|| {
+                assert!(
+                    matches!(
+                        crate::get_status().try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ),
+                    "global status must stay locked during tunnel installation"
+                );
+                assert!(
+                    super::get_current_tunnel().is_some(),
+                    "the installed real tunnel must be present during installation"
+                );
+                installation_observed.store(true, Ordering::SeqCst);
+            }),
+        },
+        |event| {
+            assert!(matches!(event, arti_wrapper::BootstrapEvent::Ready));
+            assert_eq!(
+                *crate::get_status()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()),
+                super::EngineStatus::On(address),
+                "On must be committed before Ready is emitted"
+            );
+            assert!(
+                super::get_current_tunnel().is_some(),
+                "tunnel must be available at first On/Ready"
+            );
+            assert_eq!(super::watchdog::health(), Some("ok"));
+            assert_eq!(
+                crate::health_for_status(
+                    &super::EngineStatus::On(address),
+                    super::watchdog::health,
+                ),
+                Some("ok"),
+                "JNI health mapping must use the registered watchdog health"
+            );
+            assert!(
+                crate::callback::dispatch_detached_ready_event_for_test(
+                    crate::get_status(),
+                    &local_slot,
+                    arti_wrapper::BootstrapEvent::Ready,
+                    generation,
+                    crate::current_engine_generation,
+                    |dispatched_event| {
+                        assert!(matches!(
+                            dispatched_event,
+                            arti_wrapper::BootstrapEvent::Ready
+                        ));
+                        assert!(
+                            super::get_current_tunnel().is_some(),
+                            "dispatched Ready must observe the published tunnel"
+                        );
+                        assert_eq!(super::watchdog::health(), Some("ok"));
+                        assert_eq!(
+                            crate::health_for_status(
+                                &super::EngineStatus::On(address),
+                                super::watchdog::health,
+                            ),
+                            Some("ok"),
+                            "dispatched Ready must observe registered watchdog health"
+                        );
+                    },
+                ),
+                "real Ready dispatch must deliver while status is On and slot is Running"
+            );
+            ready_count.store(true, Ordering::SeqCst);
+        },
+    );
+    assert!(watchdog_link.is_some());
+    assert!(
+        installation_observed.load(Ordering::SeqCst),
+        "tunnel installation observation must run"
+    );
+    assert!(reached_ready.load(Ordering::SeqCst));
+    assert!(
+        ready_count.load(Ordering::SeqCst),
+        "Ready must be scheduled immediately"
+    );
+
+    super::set_final_status(super::EngineStatus::Stopping);
+    drop(watchdog_link);
+    let stopped_handle = {
+        let mut slot = local_slot.lock().unwrap_or_else(|p| p.into_inner());
+        match crate::jni_engine::begin_engine_stop(&mut slot) {
+            crate::jni_engine::StopHandoff::Checkout(handle) => handle,
+            other => panic!("local running handle checkout expected, got {other:?}"),
+        }
+    };
+    stopped_handle
+        .stop_tx
+        .send(true)
+        .expect("local engine stop signal");
+    stopped_handle
+        .thread
+        .join()
+        .expect("join local engine handle");
+    *local_slot.lock().unwrap_or_else(|p| p.into_inner()) = crate::EngineSlot::Idle;
+    super::clear_shared_state(generation, Some(&config_path));
+    assert!(super::get_current_tunnel().is_none());
+
+    let rejected = super::publish_readiness(
+        &notification_gate,
+        super::ReadinessContext {
+            generation,
+            tunnel: &tunnel,
+            listen_addr: address,
+            config_path: Some(&config_path),
+            bridges: &[],
+            reached_ready: &reached_ready,
+            install_observer: None,
+        },
+        |_| panic!("stopped engine must not emit Ready"),
+    );
+    assert!(
+        rejected.is_none(),
+        "stop must reject the readiness transition"
+    );
+    assert!(super::get_current_tunnel().is_none());
+    assert_eq!(
+        *crate::get_status()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()),
+        super::EngineStatus::Stopping
+    );
+    super::clear_shared_state(generation, Some(&config_path));
+    super::set_final_status(super::EngineStatus::Off);
+    drop(runtime);
+}
+
 /// Single poll of the accept: `true` only while no connection is
 /// queued — i.e. nothing reached this trap directly.
 async fn nothing_connected(listener: &tokio::net::TcpListener) -> bool {

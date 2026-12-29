@@ -16,8 +16,8 @@
 //!
 //! * **TOFU via the `init` sentinel.** A user whose stored hash is the
 //!   literal string [`INIT_SENTINEL`] (`"init"`) has not chosen a
-//!   password yet. The first non-empty password presented for that
-//!   account at login is accepted, hashed with Argon2id, and persisted
+//!   password yet. The claim that completes successfully in the
+//!   serialized transition is accepted, hashed with Argon2id, and persisted
 //!   to the user registry on disk — and only then is the login
 //!   accepted and the credential cached. If the write-back fails, the
 //!   login is refused, nothing is cached, and the account stays in
@@ -32,10 +32,10 @@
 //!   on-disk registry is re-read **under** that lock and the save
 //!   publishes before it is released, so a concurrent CLI edit is
 //!   serialised behind (or ahead of) the transition+save pair instead
-//!   of being clobbered by a stale snapshot. The first connection to
-//!   arrive wins; any concurrent
-//!   connection offering a different password is then checked against
-//!   the freshly set hash and rejected.
+//!   of being clobbered by a stale snapshot. The first claim that
+//!   completes successfully in the serialized transition wins; any
+//!   concurrent connection offering a different password is then checked
+//!   against the freshly set hash and rejected.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -56,8 +56,8 @@ use crate::registry::UsersConfig;
 type HmacSha256 = Hmac<Sha256>;
 
 /// Stored-hash sentinel marking an account that has no password yet.
-/// The first non-empty password seen at login is adopted (see the
-/// module docs).
+/// The first claim that succeeds in the serialized transition is adopted.
+/// See the module docs.
 pub const INIT_SENTINEL: &str = "init";
 
 /// Shared publication validator installed on a managed [`AuthState`]. Every
@@ -135,7 +135,7 @@ impl CredentialProof {
 }
 
 /// Политика снимка; удерживайте lease до завершения подключения.
-#[must_use = "a reload waits for the leases of the snapshot it replaces"]
+#[must_use = "a reload waits for leases admitted since the last reload"]
 pub struct AdmissionLease {
     _guard: OwnedRwLockReadGuard<()>,
     name: String,
@@ -171,9 +171,9 @@ impl AdmissionLease {
 struct Snapshot {
     config: UsersConfig,
     generation: Arc<()>,
-    /// Read-held by every dial admitted since the last reload. Only a gate
-    /// that a reload has already replaced is ever write-locked, so admission
-    /// never waits.
+    /// Read-held by every dial admitted since the last reload. Publishers
+    /// replace this gate only on reload; admission yields while the
+    /// snapshot lock is contended.
     gate: Arc<AsyncRwLock<()>>,
     /// `name -> position of the FIRST user with that name` in
     /// `config.users`, built once per snapshot so `find` is O(1).
@@ -183,10 +183,24 @@ struct Snapshot {
 }
 impl Snapshot {
     fn new(config: UsersConfig, generation: Arc<()>, gate: Arc<AsyncRwLock<()>>) -> Self {
+        let index = Self::build_index(&config);
+        Self::with_index(config, generation, gate, index)
+    }
+
+    fn build_index(config: &UsersConfig) -> HashMap<String, usize> {
         let mut index = HashMap::with_capacity(config.users.len());
         for (pos, user) in config.users.iter().enumerate() {
             index.entry(user.name.clone()).or_insert(pos);
         }
+        index
+    }
+
+    fn with_index(
+        config: UsersConfig,
+        generation: Arc<()>,
+        gate: Arc<AsyncRwLock<()>>,
+        index: HashMap<String, usize>,
+    ) -> Self {
         Self {
             config,
             generation,
@@ -508,8 +522,8 @@ impl AuthState {
     /// Перечитывает диск только в блокирующем потоке:
     /// PathLock → publication → users. Ошибка не меняет снимок.
     /// Отсутствующий путь — ошибка; отсутствующий файл означает пустой реестр.
-    /// Новый снимок виден сразу; возврат — после подключений, допущенных с
-    /// прошлого перечитывания.
+    /// Новый снимок виден сразу; возврат — после завершения dial,
+    /// допущенных с прошлого перечитывания (включая TOFU-публикации).
     pub fn reload(&self) -> Result<()> {
         let path = self
             .users_path
@@ -577,24 +591,52 @@ impl AuthState {
         drain(&retired);
     }
 
+    /// Reuse the live generation for an already-published TOFU result;
+    /// otherwise validate and publish it.
+    fn publish_validated_if_changed(&self, config: UsersConfig) -> Result<Arc<()>> {
+        let generation = {
+            let users = self.users.read().expect("auth users lock poisoned");
+            (users.config.users == config.users).then(|| users.generation.clone())
+        };
+        match generation {
+            Some(generation) => Ok(generation),
+            None => self.publish_validated(config),
+        }
+    }
+
     /// Publish and keep the gate: dials already admitted stay counted until
     /// the next reload.
     fn publish(&self, config: UsersConfig) -> Arc<()> {
-        let mut users = self.users.write().expect("auth users lock poisoned");
-        self.swap_snapshot(&mut users, config)
+        let index = Snapshot::build_index(&config);
+        let (generation, retired) = {
+            let mut users = self.users.write().expect("auth users lock poisoned");
+            self.swap_snapshot(&mut users, config, index)
+        };
+        drop(retired);
+        generation
     }
 
     /// Publish and hand back the gate of the dials admitted so far.
     fn publish_and_retire(&self, config: UsersConfig) -> (Arc<()>, Arc<AsyncRwLock<()>>) {
-        let mut users = self.users.write().expect("auth users lock poisoned");
-        let generation = self.swap_snapshot(&mut users, config);
-        let retired = std::mem::replace(&mut users.gate, Arc::new(AsyncRwLock::new(())));
-        (generation, retired)
+        let index = Snapshot::build_index(&config);
+        let (generation, retired_snapshot, retired_gate) = {
+            let mut users = self.users.write().expect("auth users lock poisoned");
+            let (generation, retired_snapshot) = self.swap_snapshot(&mut users, config, index);
+            let retired_gate = std::mem::replace(&mut users.gate, Arc::new(AsyncRwLock::new(())));
+            (generation, retired_snapshot, retired_gate)
+        };
+        drop(retired_snapshot);
+        (generation, retired_gate)
     }
 
-    fn swap_snapshot(&self, users: &mut Snapshot, config: UsersConfig) -> Arc<()> {
+    fn swap_snapshot(
+        &self,
+        users: &mut Snapshot,
+        config: UsersConfig,
+        index: HashMap<String, usize>,
+    ) -> (Arc<()>, Snapshot) {
         let generation = Arc::new(());
-        let snapshot = Snapshot::new(config, generation.clone(), users.gate.clone());
+        let snapshot = Snapshot::with_index(config, generation.clone(), users.gate.clone(), index);
         // Under the write guard that swaps the snapshot: drop cache
         // entries whose account is removed, disabled, or
         // hash-rotated; unchanged entries stay warm.
@@ -603,17 +645,26 @@ impl AuthState {
                 .find(name)
                 .is_some_and(|u| u.is_enabled && u.hash == entry.hash_snapshot)
         });
-        *users = snapshot;
-        generation
+        let retired = std::mem::replace(users, snapshot);
+        (generation, retired)
     }
 
     /// Проверяет proof и выдаёт lease, удерживаемый до завершения dial.
-    /// Допуск никогда не ждёт: ни подключений, ни публикации.
-    /// После публикации старый proof не допускается; перечитывание
-    /// возвращается после сброса выданных lease.
+    /// Snapshot contention yields to the async runtime. Stale proofs and
+    /// proofs from another authenticator are rejected; reload waits for
+    /// leases admitted since the prior reload (including TOFU publishes).
     /// Уже завершённые подключения публикация не отзывает.
     pub async fn admit(&self, proof: &CredentialProof) -> Option<AdmissionLease> {
-        let snapshot = self.users.read().expect("auth users lock poisoned");
+        let snapshot = loop {
+            match self.users.try_read() {
+                Ok(snapshot) => break snapshot,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    panic!("auth users lock poisoned")
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            tokio::task::yield_now().await;
+        };
         if !Arc::ptr_eq(&proof.issuer, &self.issuer)
             || !Arc::ptr_eq(&proof.generation, &snapshot.generation)
         {
@@ -754,7 +805,7 @@ impl AuthState {
             }
             Some(user) if user.hash != INIT_SENTINEL => {
                 let hash = user.hash.clone();
-                let Ok(generation) = self.publish_validated(current) else {
+                let Ok(generation) = self.publish_validated_if_changed(current) else {
                     return Ok(None);
                 };
                 drop(publication);

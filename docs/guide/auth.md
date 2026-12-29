@@ -302,14 +302,15 @@ security.client_access.allowed_clients: 127.*, ::1
 `dns_server.client_access.allowed_clients: loopback`.
 
 Подтверждение CLI не содержит пароль или хеш и связано с успешно завершённым
-handshake, идентичностью `AuthState` и опубликованным снимком. Допуск никогда не
-ждёт: новый снимок действует сразу после публикации, новое устаревшее или чужое
-подтверждение отклоняется. Уже допущенный dial держит lease и завершается по
-старой политике; перечитывание реестра возвращается после сброса таких lease, не
-задерживая новые входы. Lease освобождается до ответа `Established` и relay. Уже
-установленные туннели не отзываются. При отмене lease допуска освобождается;
-блокирующая проверка или TOFU могут завершиться и сохранить данные после отмены
-сокета.
+handshake, идентичностью `AuthState` и опубликованным снимком. Чужое proof
+отклоняется. При допуске задача уступает async runtime, если публикация кратко
+удерживает snapshot lock; она не блокирует runtime на std `RwLock`. После
+публикации устаревшее proof не допускается. Уже допущенный dial держит lease и
+завершается по старой политике; перечитывание реестра возвращается после сброса
+lease, допущенных с прошлого перечитывания (включая TOFU-публикации), не задерживая
+новые входы. Lease освобождается до ответа `Established` и relay. Уже установленные
+туннели не отзываются. При отмене lease допуска освобождается; блокирующая проверка
+или TOFU могут завершиться и сохранить данные после отмены сокета.
 
 While the proxy is running, the authenticated registry polls the users file roughly every
 three seconds under normal conditions and keeps the last valid snapshot on a failed read.
@@ -332,13 +333,13 @@ bind requires at least one user unless `auth.allow_anonymous_non_loopback: true`
 ## Trust on first use (`--init`)
 
 An account whose stored `hash` is the literal `init` has **not chosen a password yet**. The
-**first non-empty password** presented for that account at login is adopted, hashed with
-Argon2id, and **written back to disk** as the real hash — and the login is accepted only once
-that write-back is **confirmed** (fsync + atomic rename). If persisting fails, the login is
+non-empty password from the first successful serialized claim is hashed with Argon2id,
+and **written back to disk** as the real hash — and the login is accepted only once that
+write-back is **confirmed** (fsync + atomic rename). If persisting fails, the login is
 refused, nothing is cached, and the account remains in `init`, so a later client (possibly with
-a different password) can still claim it. The first connection to arrive wins; a concurrent
-connection offering a different password is then checked against the freshly set hash (and
-rejected if it differs).
+a different password) can still claim it. Arrival order is not decisive. A concurrent connection
+offering a different password is then checked against the freshly set hash (and rejected if it
+differs).
 
 ### Cross-process serialisation of the registry
 
