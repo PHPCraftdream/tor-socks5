@@ -35,7 +35,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use super::ipc;
-use super::ownership::{owner_is_live, OwnerSession};
+use super::ownership::{owner_is_live, OwnerSession, TRANSITION_FILE};
 use super::spawn::LaunchSpec;
 use super::state_dir;
 use super::state_file;
@@ -440,6 +440,12 @@ pub(crate) fn status(config_override: Option<&Path>) -> Result<StatusReport> {
 
 // -------------------------------------------------------------------- stop
 
+/// Nobody ever started or owned this config: there is nothing to wait for,
+/// and `stop` must not create files. A start takes its intent first.
+fn never_used(dir: &Path) -> Result<bool> {
+    Ok(!dir.join(TRANSITION_FILE).try_exists()? && !dir.join(state_dir::LOCK_FILE).try_exists()?)
+}
+
 /// Stop is idempotent when the state location or owner is absent. Otherwise,
 /// transition intent is acquired before the live-owner check to avoid hiding
 /// a concurrent start. Returns true only after a live owner stopped.
@@ -455,6 +461,9 @@ pub(crate) async fn stop(config_override: Option<&Path>) -> Result<bool> {
         }
     }
     state_dir::validate_private_dir(&dir)?;
+    if never_used(&dir)? {
+        return Ok(false);
+    }
     // The owner is only looked at under the transition intent, so a start or
     // restart in progress is waited out.
     let Some((_intent, owner_pid)) = lock_live_owner_with(&dir, &canonical).await? else {
@@ -667,6 +676,9 @@ pub(crate) async fn restart(
         }
     }
     state_dir::validate_private_dir(&dir)?;
+    if never_used(&dir)? {
+        return Ok(false);
+    }
     let Some((_intent, old_pid)) = lock_live_owner_with(&dir, &canonical).await? else {
         return Ok(false);
     };

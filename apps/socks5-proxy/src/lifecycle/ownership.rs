@@ -56,7 +56,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// How long a new owner waits out a lock held only by a probe.
-const PROBE_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
+const PROBE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(crate) struct OwnerSession {
@@ -257,7 +257,11 @@ pub(crate) fn owner_is_live(dir: &Path) -> anyhow::Result<bool> {
         Err(err) => return Err(err).with_context(|| format!("opening {}", lock_path.display())),
     };
     match ::tor_socks5::persist::file_lock::try_lock(&file) {
-        Ok(()) => Ok(false),
+        Ok(()) => {
+            // Released now: closing alone may free it later on Windows.
+            ::tor_socks5::persist::file_lock::unlock(&file).context("releasing owner probe")?;
+            Ok(false)
+        }
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(err) => Err(err).context("checking owner lock"),
     }

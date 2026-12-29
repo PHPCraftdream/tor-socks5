@@ -448,10 +448,11 @@ async fn cli_restart_waits_for_a_transition_before_reporting_absence() {
         "a transition in progress is waited out"
     );
     drop(intent);
-    tokio::time::timeout(Duration::from_secs(10), cli)
+    let error = tokio::time::timeout(Duration::from_secs(10), cli)
         .await
         .expect("restart timed out")
-        .expect("restart");
+        .expect_err("no owner to restart");
+    assert!(error.to_string().contains("no running"), "{error}");
 }
 
 #[test]
@@ -466,10 +467,16 @@ fn a_momentary_probe_does_not_refuse_a_new_owner() {
         .open(dir.join(super::super::state_dir::LOCK_FILE))
         .expect("owner.lock");
     ::tor_socks5::persist::file_lock::try_lock(&probe).expect("probe lock");
+    let started = std::time::Instant::now();
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(100));
-        drop(probe);
+        ::tor_socks5::persist::file_lock::unlock(&probe).expect("probe unlock");
+        started.elapsed()
     });
-    OwnerSession::acquire(Some(config.override_path())).expect("the probe lets go");
-    release.join().expect("probe thread");
+    let owner = OwnerSession::acquire(Some(config.override_path()));
+    let waited = started.elapsed();
+    let released = release.join().expect("probe thread");
+    if let Err(error) = owner {
+        panic!("probe released after {released:?}, owner gave up after {waited:?}: {error:#}");
+    }
 }
