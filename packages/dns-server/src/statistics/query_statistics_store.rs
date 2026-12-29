@@ -312,12 +312,12 @@ impl Store {
             let rows = match after {
                 None => first
                     .query_map([], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                        Ok((row.get::<_, i64>(0)?, row.get_ref(1)?.as_bytes()?.to_vec()))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?,
                 Some(cursor) => next
                     .query_map([cursor], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                        Ok((row.get::<_, i64>(0)?, row.get_ref(1)?.as_bytes()?.to_vec()))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?,
             };
@@ -328,9 +328,14 @@ impl Store {
                 after = Some(id);
                 // Noncanonical restored spelling is rejected, never merged in
                 // a way that could inflate qualification or shift its timestamp.
-                let valid = Name::from_ascii(&domain)
+                let valid = std::str::from_utf8(&domain)
                     .ok()
-                    .is_some_and(|name| normalized_name(&name) == domain);
+                    .and_then(|domain| {
+                        Name::from_ascii(domain)
+                            .ok()
+                            .map(|name| normalized_name(&name) == domain)
+                    })
+                    .unwrap_or(false);
                 if !valid {
                     tx.execute("DELETE FROM query_seconds WHERE rowid=?1", [id])?;
                     invalid = invalid

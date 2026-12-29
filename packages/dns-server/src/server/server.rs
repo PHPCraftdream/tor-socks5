@@ -833,6 +833,15 @@ where
     .flatten()
 }
 
+#[cfg(test)]
+pub(crate) fn encode_cached_for_test(request: &Message, answer: Message) -> Option<Vec<u8>> {
+    wire::encode_udp_response(wire::build_response(
+        request,
+        Some(answer),
+        ResponseCode::ServFail,
+    ))
+}
+
 fn response(request: &Message, answer: Option<ResolvedAnswer>) -> Message {
     wire::build_response(request, answer.map(|a| a.message), ResponseCode::ServFail)
 }
