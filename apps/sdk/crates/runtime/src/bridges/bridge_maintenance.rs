@@ -20,7 +20,7 @@ use crate::tor_watchdog::TorHandle;
 
 #[path = "bridge_maintenance/channel_probe.rs"]
 mod channel_probe;
-#[path = "bridge_maintenance/pre_refresh.rs"]
+#[path = "bridge_maintenance/pre/refresh.rs"]
 mod pre_refresh;
 #[path = "bridge_maintenance/prune_dead.rs"]
 mod prune_dead;
@@ -653,7 +653,7 @@ fn compute_deficit(min_alive: usize, healthy: usize) -> usize {
 mod real_channel_tests;
 
 #[cfg(test)]
-#[path = "bridge_maintenance/pre_tests.rs"]
+#[path = "bridge_maintenance/pre/tests.rs"]
 mod pre_tests;
 
 #[cfg(test)]
