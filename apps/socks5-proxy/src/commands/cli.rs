@@ -228,6 +228,21 @@ pub(crate) enum McpJackLocal {
         #[arg(long, value_name = "URL")]
         url: Option<String>,
     },
+    /// Register a key its owner made (offline), such as the one the Android
+    /// app shows: only the public half is given. Prints what the client needs.
+    Import {
+        /// Name recorded for the key.
+        name: String,
+        /// The public key, unpadded base64url.
+        #[arg(long, value_name = "KEY", allow_hyphen_values = true)]
+        public_key: String,
+        /// Grant the key the admin role (default: false).
+        #[arg(long)]
+        admin: bool,
+        /// Address the client will use (default: mcp-jack.listen).
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+    },
     /// Re-issue the mcp-jack server's admin credential (offline), appending
     /// a fresh admin config and sibling `.seed` file without replacing the
     /// existing admin identities.
@@ -252,6 +267,7 @@ init                              initialize the server credentials\n  \
 info                              show the server's public connection info\n  \
 add <name> --out <file> [--admin] add a client config + .seed file (offline)\n  \
 recover-admin <name> --out <file> append a fresh admin config + .seed (offline)\n  \
+import <name> --public-key <key>  register a key made by its owner (offline; --admin, --url)\n  \
 add and recover-admin take --url <url>: one credential file for an app instead of the pair\n";
 
 #[derive(Subcommand)]
@@ -341,6 +357,28 @@ mod tests {
             panic!("expected `add --admin`");
         };
         assert!(admin);
+    }
+
+    // One key in 64 begins with a dash.
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn mcp_jack_import_takes_a_key_that_begins_with_a_dash() {
+        let cli = parse(&[
+            "tor-socks5",
+            "mcp-jack",
+            "import",
+            "phone",
+            "--public-key",
+            "-abc",
+            "--admin",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Command::McpJack {
+                local: Some(McpJackLocal::Import { public_key, admin: true, url: None, .. }),
+                ..
+            }) if public_key == "-abc"
+        ));
     }
 
     #[cfg(not(target_os = "android"))]
