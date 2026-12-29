@@ -73,7 +73,9 @@ pub use client_acl::{
     resolve_pool, AllowedClients, AllowedClientsError, ClientAccessConfig, PoolOverride, ProxyPool,
     Socks5Endpoint,
 };
+mod config_text;
 mod settings_write;
+pub use config_text::ConfigFile;
 pub(crate) static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Startup settings. Load with [`Config::load_with_override`], save with

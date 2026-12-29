@@ -184,6 +184,8 @@ async fn non_admin_is_denied_every_management_tool() {
         "bridge_remove",
         "bridge_settings_set",
         "config_set",
+        "config_file_read",
+        "config_file_write",
         "dns_overrides_set",
         "mcp_jack_settings_set",
         "pool_list",
@@ -338,7 +340,7 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
         ]
     };
 
-    let refusals: [(&str, Value, &str); 11] = [
+    let refusals: [(&str, Value, &str); 13] = [
         ("user_remove", json!({"name": "nobody"}), "User not found"),
         (
             "user_set_enabled",
@@ -370,7 +372,7 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
         (
             "onion_remove",
             json!({"nickname": "ghost"}),
-            "refused: stop the service, then run onion remove with --yes locally",
+            "Unable to remove the onion service; check its nickname",
         ),
         (
             "bridge_settings_set",
@@ -379,8 +381,18 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
         ),
         (
             "config_set",
-            json!({"key": "log.default", "value": "trace"}),
-            "Setting or value is not allowlisted",
+            json!({"key": "no.such.key", "value": "trace"}),
+            "Not changed: unknown setting or value, or the server would not start with it",
+        ),
+        (
+            "config_file_read",
+            json!({"file": "main"}),
+            "Transport must be encrypted for credential changes",
+        ),
+        (
+            "config_file_write",
+            json!({"file": "main", "text": ""}),
+            "Transport must be encrypted for credential changes",
         ),
         (
             "dns_overrides_set",
@@ -389,8 +401,8 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
         ),
         (
             "mcp_jack_settings_set",
-            json!({"enabled": true}),
-            "mcp-jack enable requires local config edit and restart",
+            json!({"enabled": "yes"}),
+            "enabled must be boolean",
         ),
     ];
     for (nonce, (name, arguments, reason)) in refusals.iter().enumerate() {
@@ -590,10 +602,7 @@ async fn mcp_jack_disable_persists_audits_and_hides_secret_arguments() {
     let rejected = send(
         &service,
         request(
-            call_with(
-                "config_set",
-                json!({"key": "security.block_onion", "value": false}),
-            ),
+            call_with("config_set", json!({"key": "listen", "value": []})),
             &signer,
             3,
         ),
