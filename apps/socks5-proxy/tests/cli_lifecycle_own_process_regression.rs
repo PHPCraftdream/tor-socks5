@@ -11,15 +11,22 @@ struct Case {
 
 impl Case {
     fn new(name: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "tor-socks5-cli-lifecycle-{name}-{}-{}",
+        // Short: the path of a Unix socket below it may have about 100 bytes.
+        let temp = if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let root = temp.join(format!(
+            "ts5-{:x}-{:x}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
-        std::fs::create_dir(&root).unwrap_or_else(|e| panic!("создание корня {root:?}: {e}"));
+        std::fs::create_dir(&root)
+            .unwrap_or_else(|e| panic!("{name}: создание корня {root:?}: {e}"));
         let (node, home) = (root.join("node"), root.join("home"));
         std::fs::create_dir(&node).unwrap();
         std::fs::create_dir(&home).unwrap();
