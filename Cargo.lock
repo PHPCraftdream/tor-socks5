@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "android-ffi"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "arti-wrapper"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arti-client",
  "futures",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-fetcher"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -800,7 +800,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-probe"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "criterion",
  "futures",
@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-store"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bridge-probe",
@@ -831,7 +831,7 @@ dependencies = [
 
 [[package]]
 name = "bridge-verify-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -3987,7 +3987,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "persist-lock"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "ktav",
@@ -4367,7 +4367,7 @@ checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
 name = "pt-helper"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -5540,7 +5540,7 @@ dependencies = [
 
 [[package]]
 name = "socks5-proxy"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bridge-fetcher",
@@ -7377,7 +7377,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arti-wrapper",
  "bridge-fetcher",
@@ -7403,7 +7403,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-auth"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "argon2 0.5.3",
@@ -7424,7 +7424,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-client-acl"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ktav",
  "resocks5-net",
@@ -7433,7 +7433,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-config"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bridge-probe",
@@ -7447,7 +7447,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-dns"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -7473,7 +7473,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-onion"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -7507,7 +7507,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-proto"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "resocks5-net",
  "tokio",
@@ -7515,7 +7515,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-route-pool"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "idna",
  "psl",
@@ -7528,7 +7528,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-runtime"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arti-wrapper",
@@ -7561,7 +7561,7 @@ dependencies = [
 
 [[package]]
 name = "tor-socks5-server"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arti-wrapper",

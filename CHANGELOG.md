@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-30
+
+The first published build of the 0.3 series: 0.3.0 was tagged, but its release was never published.
+
+### Added
+
+- `mcp-jack import-credential FILE --out CONFIG` turns the one-file credential of `add --url` into the config and seed the client commands take, so a server can be managed from another computer.
+
+### Changed
+
+- The `resocks5-net` requirement is 0.6.1.
+- `mcp-jack`: the log tools say that masking is partial, and the whole-file tools that they need an encrypted session.
+
 ### Fixed
 
 - Pre-proxy bridge maintenance keeps the configured transport bridges instead of replacing the list with the plain bridges that answered; a pool of transports only is reported as unsupported and left alone.
@@ -20,9 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Login: two first connections racing for one account no longer invalidate pending logins of others, and publishing a changed user list no longer blocks the threads that admit connections.
 - CLI: `status` and `start` no longer call the previous server ready while a saved change is being applied; on Unix `stop`, `status` and `restart` reach an instance started from another session; `stop` and `restart` wait out a start or restart in progress; a long state path no longer prevents a start.
 - A repeated connection through the same proxy pool no longer rebuilds the pool identity.
-- The `resocks5-net` requirement is 0.6.1.
-- `mcp-jack import-credential FILE --out CONFIG` turns the one-file credential of `add --url` into the config and seed the client commands take, so a server can be managed from another computer. The log tools say that masking is partial, and the whole-file tools that they need an encrypted session.
 - Uninstall refuses while autostart entries of other configs point at the binary; publishing a release refuses surplus assets and checks the packaged archives; a custom mirror needs an explicit version.
+- Release: the source archives built on Windows hold the same bytes as on Linux and macOS, so the publish check no longer refuses them.
 
 ## [0.3.0] - 2026-12-29
 

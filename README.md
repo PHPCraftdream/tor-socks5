@@ -325,8 +325,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\install.ps1'
 - Custom directory: `sh './install.sh' --install-dir "$HOME/bin"` (or the short `--dir`) / `powershell -NoProfile -File '.\install.ps1' -InstallDir "$HOME\bin"`.
 - Version: the **latest stable release** is installed by default; a specific version is
   selected with `--version <v>` (POSIX) or `-Version <v>` (Windows), or the
-  `TOR_SOCKS5_VERSION` environment variable. The leading `v` is optional (`0.3.0` and
-  `v0.3.0` are equivalent).
+  `TOR_SOCKS5_VERSION` environment variable. The leading `v` is optional (`0.3.1` and
+  `v0.3.1` are equivalent).
 - Alternative source: `--base-url <url>` / `-BaseUrl <url>` (or `TOR_SOCKS5_BASE_URL`)
   points the installer at an HTTP(S) URL, a `file://` URL or a local directory with
   the same flat filenames. **Every custom base requires an explicit version**
@@ -546,10 +546,10 @@ source companion + companion `.sha256`, plus the `SHA256SUMS` manifest) carries
 downloaded file against the repository, the signing workflow and the tag ref:
 
 ```bash
-gh attestation verify tor-socks5-v0.3.0-x86_64-unknown-linux-musl.tar.gz \
+gh attestation verify tor-socks5-v0.3.1-x86_64-unknown-linux-musl.tar.gz \
   --repo PHPCraftdream/tor-socks5 \
   --signer-workflow PHPCraftdream/tor-socks5/.github/workflows/release.yml \
-  --source-ref refs/tags/v0.3.0
+  --source-ref refs/tags/v0.3.1
 ```
 
 The installers (`.github/install/install.sh` / `install.ps1`) verify the
