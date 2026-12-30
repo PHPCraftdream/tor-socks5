@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.3.1] - 2026-12-30
+## [0.3.2] - 2026-12-30
 
-The first published build of the 0.3 series: 0.3.0 was tagged, but its release was never published.
+The first published build of the 0.3 series: 0.3.0 and 0.3.1 were tagged, but their releases were never published.
 
 ### Added
 
@@ -34,7 +34,8 @@ The first published build of the 0.3 series: 0.3.0 was tagged, but its release w
 - CLI: `status` and `start` no longer call the previous server ready while a saved change is being applied; on Unix `stop`, `status` and `restart` reach an instance started from another session; `stop` and `restart` wait out a start or restart in progress; a long state path no longer prevents a start.
 - A repeated connection through the same proxy pool no longer rebuilds the pool identity.
 - Uninstall refuses while autostart entries of other configs point at the binary; publishing a release refuses surplus assets and checks the packaged archives; a custom mirror needs an explicit version.
-- Release: the source archives built on Windows hold the same bytes as on Linux and macOS, so the publish check no longer refuses them.
+- Release: the source archives built on Windows hold the same bytes as on Linux and macOS, so the publish check no longer refuses them, and `Cargo.lock` is checked out with LF so that the Windows build matches it to the commit.
+- Windows installer: it no longer depends on `Get-FileHash`, which Windows PowerShell does not find when it inherited the module path of PowerShell 7.
 
 ## [0.3.0] - 2026-12-29
 

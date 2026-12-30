@@ -197,7 +197,16 @@ function Assert-AssetDownloadUrl([string]$Url, [string]$Tag, [string]$AssetName)
     $expectedPath = "/$RepoOwner/$RepoName/releases/download/$Tag/$AssetName"
     if (-not [String]::Equals($u.AbsolutePath, $expectedPath, [StringComparison]::Ordinal)) { Fail "неожидаемый путь URL ассета: $($u.AbsolutePath)" }
 }
-function Get-LowercaseSha256([string]$Path) { return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+# .NET вместо Get-FileHash: при унаследованном от pwsh 7 PSModulePath
+# Windows PowerShell 5.1 этого командлета не находит.
+function Get-LowercaseSha256([string]$Path) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try { $bytes = $sha.ComputeHash($stream) } finally { $stream.Dispose() }
+    } finally { $sha.Dispose() }
+    return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+}
 function Test-ChecksumFile([string]$ChecksumPath, [string]$ArchiveName) {
     $raw = [System.IO.File]::ReadAllText($ChecksumPath)
     if ($raw -notmatch '\A([0-9a-fA-F]{64})(?:  | \*)([^\r\n]+)(?:\r?\n)?\z') { Fail 'не удалось разобрать checksum-файл (ожидается одна строка: hex + два пробела или " *" + имя)' }

@@ -4,7 +4,7 @@ name = "tor-socks5"
 # crates.io package, so consumers take this crate by git tag and pull the
 # forks with the patch-kit (README.md).
 publish = false
-version = "0.3.1"
+version = "0.3.2"
 edition.workspace = true
 license.workspace = true
 description = "One dependency for the tor-socks5 libraries: a thin facade over the workspace crates, picked by feature."
@@ -55,21 +55,21 @@ onion-keys = ["config", "dep:tor-socks5-onion", "tor-socks5-onion/keys"]
 full = ["socks5", "auth", "config", "bridges", "route", "tor", "fetch", "dns", "onion", "onion-keys", "onion-service", "onion-host", "runtime", "server", "pt"]
 
 [dependencies]
-persist-lock = { path = "../../packages/persist-lock", version = "0.3.1" }
-tor-socks5-proto = { path = "../../packages/socks5-proto", version = "0.3.1", optional = true }
-tor-socks5-client-acl = { path = "../../packages/proxy-config/client-acl", version = "0.3.1", optional = true }
-tor-socks5-route-pool = { path = "../../packages/proxy-config/route-pool", version = "0.3.1", optional = true }
-tor-socks5-auth = { path = "../../packages/auth", version = "0.3.1", optional = true }
-tor-socks5-config = { path = "../../packages/proxy-config", version = "0.3.1", optional = true }
-bridge-probe = { path = "../../packages/bridge-probe", version = "0.3.1", optional = true }
-bridge-store = { path = "../../packages/bridge-store", version = "0.3.1", optional = true }
-bridge-verify-core = { path = "../../packages/bridge-verify-core", version = "0.3.1", optional = true }
-arti-wrapper = { path = "../../packages/arti-wrapper", version = "0.3.1", optional = true }
-bridge-fetcher = { path = "../../packages/bridge-fetcher", version = "0.3.1", optional = true }
-tor-socks5-dns = { path = "../../packages/dns-server", version = "0.3.1", optional = true }
-tor-socks5-onion = { path = "crates/onion", version = "0.3.1", optional = true }
-tor-socks5-runtime = { path = "crates/runtime", version = "0.3.1", optional = true }
-tor-socks5-server = { path = "crates/server", version = "0.3.1", optional = true, default-features = false }
+persist-lock = { path = "../../packages/persist-lock", version = "0.3.2" }
+tor-socks5-proto = { path = "../../packages/socks5-proto", version = "0.3.2", optional = true }
+tor-socks5-client-acl = { path = "../../packages/proxy-config/client-acl", version = "0.3.2", optional = true }
+tor-socks5-route-pool = { path = "../../packages/proxy-config/route-pool", version = "0.3.2", optional = true }
+tor-socks5-auth = { path = "../../packages/auth", version = "0.3.2", optional = true }
+tor-socks5-config = { path = "../../packages/proxy-config", version = "0.3.2", optional = true }
+bridge-probe = { path = "../../packages/bridge-probe", version = "0.3.2", optional = true }
+bridge-store = { path = "../../packages/bridge-store", version = "0.3.2", optional = true }
+bridge-verify-core = { path = "../../packages/bridge-verify-core", version = "0.3.2", optional = true }
+arti-wrapper = { path = "../../packages/arti-wrapper", version = "0.3.2", optional = true }
+bridge-fetcher = { path = "../../packages/bridge-fetcher", version = "0.3.2", optional = true }
+tor-socks5-dns = { path = "../../packages/dns-server", version = "0.3.2", optional = true }
+tor-socks5-onion = { path = "crates/onion", version = "0.3.2", optional = true }
+tor-socks5-runtime = { path = "crates/runtime", version = "0.3.2", optional = true }
+tor-socks5-server = { path = "crates/server", version = "0.3.2", optional = true, default-features = false }
 tokio-util = { workspace = true, optional = true }
 bridge-line = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
