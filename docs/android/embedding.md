@@ -28,6 +28,7 @@ public static native String nativeGetProvenBridges(String configPath, int limit)
 public static native String nativeGetSourceStats(String configPath);
 public static native String nativeRefreshBridges(String configPath);
 public static native String nativeProbeBridgeTransport(String configPath, String transport);
+public static native String nativeProbeBridges(String configPath, String transport, BridgeProbeCallback callback);
 public static native String nativeGetDnsHints(String bridgeLines);
 public static native void nativeVerifyBridges(String configPath, String bridgeLines, String ptBinaryPath, BridgeCheckCallback callback);
 public static native void nativeCancelVerify();
@@ -118,6 +119,11 @@ Each bootstrap event attaches the invoking thread to the JVM and detaches after 
 `Verification callback interface:`
 
 ```java
+interface BridgeProbeCallback {
+    // On the calling thread, after every bridge; false ends the check.
+    boolean onProgress(int done, int total, int alive);
+}
+
 interface BridgeCheckCallback {
     void onBridgeChecked(String bridgeLine, boolean reachable, long latencyMs, String error); // (Ljava/lang/String;ZJLjava/lang/String;)V
     void onCheckComplete(); // ()V

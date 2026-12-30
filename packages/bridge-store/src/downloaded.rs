@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use anyhow::{ensure, Context, Result};
 use bridge_line::BridgeLine;
-use bridge_probe::{bridge_identity, BridgeIdentity, ProbeRound, ResolverPolicy};
+use bridge_probe::{
+    bridge_identity, probe_round_observed, BridgeIdentity, ProbeRound, Report, ResolverPolicy,
+};
 use persist_lock::{PathLock, TempFileGuard, CLI_LOCK_WAIT};
 
 const HEADER: &str = "downloaded-bridges-v1\n";
@@ -111,13 +113,26 @@ impl DownloadedBridges {
         timeout: Duration,
         policy: ResolverPolicy,
     ) -> ProbeRound {
+        self.probe_observed(bridges, timeout, policy, |_| {}).await
+    }
+
+    /// [`Self::probe`] that hands `observe` every report as soon as it is known.
+    ///
+    /// cancel-safe: yes — dropping it only ends the probes in flight.
+    pub async fn probe_observed<F: FnMut(&Report)>(
+        &self,
+        bridges: Vec<BridgeLine>,
+        timeout: Duration,
+        policy: ResolverPolicy,
+        mut observe: F,
+    ) -> ProbeRound {
         let (public, manual) = self.split(bridges);
         if public.is_empty() {
-            return bridge_probe::probe_round_with_policy(manual, timeout, policy).await;
+            return probe_round_observed(manual, timeout, policy, false, observe).await;
         }
-        let mut round = bridge_probe::probe_public_round_with_policy(public, timeout, policy).await;
+        let mut round = probe_round_observed(public, timeout, policy, true, &mut observe).await;
         if !manual.is_empty() {
-            let other = bridge_probe::probe_round_with_policy(manual, timeout, policy).await;
+            let other = probe_round_observed(manual, timeout, policy, false, &mut observe).await;
             merge(&mut round, other);
         }
         round

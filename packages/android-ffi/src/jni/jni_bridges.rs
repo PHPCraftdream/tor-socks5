@@ -198,107 +198,178 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
     transport: JString,
 ) -> jstring {
     let result = panic::catch_unwind(AssertUnwindSafe(|| {
-        let config_path_str: String = env
-            .get_string(&config_path)
-            .inspect_err(|_| {
-                env.throw_new(
-                    "java/lang/IllegalArgumentException",
-                    "configPath is null or invalid",
-                )
-                .ok();
-            })?
-            .into();
-        let transport_str: String = env
-            .get_string(&transport)
-            .map(|s| s.into())
-            .unwrap_or_default();
-
-        let loaded = Config::load_with_override(Some(std::path::Path::new(&config_path_str)))
-            .with_context(|| format!("loading config from {}", config_path_str))
-            .map_err(|e| {
-                let msg = format!("{:#}", e);
-                let _ = env.throw_new("java/lang/RuntimeException", &msg);
-                e
-            })?;
-        let cfg = match &loaded {
-            Loaded::FromFile { config, .. } => config,
-            Loaded::Defaults(config) => config,
-        };
-        if cfg.pre_proxies.is_some() {
-            let _ = env.throw_new("java/lang/IllegalStateException", DIRECT_CHECKS_REFUSED);
-            return Err(anyhow::anyhow!(DIRECT_CHECKS_REFUSED));
-        }
-
-        let parsed = cfg.bridges.parsed().map_err(|e| {
-            let msg = format!("{:#}", e);
-            let _ = env.throw_new("java/lang/RuntimeException", &msg);
-            e
-        })?;
-        // "plain" is the Kotlin side's label for a bridge line with no pluggable transport at
-        // all (BridgeLine::transport == None) -- not a literal transport name to match against.
-        let candidates: Vec<bridge_line::BridgeLine> = parsed
-            .bridges
-            .into_iter()
-            .filter(|b| match transport_str.as_str() {
-                "" => true,
-                "plain" => b.transport.is_none(),
-                t => b.transport.as_deref() == Some(t),
-            })
-            .collect();
-        let total = candidates.len();
-
-        let bridge_health = engine::BridgeHealthContext {
-            config_path: Some(std::path::PathBuf::from(&config_path_str)),
-            bridges_cfg: cfg.bridges.clone(),
-            resolver_policy: cfg.dns.resolver_policy(),
-            stop: None,
-        };
-
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| {
-                let msg = format!("failed to create probe runtime: {e}");
-                let _ = env.throw_new("java/lang/RuntimeException", &msg);
-                anyhow::anyhow!(msg)
-            })?;
-
-        let mut round = rt
-            .block_on(engine::probe_configured(
-                candidates.clone(),
-                Duration::from_secs(5),
-                &bridge_health,
-            ))
-            .inspect_err(|_| {
-                let _ = env.throw_new(
-                    "java/lang/RuntimeException",
-                    "could not read bridge origins",
-                );
-            })?;
-        let alive = round.alive.len();
-        let unmeasured = round.unmeasured.len();
-        engine::persist_and_rank_probe(&candidates, &mut round, &bridge_health);
-
-        info!(
-            transport = %transport_str,
-            alive,
-            total,
-            unmeasured,
-            "on-demand bridge probe complete"
-        );
-
-        env.new_string(format!("{alive}|{total}|{unmeasured}"))
-            .map(|s| s.into_raw())
-            .map_err(|e| {
-                error!("failed to create Java string for probe result: {e}");
-                anyhow::anyhow!(e)
-            })
+        probe_transport(&mut env, &config_path, &transport, None)
     }));
 
     match result {
         Ok(Ok(jstr)) => jstr,
         Ok(Err(_)) | Err(_) => std::ptr::null_mut(),
     }
+}
+
+/// JNI entry point: `nativeProbeBridges(String configPath, String transport,
+/// BridgeProbeCallback callback)`
+///
+/// `nativeProbeBridgeTransport` that calls `boolean onProgress(int done, int total, int alive)`
+/// after every bridge, on the calling thread. `false` ends the check: bridges still being
+/// probed are left out, the finished ones are saved. Returns `"<alive>|<probed>|<unmeasured>"`.
+///
+/// Threading and errors are those of `nativeProbeBridgeTransport`; a null callback throws
+/// `java.lang.IllegalArgumentException`, a callback that throws ends the check.
+#[no_mangle]
+pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativeProbeBridges(
+    mut env: JNIEnv,
+    _class: JClass,
+    config_path: JString,
+    transport: JString,
+    callback: JObject,
+) -> jstring {
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        if callback.is_null() {
+            let _ = env.throw_new("java/lang/IllegalArgumentException", "callback is null");
+            return Err(anyhow::anyhow!("callback is null"));
+        }
+        probe_transport(&mut env, &config_path, &transport, Some(&callback))
+    }));
+
+    match result {
+        Ok(Ok(jstr)) => jstr,
+        Ok(Err(_)) | Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Whether the check goes on. A callback that fails ends it.
+fn report_probe_progress(
+    env: &mut JNIEnv,
+    callback: &JObject,
+    [done, total, alive]: [usize; 3],
+) -> bool {
+    let int = |n: usize| jni::objects::JValue::Int(i32::try_from(n).unwrap_or(i32::MAX));
+    let args = [int(done), int(total), int(alive)];
+    match env
+        .call_method(callback, "onProgress", "(III)Z", &args)
+        .and_then(|value| value.z())
+    {
+        Ok(keep_going) => keep_going,
+        Err(error) => {
+            // Nothing may be called with an exception pending, and the result is still wanted.
+            let _ = env.exception_clear();
+            warn!(%error, "bridge probe callback failed; the check ends");
+            false
+        }
+    }
+}
+
+fn probe_transport(
+    env: &mut JNIEnv,
+    config_path: &JString,
+    transport: &JString,
+    callback: Option<&JObject>,
+) -> anyhow::Result<jstring> {
+    let config_path_str: String = env
+        .get_string(config_path)
+        .inspect_err(|_| {
+            env.throw_new(
+                "java/lang/IllegalArgumentException",
+                "configPath is null or invalid",
+            )
+            .ok();
+        })?
+        .into();
+    let transport_str: String = env
+        .get_string(transport)
+        .map(|s| s.into())
+        .unwrap_or_default();
+
+    let loaded = Config::load_with_override(Some(std::path::Path::new(&config_path_str)))
+        .with_context(|| format!("loading config from {}", config_path_str))
+        .map_err(|e| {
+            let msg = format!("{:#}", e);
+            let _ = env.throw_new("java/lang/RuntimeException", &msg);
+            e
+        })?;
+    let cfg = match &loaded {
+        Loaded::FromFile { config, .. } => config,
+        Loaded::Defaults(config) => config,
+    };
+    if cfg.pre_proxies.is_some() {
+        let _ = env.throw_new("java/lang/IllegalStateException", DIRECT_CHECKS_REFUSED);
+        return Err(anyhow::anyhow!(DIRECT_CHECKS_REFUSED));
+    }
+
+    let parsed = cfg.bridges.parsed().map_err(|e| {
+        let msg = format!("{:#}", e);
+        let _ = env.throw_new("java/lang/RuntimeException", &msg);
+        e
+    })?;
+    // "plain" is the Kotlin side's label for a bridge line with no pluggable transport at
+    // all (BridgeLine::transport == None) -- not a literal transport name to match against.
+    let candidates: Vec<bridge_line::BridgeLine> = parsed
+        .bridges
+        .into_iter()
+        .filter(|b| match transport_str.as_str() {
+            "" => true,
+            "plain" => b.transport.is_none(),
+            t => b.transport.as_deref() == Some(t),
+        })
+        .collect();
+    let total = candidates.len();
+
+    let bridge_health = engine::BridgeHealthContext {
+        config_path: Some(std::path::PathBuf::from(&config_path_str)),
+        bridges_cfg: cfg.bridges.clone(),
+        resolver_policy: cfg.dns.resolver_policy(),
+        stop: None,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            let msg = format!("failed to create probe runtime: {e}");
+            let _ = env.throw_new("java/lang/RuntimeException", &msg);
+            anyhow::anyhow!(msg)
+        })?;
+
+    let (mut done, mut alive) = (0usize, 0usize);
+    let (probed, mut round) = rt
+        .block_on(engine::probe_while(
+            candidates,
+            Duration::from_secs(5),
+            &bridge_health,
+            |report| {
+                done += 1;
+                alive += usize::from(report.is_reachable());
+                callback.is_none_or(|callback| {
+                    report_probe_progress(env, callback, [done, total, alive])
+                })
+            },
+        ))
+        .inspect_err(|_| {
+            let _ = env.throw_new(
+                "java/lang/RuntimeException",
+                "could not read bridge origins",
+            );
+        })?;
+    let alive = round.alive.len();
+    let unmeasured = round.unmeasured.len();
+    engine::persist_and_rank_probe(&probed, &mut round, &bridge_health);
+
+    info!(
+        transport = %transport_str,
+        alive,
+        probed = probed.len(),
+        total,
+        unmeasured,
+        "on-demand bridge probe complete"
+    );
+
+    env.new_string(format!("{alive}|{}|{unmeasured}", probed.len()))
+        .map(|s| s.into_raw())
+        .map_err(|e| {
+            error!("failed to create Java string for probe result: {e}");
+            anyhow::anyhow!(e)
+        })
 }
 
 /// JNI entry point: `nativeGetDnsHints(String bridgeLines) -> String`
