@@ -27,7 +27,7 @@ categories = ["network-programming", "command-line-utilities"]
 rust-version = "1.92"
 
 [workspace.dependencies]
-arti-client = { version = "0.48", default-features = false, features = ["tokio", "rustls", "onion-service-client", "static-sqlite", "bridge-client", "pt-client", "experimental-api"] }
+arti-client = { version = "0.48", default-features = false, features = ["tokio", "rustls", "onion-service-client", "static-sqlite", "bridge-client", "pt-client", "geoip", "experimental-api"] }
 tor-rtcompat = { version = "0.48", default-features = false, features = ["tokio", "rustls"] }
 tor-error = "0.48"
 tor-chanmgr = { version = "0.48", default-features = false, features = ["pt-client"] }

@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use arti_client::isolation::IsolationHelper;
-use arti_client::StreamPrefs;
+use arti_client::{CountryCode, StreamPrefs};
 
 /// Isolation group of one authenticated account.
 ///
@@ -67,12 +67,16 @@ impl IsolationHelper for AccountIsolation {
     }
 }
 
-/// Stream preferences carrying `iso`; `None` keeps arti's default prefs, so
-/// anonymous connections stay on the shared, unisolated circuit pool.
-pub fn stream_prefs(iso: Option<&AccountIsolation>) -> StreamPrefs {
+/// Stream preferences carrying `iso` and the exit `country`; `None` keeps arti's
+/// default prefs, so anonymous connections stay on the shared, unisolated circuit
+/// pool and the exit may be anywhere.
+pub fn stream_prefs(iso: Option<&AccountIsolation>, country: Option<CountryCode>) -> StreamPrefs {
     let mut prefs = StreamPrefs::new();
     if let Some(iso) = iso {
         prefs.set_isolation(iso.clone());
+    }
+    if let Some(country) = country {
+        prefs.exit_country(country);
     }
     prefs
 }

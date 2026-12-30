@@ -17,7 +17,7 @@ pub use arti_client::config::BridgeConfigBuilder;
 use arti_client::config::{CfgPath, Reconfigure, TorClientConfigBuilder};
 /// Поток данных, открытый через Tor.
 pub use arti_client::DataStream;
-use arti_client::{BootstrapBehavior, TorClient, TorClientConfig};
+use arti_client::{BootstrapBehavior, CountryCode, TorClient, TorClientConfig};
 use bridge_line::BridgeLine;
 /// Назначение канала при запросе к менеджеру Arti.
 pub use tor_chanmgr::ChannelUsage;
@@ -147,6 +147,11 @@ pub struct Settings {
     /// Optional first-attempt timeout for exit CONNECT stream opens. When set,
     /// the one retry keeps arti's ordinary `connect_timeout` budget.
     pub initial_connect_timeout: Option<Duration>,
+    /// Two-letter code of the country whose exits carry the streams of
+    /// [`TorTunnel::connect_isolated`]. Strict: with no usable exit there the
+    /// stream fails, it never leaves from another country. Onion services have
+    /// no exit and ignore it. `None` (default) lets arti pick any exit.
+    pub exit_country: Option<String>,
 }
 
 impl Default for Settings {
@@ -166,6 +171,7 @@ impl Default for Settings {
             obfs4_iat_mode: None,
             disable_preemptive_circuits: false,
             initial_connect_timeout: None,
+            exit_country: None,
         }
     }
 }
@@ -189,6 +195,7 @@ impl Settings {
             && self.obfs4_iat_mode.is_none()
             && !self.disable_preemptive_circuits
             && self.initial_connect_timeout.is_none()
+            && self.exit_country.is_none()
     }
 }
 
@@ -243,6 +250,7 @@ pub struct TorTunnel {
     inner: Arc<TorClient<PreferredRuntime>>,
     obfs4_iat_mode: Arc<RwLock<Option<u8>>>,
     pre_endpoint: Option<Option<Socks5PreEndpoint>>,
+    exit_country: Option<CountryCode>,
 }
 
 mod bootstrap_event;
@@ -279,6 +287,7 @@ impl TorTunnel {
         let config = build_config(&settings)?;
         let mut tunnel = Self::bootstrap_raw_with_mode(config, iat_mode).await?;
         tunnel.pre_endpoint = Some(pre);
+        tunnel.exit_country = parse_exit_country(settings.exit_country.as_deref())?;
         Ok(tunnel)
     }
     /// Bootstrap using a pre-built `arti-client` config (escape hatch).
@@ -300,6 +309,7 @@ impl TorTunnel {
             inner: client,
             obfs4_iat_mode: Arc::new(RwLock::new(obfs4_iat_mode)),
             pre_endpoint: None,
+            exit_country: None,
         })
     }
     /// Forward this client's bootstrap events to `on_event`. The current status
@@ -357,6 +367,7 @@ impl TorTunnel {
         let config = build_config(&settings)?;
         let mut tunnel = Self::create_unbootstrapped_with_mode(config, iat_mode)?;
         tunnel.pre_endpoint = Some(settings.pre_endpoint.clone());
+        tunnel.exit_country = parse_exit_country(settings.exit_country.as_deref())?;
         if let Some(on_event) = &on_event {
             tunnel.forward_bootstrap_events(on_event.clone());
         }
@@ -371,7 +382,8 @@ impl TorTunnel {
         }
     }
 
-    /// Open a stream through Tor to the given address.
+    /// Open a stream from an exit in any country, for the program's own checks;
+    /// client traffic uses [`connect_isolated`](Self::connect_isolated).
     /// `host` may be a domain (including `.onion`) or an IP address.
     pub async fn connect(&self, host: &str, port: u16) -> Result<DataStream> {
         self.inner
@@ -384,7 +396,8 @@ impl TorTunnel {
             })
     }
 
-    /// [`connect`] with optional per-account stream isolation.
+    /// Open a stream for client traffic: from the exit country of the
+    /// settings, with optional per-account stream isolation.
     ///
     /// `Some(iso)` pins the stream to `iso`'s isolation group, so streams of
     /// one authenticated account share circuits only with each other; `None`
@@ -395,20 +408,15 @@ impl TorTunnel {
         port: u16,
         iso: Option<&AccountIsolation>,
     ) -> Result<DataStream> {
-        match iso {
-            Some(iso) => {
-                let prefs = stream_prefs(Some(iso));
-                self.inner
-                    .connect_with_prefs((host, port), &prefs)
-                    .await
-                    .map_err(|source| TorError::Connect {
-                        host: host.to_string(),
-                        port,
-                        source,
-                    })
-            }
-            None => self.connect(host, port).await,
-        }
+        let prefs = stream_prefs(iso, self.exit_country);
+        self.inner
+            .connect_with_prefs((host, port), &prefs)
+            .await
+            .map_err(|source| TorError::Connect {
+                host: host.to_string(),
+                port,
+                source,
+            })
     }
 
     /// Access the inner `TorClient` for features not exposed by the wrapper.
@@ -579,6 +587,7 @@ impl TorTunnel {
             inner: client,
             obfs4_iat_mode: Arc::new(RwLock::new(obfs4_iat_mode)),
             pre_endpoint: None,
+            exit_country: None,
         })
     }
 
@@ -590,6 +599,7 @@ impl TorTunnel {
         let iat_mode = settings.obfs4_iat_mode;
         let config = build_config(&settings)?;
         let mut tunnel = Self::create_unbootstrapped_with_mode(config, iat_mode)?;
+        tunnel.exit_country = parse_exit_country(settings.exit_country.as_deref())?;
         tunnel.pre_endpoint = Some(settings.pre_endpoint);
         Ok(tunnel)
     }
@@ -610,6 +620,7 @@ impl TorTunnel {
         Ok(Self {
             inner: client,
             obfs4_iat_mode: Arc::new(RwLock::new(iat_mode)),
+            exit_country: parse_exit_country(settings.exit_country.as_deref())?,
             pre_endpoint: Some(settings.pre_endpoint),
         })
     }
@@ -798,8 +809,8 @@ pub use pre_endpoint::Socks5PreEndpoint;
 pub use routed_stream::RoutedStream;
 pub use socks5_proto::client::Credentials as PostSocksCredentials;
 use validate::{
-    validate_circuit_hops, validate_guard_spread, validate_min_bandwidth_percentile,
-    validate_service_circuit_hops,
+    parse_exit_country, validate_circuit_hops, validate_guard_spread,
+    validate_min_bandwidth_percentile, validate_service_circuit_hops,
 };
 
 /// Consensus net-param overridden by [`Settings::guard_spread`]: how many
@@ -825,6 +836,7 @@ fn apply_guard_spread(builder: &mut TorClientConfigBuilder, spread: u8) {
 }
 
 fn build_config(settings: &Settings) -> Result<TorClientConfig> {
+    parse_exit_country(settings.exit_country.as_deref())?;
     validate_circuit_hops(settings.circuit_hops).map_err(TorError::BuildConfig)?;
     validate_service_circuit_hops(settings.service_circuit_hops).map_err(TorError::BuildConfig)?;
     validate_min_bandwidth_percentile(settings.min_bandwidth_percentile)
