@@ -291,6 +291,22 @@ id_of_draft_from_list() {
   ' || fail "не удалось извлечь ID draft-релиза из списка"
 }
 
+# The releases list lags behind `gh release create`: re-read it while the new
+# draft is still missing. Sets releases_json, so never call it in a subshell.
+list_new_draft() {
+  local delay
+  for delay in ${PUBLISH_LIST_DELAYS:-2 4 8 16 32} last; do
+    releases_json="$(gh api --paginate --slurp "repos/$REMOTE_REPO/releases?per_page=100")" \
+      || fail "не удалось обновить список релизов после create"
+    if printf '%s' "$releases_json" \
+      | jq -e --arg tag "$TAG" 'flatten | any(.[]; .tag_name == $tag)' >/dev/null
+    then
+      return 0
+    fi
+    [ "$delay" = last ] || sleep "$delay"
+  done
+}
+
 # === Preflight: exit после read-only проверок (published идёт дальше в no-op) ===
 if [ "$PREFLIGHT" = "true" ] && [ "$state" != "published" ]; then
   {
@@ -474,8 +490,7 @@ case "$state" in
       || fail "не удалось создать draft release (существует ли тег $TAG на remote?)"
     # Обновляем пагинированный список и берём ID нового draft ИЗ НЕГО
     # (by-tag GET не используется: он не отдаёт draft'ов).
-    releases_json="$(gh api --paginate --slurp "repos/$REMOTE_REPO/releases?per_page=100")" \
-      || fail "не удалось обновить список релизов после create"
+    list_new_draft
     release_id="$(id_of_draft_from_list)"
     upload_and_publish "$release_id"
     ;;

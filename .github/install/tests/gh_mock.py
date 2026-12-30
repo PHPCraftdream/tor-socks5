@@ -29,6 +29,8 @@ argv, число мутаций и типы полей (JSON boolean/number/stri
   asset_size_override — {имя: размер} — remote вернул неверный размер
   upload_state        — состояние ассетов после upload ('uploaded'|'pending')
   tags_get_fail       — GET releases/tags/<TAG> падает (сеть/API)
+  list_lag            — столько чтений списка после create не видят новый
+                        draft (список GitHub отстаёт от create)
   get_by_id_fail      — GET releases/<id> падает (сетевая ошибка)
   fresh_get_obj       — полная замена ОБЪЕКТА первого GET releases/<id>
                         («свежий GET перед upload»): уже published / неверный
@@ -129,6 +131,9 @@ def main():
             if "releases_raw" in state:
                 done(False, 0, state["releases_raw"])
             rels = list(state["releases"])
+            if state.get("list_lag", 0) > 0 and "created_id" in state:
+                state["list_lag"] -= 1
+                rels = [r for r in rels if r.get("id") != state["created_id"]]
             if state.get("wrong_types"):
                 # один релиз с неверными типами полей (draft/prerelease/id)
                 rels.append({"id": "x", "draft": "yes", "prerelease": 1,
@@ -209,6 +214,7 @@ def main():
                "draft": True, "prerelease": bool(state.get("create_prerelease", False)),
                "assets": []}
         state["next_id"] = rel["id"] + 1
+        state["created_id"] = rel["id"]
         state["releases"].append(rel)
         done(True, 0, json.dumps("https://github.com/x/release/%d" % rel["id"]))
 
