@@ -36,6 +36,7 @@ pub async fn probe_all_with_policy(
         per_bridge_timeout,
         resolver_policy,
         super::Source::Owner,
+        |_| {},
     )
     .await
 }
@@ -52,25 +53,31 @@ pub async fn probe_public_all_with_policy(
         per_bridge_timeout,
         resolver_policy,
         super::Source::Public,
+        |_| {},
     )
     .await
 }
 
-async fn probe_batch(
+async fn probe_batch<F: FnMut(&Report)>(
     bridges: Vec<BridgeLine>,
     per_bridge_timeout: Duration,
     resolver_policy: ResolverPolicy,
     source: super::Source,
+    mut observe: F,
 ) -> Vec<Report> {
-    stream::iter(bridges)
+    let mut reports = Vec::with_capacity(bridges.len());
+    let mut probes = stream::iter(bridges)
         .map(|bridge| async move {
             let outcome =
                 super::probe_from(&bridge, per_bridge_timeout, resolver_policy, source).await;
             Report { bridge, outcome }
         })
-        .buffer_unordered(MAX_INFLIGHT_PROBES)
-        .collect()
-        .await
+        .buffer_unordered(MAX_INFLIGHT_PROBES);
+    while let Some(report) = probes.next().await {
+        observe(&report);
+        reports.push(report);
+    }
+    reports
 }
 
 /// Convenience helper: probe, log a summary, and return only reachable
@@ -113,6 +120,41 @@ pub struct ProbeRound {
     /// Bridges the round could not test at all. Not evidence of anything —
     /// leave their health record untouched.
     pub unmeasured: Vec<BridgeLine>,
+}
+
+impl ProbeRound {
+    /// The round these reports make, e.g. the observed part of one that was stopped.
+    pub fn from_reports(reports: Vec<Report>) -> Self {
+        round_from_reports(reports)
+    }
+}
+
+/// [`probe_round_with_policy`], or [`probe_public_round_with_policy`] with
+/// `public_only`, that hands `observe` every report as soon as it is known.
+///
+/// cancel-safe: yes — dropping it ends the probes in flight and nothing else;
+/// what was observed stands.
+pub async fn probe_round_observed<F: FnMut(&Report)>(
+    bridges: Vec<BridgeLine>,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+    public_only: bool,
+    observe: F,
+) -> ProbeRound {
+    let source = if public_only {
+        super::Source::Public
+    } else {
+        super::Source::Owner
+    };
+    let reports = probe_batch(
+        bridges,
+        per_bridge_timeout,
+        resolver_policy,
+        source,
+        observe,
+    )
+    .await;
+    round_from_reports(reports)
 }
 
 /// Probe `bridges`, log a summary, and report both the live ones and the ones

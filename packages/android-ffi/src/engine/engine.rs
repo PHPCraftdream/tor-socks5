@@ -959,7 +959,7 @@ pub(crate) mod watchdog;
 
 #[path = "engine_origins.rs"]
 mod origins;
-pub(crate) use origins::{mark_downloads, probe_configured};
+pub(crate) use origins::{mark_downloads, probe_configured, probe_while};
 
 use bootstrap::*;
 pub(crate) use bootstrap::{LIVE_PROBE_PORT, LIVE_PROBE_TARGET};

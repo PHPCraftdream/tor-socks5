@@ -1,8 +1,9 @@
 //! Android's handoff boundary: publish origins before exposing downloaded lines.
 use super::{BridgeHealthContext, BridgeLine, BridgesConfig};
 use anyhow::{Context, Result};
-use bridge_probe::{bridge_identity, ProbeRound};
+use bridge_probe::{bridge_identity, ProbeRound, Report};
 use bridge_store::DownloadedBridges;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -127,13 +128,49 @@ pub(crate) async fn probe_configured(
     timeout: Duration,
     health: &BridgeHealthContext,
 ) -> Result<ProbeRound> {
-    let path = config_path(health.config_path.clone())?;
-    let origins = tokio::task::spawn_blocking(move || DownloadedBridges::load(&path))
-        .await
-        .context("bridge provenance reader failed")??;
-    Ok(origins
+    Ok(load_origins(health)
+        .await?
         .probe(bridges, timeout, health.resolver_policy)
         .await)
+}
+
+/// Probes until every bridge is done or `keep_going`, asked after each one,
+/// says no. Returns the bridges that were probed and what that showed; a bridge
+/// cut off in flight is in neither, so its health stays as it was.
+///
+/// cancel-safe: only reads evidence and probes; no handoff or health writes.
+pub(crate) async fn probe_while(
+    bridges: Vec<BridgeLine>,
+    timeout: Duration,
+    health: &BridgeHealthContext,
+    mut keep_going: impl FnMut(&Report) -> bool,
+) -> Result<(Vec<BridgeLine>, ProbeRound)> {
+    let origins = load_origins(health).await?;
+    let reports = RefCell::new(Vec::with_capacity(bridges.len()));
+    let stopped = Cell::new(false);
+    let stop = tokio::sync::Notify::new();
+    let probes = origins.probe_observed(bridges, timeout, health.resolver_policy, |report| {
+        reports.borrow_mut().push(report.clone());
+        // More results can be ready at once; the answer "no" is asked for only once.
+        if !stopped.get() && !keep_going(report) {
+            stopped.set(true);
+            stop.notify_one();
+        }
+    });
+    tokio::select! {
+        _ = probes => {}
+        () = stop.notified() => {}
+    }
+    let reports = reports.into_inner();
+    let probed = reports.iter().map(|report| report.bridge.clone()).collect();
+    Ok((probed, ProbeRound::from_reports(reports)))
+}
+
+async fn load_origins(health: &BridgeHealthContext) -> Result<DownloadedBridges> {
+    let path = config_path(health.config_path.clone())?;
+    tokio::task::spawn_blocking(move || DownloadedBridges::load(&path))
+        .await
+        .context("bridge provenance reader failed")?
 }
 
 #[cfg(test)]
@@ -220,5 +257,84 @@ mod tests {
             .await
             .is_err());
         drop(stop_tx);
+    }
+
+    fn loopback(port: u16, tail: usize) -> BridgeLine {
+        format!("127.0.0.1:{port} ABCDEF0123456789ABCDEF0123456789ABCD{tail:04X}")
+            .parse()
+            .expect("fixture")
+    }
+
+    fn health_in(dir: &std::path::Path) -> BridgeHealthContext {
+        BridgeHealthContext {
+            config_path: Some(dir.join("test.ktav")),
+            bridges_cfg: BridgesConfig::default(),
+            resolver_policy: Default::default(),
+            stop: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn every_probed_bridge_is_reported_once() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bridges: Vec<_> = (0..5).map(|i| loopback(port, i)).collect();
+        let mut seen = Vec::new();
+        let (probed, round) = probe_while(
+            bridges.clone(),
+            Duration::from_secs(5),
+            &health_in(dir.path()),
+            |report| {
+                seen.push(report.bridge.to_string());
+                true
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(round.alive.len(), bridges.len());
+        let sorted = |lines: Vec<String>| {
+            let mut lines = lines;
+            lines.sort();
+            lines
+        };
+        let wanted = sorted(bridges.iter().map(ToString::to_string).collect());
+        assert_eq!(sorted(seen), wanted);
+        assert_eq!(
+            sorted(probed.iter().map(ToString::to_string).collect()),
+            wanted
+        );
+    }
+
+    /// The silent bridge never answers, so only the stop can end the check in time.
+    #[tokio::test]
+    async fn a_stopped_check_keeps_the_finished_bridges_only() {
+        let dir = tempfile::tempdir().expect("fixture directory");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let alive = loopback(listener.local_addr().unwrap().port(), 0);
+        // TEST-NET-1 (RFC 5737): nothing answers there.
+        let silent: BridgeLine = "192.0.2.1:9 ABCDEF0123456789ABCDEF0123456789ABCDFFFF"
+            .parse()
+            .expect("fixture");
+        let mut asked = 0;
+        let (probed, round) = tokio::time::timeout(
+            Duration::from_secs(60),
+            probe_while(
+                vec![alive.clone(), silent],
+                Duration::from_secs(3600),
+                &health_in(dir.path()),
+                |report| {
+                    asked += 1;
+                    !report.is_reachable()
+                },
+            ),
+        )
+        .await
+        .expect("the stop ends the check")
+        .unwrap();
+        // A network that refuses 192.0.2.1 at once may finish it first.
+        assert!(probed.contains(&alive));
+        assert_eq!(round.alive.len(), 1);
+        assert_eq!(asked, probed.len());
     }
 }
