@@ -101,8 +101,10 @@ class ShInstallRegressionTests(unittest.TestCase):
         paths = []
         for name, binary, config in configs:
             path = os.path.join(config_dir, names[len(paths)])
+            # The binary registers its canonical path (lifecycle/autostart).
+            program = os.path.realpath(binary)
             with open(path, "wb") as stream:
-                stream.write(self.make_registration(os_name, binary, config))
+                stream.write(self.make_registration(os_name, program, config))
             paths.append(path)
         return paths
 
@@ -192,6 +194,23 @@ class ShInstallRegressionTests(unittest.TestCase):
                 self.assertTrue(os.path.exists(binary))
                 self.assertTrue(os.path.exists(os.path.join(
                     dest, ".tor-socks5-installer-state")))
+
+    def test_uninstall_through_symlinked_directory_sees_registration(self):
+        for os_name in ("Linux", "Darwin"):
+            with self.subTest(os=os_name):
+                ctx = self.source(os_name=os_name)
+                real = os.path.join(ctx["home"], "real bin")
+                os.makedirs(real)
+                dest = os.path.join(ctx["home"], "linked bin")
+                os.symlink(real, dest)
+                binary = self.install_for_uninstall_check(ctx, dest)
+                self.register(ctx, os_name, [("current", binary, "linked.ktav")])
+                stop_log = self.use_stop_mock(ctx, binary, "linked-" + os_name)
+                p = self.install(ctx, "--uninstall", "--install-dir", dest)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(b"linked.ktav", p.stderr)
+                self.assertFalse(os.path.exists(stop_log))
+                self.assertTrue(os.path.exists(binary))
 
     def test_uninstall_refuses_single_custom_config_before_stop(self):
         for os_name in ("Linux", "Darwin"):
