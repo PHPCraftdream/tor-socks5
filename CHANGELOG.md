@@ -35,6 +35,7 @@ The first published build of the 0.3 series: 0.3.0 was tagged, but its release w
 - A repeated connection through the same proxy pool no longer rebuilds the pool identity.
 - Uninstall refuses while autostart entries of other configs point at the binary; publishing a release refuses surplus assets and checks the packaged archives; a custom mirror needs an explicit version.
 - Release: the source archives built on Windows hold the same bytes as on Linux and macOS, so the publish check no longer refuses them.
+- Windows installer: it no longer depends on `Get-FileHash`, which Windows PowerShell does not find when it inherited the module path of PowerShell 7.
 
 ## [0.3.0] - 2026-12-29
 

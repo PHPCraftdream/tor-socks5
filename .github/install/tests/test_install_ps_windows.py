@@ -252,6 +252,31 @@ class PowerShellWindowsSliceTests(_PowerShellHarness):
             os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
         return ctx
 
+    def test_install_under_inherited_pwsh_module_path(self):
+        # Windows PowerShell, запущенный из pwsh 7 через промежуточный процесс,
+        # наследует его PSModulePath (так запускает установщик релизная проверка).
+        self.for_each_engine()
+        clean = {key: value for key, value in os.environ.items()
+                 if key.upper() != "PSMODULEPATH"}
+        probe = fx.run_cmd([shutil.which("pwsh"), "-NoProfile", "-NonInteractive",
+                            "-Command", "$env:PSModulePath"], env=clean)
+        self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+        inherited = probe.stdout.decode("utf-8", "replace").strip()
+        self.assertTrue(any(
+            "windowspowershell" not in entry.lower() and os.path.isdir(
+                os.path.join(entry, "Microsoft.PowerShell.Utility"))
+            for entry in inherited.split(";")), inherited)
+        src, _ = self.make_fromdir([{"name": "tor-socks5.exe"}],
+                                   sums=lambda d: fx.checksum_text(
+                                       d, self.fromdir_zip_name()))
+        dest = self.area.subdir("dest-inherited-modules")
+        p = self.ps_run(self.build_fromdir(), dest, engine="powershell",
+                        env_extra={"PSModulePath": inherited},
+                        extra_args=["-FromDir", src, "-NoAddToPath"])
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(fx.file_bytes(
+            os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+
     def uninstall(self, engine, dest, stop_behavior=None, quiet=False,
                   destructive_default_config=None, env_extra=None):
         ctx = self.build_fromdir()
