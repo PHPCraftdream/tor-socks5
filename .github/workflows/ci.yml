@@ -428,6 +428,9 @@ jobs:
       - name: validate-tag.sh + publish.sh offline suite (gh stub, real jq/sha256sum/stat)
         run: python3 -I .github/install/tests/test_release.py
         shell: bash
+      - name: Lagging release list regression
+        run: python3 -I .github/release/tests/test_publish_list_lag.py
+        shell: bash
       - name: Project archive regression
         run: python3 -I .github/release/tests/test_project_archive.py
         shell: bash
