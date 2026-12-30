@@ -329,16 +329,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\install.ps1'
   `v0.3.0` are equivalent).
 - Alternative source: `--base-url <url>` / `-BaseUrl <url>` (or `TOR_SOCKS5_BASE_URL`)
   points the installer at an HTTP(S) URL, a `file://` URL or a local directory with
-  the same flat filenames. A custom base URL **requires an explicit version**
-  (`--version` / `-Version` or `TOR_SOCKS5_VERSION`); the latest stable release is
-  resolved only for the default source (official GitHub releases).
+  the same flat filenames. **Every custom base requires an explicit version**
+  (`--version` / `-Version` or `TOR_SOCKS5_VERSION`), including `file://` and local
+  directory bases. Only the default official GitHub release source resolves the latest
+  stable release automatically.
 - Offline installation: `--from-dir <dir>` / `-FromDir <dir>` (or `TOR_SOCKS5_FROM_DIR`)
   installs from a local directory containing the archive and its checksum file(s).
   Checksums are mandatory there too: a `SHA256SUMS` manifest is preferred, with the
   legacy per-asset `.sha256` files as fallback when the manifest is absent — a
-  directory without any checksum fails the installation (fail-closed). The
-  version must be given explicitly, or a single suitable version in the directory is
-  used; `--from-dir` infers available assets from the directory contents and works
+  directory without any checksum fails the installation (fail-closed). Give an
+  explicit version, or `--from-dir` alone may infer it only when exactly one suitable
+  version is present; this is the only source mode that infers a version and works
   fully offline. `--from-dir` and `--base-url` are mutually exclusive.
 - Checksums: a `SHA256SUMS` manifest is preferred; the legacy per-asset `.sha256`
   files are used only when the manifest is absent. Verification fails closed for
@@ -354,17 +355,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\install.ps1'
 - Quiet/help: `--quiet` / `-Quiet` suppresses progress output; `--help` / `-Help`
   prints usage. On Windows, `-Proxy <url>` routes the download through a proxy.
 - Uninstall: `--uninstall` (POSIX) / `-Uninstall` (Windows) removes the installed
-  binary (and tracked licenses). The running instance is stopped first
-  (`<binary> disable --now`, which also removes the per-user autostart
-  registration; the stop has no opt-out). On POSIX a stop
-  failure — including an old binary without the `stop` subcommand — aborts the
-  removal (stop the instance manually, then retry). On Windows a legacy release
+  binary (and tracked licenses). Before stopping anything, the uninstaller checks
+  for matching per-user autostart registrations for this executable (XDG autostart
+  or LaunchAgents on POSIX; current-user startup registrations on Windows). If any
+  remain, uninstall is refused. It does not remove or disable registrations on
+  your behalf, and unrelated registrations for other executables are left alone.
+  With registrations cleared, it only attempts to stop the default-config
+  instance; it does not blindly disable an autostart registration. For each
+  matching config, manually run the installed binary with that exact
+  config and `disable --now`, for example
+  `<installed-binary> --config "<config-path>" disable --now`, then retry uninstall.
+  The uninstaller's stop attempt uses the default config only; also manually stop
+  any running instance launched with a custom config that has no registration.
+  An OS service is separate and must be stopped and uninstalled through
+  `tor-socks5 service` first. On POSIX, a stop failure — including an old binary
+  without the `stop` subcommand — aborts removal. For that legacy POSIX case,
+  stop instances manually, upgrade the installation in place to a compatible
+  installer-managed release, then retry uninstall. On Windows, a legacy release
   that runs but exits with code 2 (it predates the `stop` subcommand) is
-  treated as "not running" and removal proceeds, but a binary that cannot be
-  launched at all aborts the removal, and a genuine stop failure keeps the
-  binary. The PATH
-  line/entry the installer added is removed again; configuration, users, logs and
-  data are never deleted.
+  treated as not running; a binary that cannot be launched or a genuine stop
+  failure keeps the binary. The PATH line/entry the installer added is removed
+  again; configuration, users, logs and data are never deleted.
 - Profiles (POSIX shell startup files and the Windows user PATH): on both
   platforms the install directory is added to the PATH **by default**. On POSIX
   one marker-commented line is appended to the shell startup files `~/.profile`
@@ -399,7 +410,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File '.\install.ps1'
   running process may be collected later.
 - Replacement on Windows is a transaction with rollback (the backup is restored on failure), not
   an atomic replacement: in theory, there may be a brief interval with no executable at the canonical path.
-- GNU is selected only for the known legacy latest release `v0.2.0`, only on x86_64, and only if `getconf GNU_LIBC_VERSION` explicitly confirms glibc; otherwise, the installer stops. For new Linux releases, the installer always requests a static musl archive for x86_64/aarch64, regardless of libc detection (including an unknown libc); GNU archives are available for manual download.
+- GNU is selected only for the known legacy latest release `v0.2.0`, only on x86_64, and only if `getconf GNU_LIBC_VERSION` explicitly confirms glibc; otherwise, the installer stops. **`v0.2.0` is reserved for that existing legacy release and must not be reused for a new release/tag.** For new Linux releases, the installer always requests a static musl archive for x86_64/aarch64, regardless of libc detection (including an unknown libc); GNU archives are available for manual download.
 - Legacy latest handling is limited to `v0.2.0`: other historical Linux assets are not assumed to exist, and installation fails if they are missing. The installer does not run the downloaded binary; SHA256 and the archive structure are checked before replacing the destination, and network/TLS/checksum failures do not cause a switch to another target.
 - Static musl binaries usually work on GNU and musl userspaces, but require a compatible Linux kernel and CPU; no minimum kernel version or support for older hardware is promised. GNU archives depend on the build runner's glibc baseline (no minimum version is pinned).
 
@@ -500,14 +511,22 @@ On Unix the command socket normally resides in that private state directory. Whe
 ### Publishing a release by tag
 
 Tags in the formats `vX.Y.Z` (stable) and `vX.Y.Z-rc.N` (prerelease) are supported;
-build metadata (`+`) and leading zeros (`v01.2.3`) are not accepted. The tag must
-**exactly equal** `v` + `[package].version` of `apps/socks5-proxy/Cargo.toml`,
-including any prerelease suffix; validation (`.github/release/validate-tag.sh`)
-fails closed on any mismatch.
+build metadata (`+`) and leading zeros (`v01.2.3`) are not accepted. **`v0.2.0`
+is reserved for the existing legacy release and must not be reused.** Derive the
+new tag from the approved release commit's `[package].version` in
+`apps/socks5-proxy/Cargo.toml`; preserve any prerelease suffix exactly. Before
+creating or pushing the tag, resolve the complete workspace dependencies using
+Cargo's `--locked` mode (without `--no-deps`), then validate the derived tag
+against that manifest with `.github/release/validate-tag.sh`. Commit the approved
+manifest and matching lockfile together before publishing.
 
 ```bash
-git tag v0.3.0
-git push origin v0.3.0
+cargo metadata --locked --format-version 1 >/dev/null && \
+version="$(python3 -c 'import tomllib; print(tomllib.load(open("apps/socks5-proxy/Cargo.toml", "rb"))["package"]["version"])')" && \
+tag="v${version}" && \
+bash .github/release/validate-tag.sh "$tag" apps/socks5-proxy/Cargo.toml && \
+git tag "$tag" && \
+git push origin "$tag"
 ```
 
 Pushing a tag **automatically runs full CI**: the release workflow invokes the
@@ -546,23 +565,39 @@ the `.github/workflows/release.yml` workflow:
   combined `SHA256SUMS` manifest);
 - re-checks the **remote tag** before publishing: the tag must exist on the
   remote and point at the commit being released;
-- first stages everything in a **draft release**; before upload, the SHA256 hashes
-  of the local archives are checked against their checksum files; the remote
-  release list is read through `gh api` only (state is `absent`, `draft`,
-  `published` or an explicit failure — never a guess); after upload, the presence,
-  sizes and status of all 29 assets are checked; then the draft is published
-  (draft → published). A leftover **draft is recovered**: all 29 assets are
-  re-uploaded to the resumed draft (`--clobber`, replacing any partial
-  leftovers) and the draft is published;
+- first stages everything in a **draft release**. Before attestation/upload, the
+  final local archive gate recomputes SHA-256 for every binary and source archive,
+  checks each sidecar byte-for-byte, and generates or verifies the combined
+  `SHA256SUMS`; source companions are also verified. Each executable archive
+  must contain exactly three flat, nonempty regular files: the target binary
+  (`tor-socks5` or `tor-socks5.exe`), `LICENSE-MIT`, and `LICENSE-APACHE`.
+  Their bytes must match the build binary and repository license inputs, and
+  Unix binaries must retain the executable bit. The archived binary's
+  `--version` output must match the tag exactly. Native offline-installer smoke
+  checks use `--from-dir`/`-FromDir` with an explicit `--version`/`-Version`,
+  verify the archive checksum, install in an isolated destination, and compare
+  the installed binary and both licenses byte-for-byte; installer PATH opt-outs
+  are passed explicitly. This smoke covers Linux musl, macOS and Windows native
+  targets, and its invocation requires `--installer-smoke`. GNU targets require
+  `--run-version --gnu-inspect` instead. After upload, a read-only remote
+  inventory check requires the exact expected asset-name set (29 assets, each
+  exactly once), uploaded status and matching sizes. Missing, duplicate,
+  unexpected or invalid assets
+  block publication; nothing is silently deleted or repaired remotely, and the
+  draft requires manual reconciliation. A leftover draft may be resumed and
+  the 29 expected assets re-uploaded, but the exact inventory check still must
+  pass before publication;
 - selection of the stable release for `/releases/latest` is left to GitHub's rules (`legacy`):
   publication does not force every new maintenance tag to become latest;
   a prerelease (`vX.Y.Z-rc.N`) is published with the prerelease flag and **never**
   becomes latest;
-- rerunning for a tag with a complete set of 29 published assets is
-  a safe no-op: files are neither overwritten nor deleted. An older complete set of
-  28 assets (without the `SHA256SUMS` manifest) is likewise treated as complete and
-  is a no-op when the manifest is absent from the intended release; a draft can have
-  its remaining assets uploaded and be published.
+- rerunning for a published tag is a safe no-op only when the expected required
+  assets are complete and uploaded. The current 29-asset set includes
+  `SHA256SUMS`; the existing published-release policy also accepts the older
+  complete 28-asset set when `SHA256SUMS` is absent. If that manifest is present,
+  it must be a single valid asset. Published files are never overwritten or
+  deleted; missing or invalid required assets are refused for manual
+  reconciliation.
 
 Rules by owner and ref: releases are built **only from tags** (the workflow has
 no branch trigger), and tags are expected to point at commits on **`main`**

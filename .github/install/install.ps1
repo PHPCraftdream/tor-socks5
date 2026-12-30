@@ -7,11 +7,12 @@
 # фиксируется в marker-файле, uninstall убирает ТОЛЬКО её. В конце установки и
 # удаления печатаются ТОЧНЫЕ команды обновления Path для ТЕКУЩЕГО терминала
 # (PowerShell-литерал экранируется; cmd-команда печатается ТОЛЬКО если каталог
-# не содержит спецсимволов cmd). Uninstall вызывает "disable --now" УСТАНОВЛЕННОГО
-# бинарника; убирать запись Path он начинает ТОЛЬКО после того, как остановка
+# не содержит спецсимволов cmd). Uninstall вызывает "stop" УСТАНОВЛЕННОГО
+# бинарника; это только останавливает процесс и НЕ меняет регистрацию автозапуска.
+# Убирать запись Path он начинает ТОЛЬКО после того, как остановка
 # и перенос бинарника прошли успешно — при сбое удаления запись Path
 # восстанавливается (rollback).
-# Legacy-бинарник (нет подкоманды "disable") моделируется как НЕнулевой код
+# Legacy-бинарник (нет подкоманды "stop") моделируется как НЕнулевой код
 # выхода 2: он логируется и удаление ПРОДОЛЖАЕТСЯ. ГЕНУИННЫЙ сбой ЗАПУСКА
 # (исключение Start-Process, неисполняемый файл) и ГЕНУИННЫЙ сбой остановки
 # (ненулевой код, таймаут) прерывают удаление: бинарник сохраняется.
@@ -71,17 +72,17 @@ function Show-PathRemovalInstructions([string]$DirPath) {
 function Invoke-BinaryStopSafely([string]$BinaryPath) {
     # Возвращает $true, когда удаление можно продолжать:
     #  - бинарника нет — останавливать нечего;
-    #  - LEGACY-бинарник без подкоманды "disable": процесс стартовал и вернул
+    #  - LEGACY-бинарник без подкоманды "stop": процесс стартовал и вернул
     #    НЕнулевой код 2 — это модель отсутствующей подкоманды, процесс с таким
     #    файлом не является запущенной службой; логируется, удаление продолжается;
-    #  - "disable --now" отработал с кодом 0.
+    #  - команда "stop" отработала с кодом 0.
     # ГЕНУИННЫЙ сбой ЗАПУСКА (Start-Process выбросил исключение — неисполняемый
     # файл и т.п.) и ГЕНУИННЫЙ сбой остановки (любой другой ненулевой код,
     # таймаут) возвращают $false: удаление прерывается, бинарник НЕ удаляется.
     if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) { return $true }
-    Info "Останавливаю запущенный экземпляр (если он есть): $BinaryPath disable --now"
+    Info "Останавливаю запущенный экземпляр (если он есть): $BinaryPath stop"
     $proc = $null
-    try { $proc = Start-Process -FilePath $BinaryPath -ArgumentList @('disable', '--now') -WindowStyle Hidden -PassThru }
+    try { $proc = Start-Process -FilePath $BinaryPath -ArgumentList @('stop') -WindowStyle Hidden -PassThru }
     catch { Info "запуск остановки невозможен — удаление прервано: $($_.Exception.Message)"; return $false }
     try {
         if (-not $proc.WaitForExit(300000)) {
@@ -89,7 +90,7 @@ function Invoke-BinaryStopSafely([string]$BinaryPath) {
             return $false
         }
         $code = [int]$proc.ExitCode
-        if ($code -eq 2) { Info 'остановка вернула код 2 (legacy-бинарник без подкоманды disable) — продолжаю удаление'; return $true }
+        if ($code -eq 2) { Info 'остановка вернула код 2 (legacy-бинарник без подкоманды stop) — продолжаю удаление'; return $true }
         if ($code -ne 0) { Info "остановка вернула код $code — сервис не остановлен, удаление прервано"; return $false }
         Info 'сервис остановлен'
         return $true
@@ -122,11 +123,14 @@ function Show-Help {
                фиксируется в marker-файле и убирается при -Uninstall)
   -Quiet       только ошибки
   -Uninstall   остановить запущенный экземпляр установленным бинарником
-               ("disable --now", как в install.sh; генуинный сбой запуска
-               или остановки — ненулевой код (кроме 2 = legacy-бинарник
-               без "disable") или таймаут — ПРЕРЫВАЕТ удаление, бинарник
-               сохраняется) и удалить только файлы,
-               записанные в marker-файле установщика
+               (только "stop", без изменения регистраций автозапуска;
+               генуинный сбой запуска или остановки — ненулевой код
+               (кроме 2 = legacy-бинарник без "stop") или таймаут —
+               ПРЕРЫВАЕТ удаление, бинарник сохраняется) и удалить только файлы,
+               записанные в marker-файле установщика. Если для бинарника
+               остались регистрации автозапуска, удаление отклоняется ДО stop,
+               без изменения регистраций; отключите каждую командой disable
+               для соответствующей конфигурации.
   -Help        эта справка
 
 Переменные окружения: TOR_SOCKS5_VERSION, TOR_SOCKS5_INSTALL_DIR,
@@ -560,6 +564,7 @@ function Main {
     $script:Tag = ''; $script:Release = $null; $script:ArchiveName = ''
     if ($source.kind -eq 'dir') {
         if ($Version) { $script:Tag = Resolve-VersionTag $Version }
+        elseif ($BaseUrl) { Fail '-BaseUrl требует явный -Version (версия не выводится из зеркального каталога)' }
         else { $script:Tag = Get-InferredTagFromDir $source.base }
     }
     elseif ($source.kind -eq 'url') {
@@ -727,6 +732,53 @@ function Main {
         }
     }
 }
+function Get-RunExecutableComparisonPath([string]$Path) {
+    if ($Path.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+        $Path = '\\' + $Path.Substring(8)
+    }
+    elseif ($Path.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase)) {
+        $Path = $Path.Substring(4)
+    }
+    return Get-NormalizedPathSegment $Path $false
+}
+function Get-RunRegistrationsForBinary([string]$BinaryPath) {
+    $target = Get-RunExecutableComparisonPath $BinaryPath
+    if (-not $target) { return @() }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run', $false)
+    if (-not $key) { return @() }
+    try {
+        $registrationsFound = @()
+        foreach ($name in $key.GetValueNames()) {
+            $command = [string]$key.GetValue($name, '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $quoted = [regex]::Matches($command, '"([^"]*)"')
+            if ($quoted.Count -eq 0 -or $quoted[0].Index -ne 0) { continue }
+            if ((Get-RunExecutableComparisonPath $quoted[0].Groups[1].Value) -ne $target) { continue }
+            $config = ''
+            if ($command -match '\A"[^"\r\n]+"(?: "[^"\r\n]*")*\z' -and
+                $quoted.Count -ge 3 -and $quoted[1].Groups[1].Value -ceq '--config') {
+                $config = $quoted[2].Groups[1].Value
+            }
+            $registrationsFound += @{ name = [string]$name; config = $config }
+        }
+        return @($registrationsFound)
+    }
+    finally { $key.Dispose() }
+}
+function Assert-NoRunRegistrationsForBinary([string]$BinaryPath) {
+    $registrations = @(Get-RunRegistrationsForBinary $BinaryPath)
+    if ($registrations.Count -eq 0) { return }
+    $guidance = @()
+    foreach ($registration in $registrations) {
+        if ($registration.config) {
+            $command = '& ' + (ConvertTo-PsSingleQuoted $BinaryPath) + ' --config ' + (ConvertTo-PsSingleQuoted $registration.config) + ' disable --now'
+            $guidance += "Config: $($registration.config)`r`n  Disable this registration: $command"
+        }
+        else {
+            $guidance += "Could not parse HKCU Run registration '$($registration.name)'; inspect its config manually before uninstall."
+        }
+    }
+    Fail ('Remaining per-user HKCU Run registrations reference this executable; uninstall refused before stop. No registration was changed; disable each with its matching config explicitly before uninstall.' + "`r`n" + ($guidance -join "`r`n"))
+}
 function Invoke-Uninstall([string]$DestDir) {
     $destPath = Join-Path $DestDir $BinName
     $licensesDir = Join-Path $DestDir $LicenseDirName
@@ -738,7 +790,8 @@ function Invoke-Uninstall([string]$DestDir) {
             Fail 'нечего удалять: marker-файл установщика не найден'
         }
         $marker = Read-MarkerFile $markerPath
-        if (-not (Invoke-BinaryStopSafely $destPath)) { Fail ('не удалось остановить экземпляр (& ' + (ConvertTo-PsSingleQuoted $destPath) + ' disable --now) — бинарник НЕ удалён; остановите его вручную (& ' + (ConvertTo-PsSingleQuoted $destPath) + ' disable --now) и повторите -Uninstall') }
+        Assert-NoRunRegistrationsForBinary $destPath
+        if (-not (Invoke-BinaryStopSafely $destPath)) { Fail ('не удалось остановить экземпляр (& ' + (ConvertTo-PsSingleQuoted $destPath) + ' stop) — бинарник НЕ удалён; остановите его вручную (& ' + (ConvertTo-PsSingleQuoted $destPath) + ' stop) и повторите -Uninstall') }
         if (Test-ReparseDirectory $licensesDir) { Fail "каталог лицензий является reparse point — отказ работать с ним: $licensesDir" }
         $exeBack = $null
         $pathRemoved = $false

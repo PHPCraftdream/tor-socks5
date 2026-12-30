@@ -233,7 +233,10 @@ def main():
                 a["state"] = st
                 break
         else:
-            # numeric asset id + state + числовой размер, как в реальном API
+            injected = state.get("inject_asset_after_first_upload")
+            if injected is not None and not state.get("asset_injected"):
+                assets.append(dict(injected))
+                state["asset_injected"] = True
             aid = state.get("next_asset_id", 500)
             state["next_asset_id"] = aid + 1
             assets.append({"id": aid, "name": name, "size": size,

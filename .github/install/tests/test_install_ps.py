@@ -12,6 +12,7 @@ test_install_ps_windows.py — общий harness _PowerShellHarness лежит 
 
 import json
 import os
+import pathlib
 import shutil
 import sys
 import unittest
@@ -588,6 +589,51 @@ class PowerShellInstallTests(_PowerShellHarness):
                                 extra_args=["-FromDir", src,
                                             "-Version", "1.0.0"])
                 self.assertNotEqual(p.returncode, 0)
+                self.assertEqual(self.ps_log(ctx), [])
+
+    def local_base_url(self, src):
+        path = pathlib.Path(src).resolve().as_posix()
+        return "file:///" + path.lstrip("/")
+
+    def test_baseurl_requires_version_without_network(self):
+        src, _ = self.make_fromdir(
+            [{"name": "tor-socks5.exe"}],
+            sums=lambda d: fx.checksum_text(d, self.fromdir_zip_name()))
+        file_url = self.local_base_url(src)
+        local_bases = [("file", file_url), ("directory", src)]
+        for engine in self.for_each_engine():
+            for label, base in [("https", self.MIRROR)] + local_bases:
+                with self.subTest(engine=engine, source=label):
+                    ctx = self.build_fromdir()
+                    dest = self.area.subdir("missing-version-%s-%s" % (label, engine))
+                    p = self.ps_run(ctx, dest, engine=engine,
+                                    extra_args=["-BaseUrl", base])
+                    self.assertNotEqual(p.returncode, 0)
+                    self.assertIn("явный -Version", (p.stdout + p.stderr).decode("utf-8", "replace"))
+                    self.assertEqual(self.ps_log(ctx), [])
+
+    def test_local_baseurl_explicit_version_and_fromdir_inference_are_offline(self):
+        src, _ = self.make_fromdir(
+            [{"name": "tor-socks5.exe"}],
+            sums=lambda d: fx.checksum_text(d, self.fromdir_zip_name()))
+        file_url = self.local_base_url(src)
+        local_bases = [("file", file_url), ("directory", src)]
+        for engine in self.for_each_engine():
+            for label, base in local_bases:
+                with self.subTest(engine=engine, source=label):
+                    ctx = self.build_fromdir()
+                    dest = self.area.subdir("local-base-%s-%s" % (label, engine))
+                    p = self.ps_run(ctx, dest, engine=engine,
+                                    extra_args=["-BaseUrl", base, "-Version", "9.8.7"])
+                    self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                    self.assertEqual(fx.file_bytes(os.path.join(dest, "tor-socks5.exe")), fx.MARKER)
+                    self.assertEqual(self.ps_log(ctx), [])
+            with self.subTest(engine=engine, source="fromdir-inferred"):
+                ctx = self.build_fromdir()
+                dest = self.area.subdir("fromdir-inferred-" + engine)
+                p = self.ps_run(ctx, dest, engine=engine, extra_args=["-FromDir", src])
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("релиз v9.8.7", p.stdout.decode("utf-8", "replace"))
                 self.assertEqual(self.ps_log(ctx), [])
 
     # --- -Version / -Quiet / -Help ----------------------------------------

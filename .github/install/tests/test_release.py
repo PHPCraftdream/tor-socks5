@@ -940,7 +940,7 @@ class ReleaseWorkflowWiring(unittest.TestCase):
                 ("--repo-root .", "--repo-root wrong"),
                 ("--artifacts-dir .", "--artifacts-dir wrong"),
                 ('--vendor-root "$VENDOR_ROOT"', '--vendor-root wrong'),
-                ('--tag "$GH_REF_NAME"', '--tag wrong'),
+                ('--tag "$GH_REF_NAME" --commit', '--tag wrong --commit'),
                 ('--commit "$SOURCE_COMMIT"', '--commit wrong'),
                 ('--target "$SOURCE_TARGET"', '--target wrong')):
             with self.subTest(binding=old), self.assertRaises(AssertionError):

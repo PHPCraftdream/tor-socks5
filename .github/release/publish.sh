@@ -302,7 +302,7 @@ if [ "$PREFLIGHT" = "true" ] && [ "$state" != "published" ]; then
 fi
 
 # === Общая проверка ассетов по ответу API ===
-# For EACH of the 28 expected names: exactly one asset, .size is a number > 0,
+# For EACH of the 29 expected names: exactly one asset, .size is a number > 0,
 # and .state == "uploaded". Argument: report (JSON release, stdin).
 # Output: list of "bad" names (empty string means everything is valid).
 check_assets() {
@@ -319,6 +319,21 @@ check_assets() {
         | $n ]
     | join(", ")
   ' || fail "не удалось проверить ассеты (jq)"
+}
+
+check_draft_names() {
+  local report="$1" names="$2" exact="$3"
+  printf '%s' "$report" | jq -r --argjson names "$names" --arg exact "$exact" '
+    if ((.assets // []) | type) != "array" then error("assets is not an array") else
+      [.assets[] | .name] as $actual
+      | [$actual[] as $n | select(($names | index($n)) == null) | $n] as $unexpected
+      | if any(.assets[]; (.name | type) != "string") then "draft contains an asset without a string name"
+        elif ($actual | length) != ($actual | unique | length) then "draft contains duplicate asset names"
+        elif ($unexpected | length) > 0 then "draft contains unexpected asset names: " + ($unexpected | join(", "))
+        elif $exact == "true" and (($actual | sort) != ($names | sort)) then "draft asset inventory is incomplete"
+        else "" end
+    end
+  ' || fail "не удалось проверить точный список имён ассетов (jq)"
 }
 
 # For a DRAFT after upload, each asset's API size must match the local file
@@ -367,6 +382,10 @@ upload_and_publish() {
     and (.prerelease | type) == "boolean"
   ' >/dev/null || fail "перед upload релиз не является draft с ожидаемым id/tag — прерываем БЕЗ загрузки"
 
+  # Existing partial drafts may be resumed, but unknown/duplicate names are unsafe.
+  bad="$(check_draft_names "$report" "$names_json" false)"
+  [ -z "$bad" ] || fail "перед upload: $bad — мутации запрещены"
+
   for f in $expected_files; do
     gh release upload "$TAG" "$ARTIFACTS_DIR/$f" --clobber --repo "$REMOTE_REPO" \
       || fail "не удалось загрузить ассет $f (релиз остался в draft, latest не изменён)"
@@ -379,6 +398,8 @@ upload_and_publish() {
     .id == $id and .tag_name == $tag and (.draft | type) == "boolean" and .draft == true
     and (.prerelease | type) == "boolean"
   ' >/dev/null || fail "после загрузки релиз не является draft с ожидаемым id/tag"
+  bad="$(check_draft_names "$report" "$names_json" true)"
+  [ -z "$bad" ] || fail "проверка точного инвентаря ассетов не пройдена: $bad (релиз остался в draft, latest не изменён)"
   bad="$(check_assets "$report" "$names_json")"
   [ -z "$bad" ] || fail "проверка ассетов не пройдена: $bad (релиз остался в draft, latest не изменён)"
   bad="$(check_asset_sizes "$report" "$sizes_json")"
@@ -399,11 +420,13 @@ upload_and_publish() {
   printf '%s' "$body" | gh api --method PATCH "repos/$REMOTE_REPO/releases/$release_id" --input - \
     || fail "PATCH публикации не удался; НЕ утверждаем, что релиз остался draft — сервер мог применить изменение до сбоя сети; безопасный повторный запуск распознает published и сделает no-op"
 
-  # Readback: the server must confirm draft=false, class, and all 28 assets.
+  # Readback: the server must confirm draft=false, class, and all 29 assets.
   report="$(gh api "repos/$REMOTE_REPO/releases/$release_id")" \
     || fail "не удалось перечитать релиз после PATCH"
   # Typed-сравнение через jq (не shell-текст): id/tag/draft=false/prerelease.
   verify_release_obj "$report" "$release_id"
+  bad="$(check_draft_names "$report" "$names_json" true)"
+  [ -z "$bad" ] || fail "PATCH readback: точный инвентарь ассетов не пройден: $bad"
   bad="$(check_assets "$report" "$names_json")"
   [ -z "$bad" ] || fail "readback: проверка ассетов не пройдена: $bad"
   bad="$(check_asset_sizes "$report" "$sizes_json")"
