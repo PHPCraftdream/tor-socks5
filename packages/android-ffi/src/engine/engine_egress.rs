@@ -64,7 +64,8 @@ impl EgressConnector for RoutedTor {
                     .context("post proxy connect failed")?
             }
             None => RoutedStream::from(
-                TorTunnel::connect(&self.tunnel, target.host, target.port)
+                self.tunnel
+                    .connect_isolated(target.host, target.port, None)
                     .await
                     .context("Tor connect failed")?,
             ),

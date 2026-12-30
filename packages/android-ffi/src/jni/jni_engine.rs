@@ -366,7 +366,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
         };
 
         // 8. Build Settings
-        let settings = main_engine_settings(
+        let mut settings = main_engine_settings(
             parsed_bridges.bridges,
             pt_binary,
             state_dir,
@@ -374,6 +374,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             cfg.tor.circuit_hops,
             pre_endpoint,
         );
+        settings.exit_country = cfg.tor.exit_country.map(|code| code.as_str().to_owned());
         let block_onion = cfg.security.block_onion;
         // Owned-копия для потока: `cfg` локален и не живёт в 'static.
         let allowed_clients = cfg.security.client_access.allowed_clients.clone();

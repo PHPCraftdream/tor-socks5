@@ -10,6 +10,59 @@ pub struct TorConfig {
     /// How many primary guards (bridges) client circuits spread over; 1..=3 are permitted. Default `1` is arti's stock single-guard behavior.
     #[serde(deserialize_with = "guard_spread")]
     pub guard_spread: u8,
+    /// Country whose exit relays carry client traffic; absent or empty means any. Strict: with no usable exit there, connections fail.
+    #[serde(
+        deserialize_with = "exit_country",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub exit_country: Option<ExitCountry>,
+}
+
+/// A two-letter country code in upper case.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ExitCountry([u8; 2]);
+
+impl ExitCountry {
+    /// The code, such as `DE`.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.0).expect("two ASCII letters")
+    }
+}
+
+impl std::fmt::Debug for ExitCountry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ExitCountry {
+    type Err = &'static str;
+
+    fn from_str(code: &str) -> Result<Self, Self::Err> {
+        match code.as_bytes() {
+            [a, b] if a.is_ascii_alphabetic() && b.is_ascii_alphabetic() => {
+                Ok(Self([a.to_ascii_uppercase(), b.to_ascii_uppercase()]))
+            }
+            _ => Err("tor.exit_country must be a two-letter country code such as DE"),
+        }
+    }
+}
+
+impl Serialize for ExitCountry {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+fn exit_country<'de, D>(deserializer: D) -> Result<Option<ExitCountry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let code = String::deserialize(deserializer)?;
+    if code.is_empty() {
+        return Ok(None);
+    }
+    code.parse().map(Some).map_err(serde::de::Error::custom)
 }
 
 fn circuit_hops<'de, D>(deserializer: D) -> Result<u8, D::Error>
@@ -49,6 +102,7 @@ impl Default for TorConfig {
         Self {
             circuit_hops: 3,
             guard_spread: 1,
+            exit_country: None,
         }
     }
 }
@@ -139,6 +193,53 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    #[test]
+    fn tor_exit_country_is_absent_by_default_and_when_empty() {
+        for text in [
+            "listen: 127.0.0.1:1080\n",
+            "tor: {}\n",
+            "tor.exit_country:\n",
+        ] {
+            let cfg: Config = ktav::from_str(text).expect("parses");
+            assert_eq!(cfg.tor.exit_country, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn tor_exit_country_takes_two_letters_and_refuses_the_rest() {
+        for code in ["de", "DE", "dE"] {
+            let cfg: Config = ktav::from_str(&format!("tor.exit_country: {code}\n")).unwrap();
+            assert_eq!(cfg.tor.exit_country.unwrap().as_str(), "DE");
+        }
+        for code in ["D", "DEU", "??", "49", "Германия"] {
+            let err = ktav::from_str::<Config>(&format!("tor.exit_country: {code}\n"))
+                .expect_err("invalid code must fail");
+            assert!(
+                format!("{err:#}").contains("exit_country"),
+                "{code}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn tor_exit_country_roundtrips_through_write() {
+        let dir =
+            std::env::temp_dir().join(format!("tor-exit-country-roundtrip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test directory");
+        let path = dir.join("tor-socks5.ktav");
+        for country in [None, Some("NL".parse().unwrap())] {
+            let mut cfg = Config::default();
+            cfg.tor.exit_country = country;
+            cfg.write(&path).expect("write");
+            let loaded = Config::load_with_override(Some(&path))
+                .expect("load")
+                .into_config();
+            assert_eq!(loaded.tor.exit_country, country);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

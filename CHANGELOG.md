@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `tor.exit_country` sends client traffic only through exits of one country (`DE`, `NL`, ...). It is strict: with no usable exit there, connections fail instead of leaving from another country. The country data is built in and adds about 8 MB.
 - Android: `nativeProbeBridges` reports every checked bridge while the check runs and can be stopped, keeping what it found so far.
 
 ## [0.3.2] - 2026-12-30

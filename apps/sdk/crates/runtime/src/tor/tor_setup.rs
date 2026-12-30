@@ -56,6 +56,7 @@ fn settings_for_config(cfg: &Config) -> Settings {
     Settings {
         circuit_hops: cfg.tor.circuit_hops,
         guard_spread: cfg.tor.guard_spread,
+        exit_country: cfg.tor.exit_country.map(|code| code.as_str().to_owned()),
         // proxy-config validation guarantees all enabled services agree on
         // the value, so any enabled entry is representative.
         service_circuit_hops: cfg

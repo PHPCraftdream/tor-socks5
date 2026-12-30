@@ -64,7 +64,7 @@ use override_patterns::override_patterns;
 mod bridge_source_debug;
 #[path = "layout/tor.rs"]
 mod tor;
-pub use tor::TorConfig;
+pub use tor::{ExitCountry, TorConfig};
 mod user_default;
 
 /// Реэкспорт, чтобы обвязке auth/dns-server/CLI/FFI хватало одного пути

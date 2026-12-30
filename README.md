@@ -690,6 +690,11 @@ tor.circuit_hops: 3
 ## anonymity. See docs/guide/bridges.md.
 tor.guard_spread: 1
 
+## Exit country: a two-letter code such as DE. Client traffic then leaves Tor only
+## from exits in that country; with no usable exit there, connections fail. Fewer
+## exits mean less anonymity and often less speed. Leave it out for any country.
+## tor.exit_country: DE
+
 ## Addresses to listen on — one SOCKS5 + HTTP CONNECT listener per address.
 ## Accepts a scalar or list; each value also accepts host1,host2:port.
 ## Example: listen: 127.0.0.1,[::1]:1080 (IPv6 must be bracketed).

@@ -108,9 +108,11 @@ async fn all_unmeasured_probe_results_leave_persisted_health_untouched() {
 }
 
 #[test]
-fn settings_for_config_forwards_circuit_hops() {
-    let cfg: Config = ktav::from_str("tor.circuit_hops: 2\n").expect("config parses");
-    assert_eq!(settings_for_config(&cfg).circuit_hops, 2);
+fn settings_for_config_forwards_circuit_hops_and_exit_country() {
+    let cfg: Config = ktav::from_str("tor.circuit_hops: 2\ntor.exit_country: de\n").unwrap();
+    let settings = settings_for_config(&cfg);
+    assert_eq!(settings.circuit_hops, 2);
+    assert_eq!(settings.exit_country.as_deref(), Some("DE"));
 }
 
 #[test]

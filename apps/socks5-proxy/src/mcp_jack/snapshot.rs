@@ -116,7 +116,7 @@ pub(super) fn config(cfg: &Config) -> Value {
         "auth_enabled": cfg.auth.enabled,
         "block_onion": cfg.security.block_onion,
         "upstream_enabled": cfg.upstream.enabled,
-        "tor": {"circuit_hops": cfg.tor.circuit_hops, "guard_spread": cfg.tor.guard_spread},
+        "tor": {"circuit_hops": cfg.tor.circuit_hops, "guard_spread": cfg.tor.guard_spread, "exit_country": cfg.tor.exit_country},
         "bridges": bridges(cfg),
         "watchdog_enabled": cfg.watchdog.enabled,
         "warm_pool_enabled": cfg.warm_pool.enabled,
