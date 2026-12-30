@@ -394,9 +394,15 @@ fn cli_flag_beats_env_var() {
 fn per_user_default_is_created_on_first_use() {
     let case = Case::new("per-user-first-use");
     // CWD пуст: load_with_override(None) должен инициализировать шаблон
-    // per-user default'а, а не в CWD. `mcp-jack init` — несетевая подкоманда,
-    // грузящая конфиг именно по этой цепочке.
-    let _ = assert_ok_output(&run_bounded(&mut case.command(&["mcp-jack", "init"])));
+    // per-user default'а, а не в CWD. `mcp-jack info` грузит конфиг по этой
+    // цепочке и сразу отказывает без каталога mcp-jack. `init` не подходит: на
+    // Windows он запускает PowerShell, чей старт под нагрузкой дольше дедлайна.
+    let output = run_bounded(&mut case.command(&["mcp-jack", "info"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success() && stderr.contains("run mcp-jack init"),
+        "ожидается отказ info без каталога mcp-jack: {stderr}"
+    );
     let per_user = case.per_user_default();
     assert!(
         per_user.exists(),
