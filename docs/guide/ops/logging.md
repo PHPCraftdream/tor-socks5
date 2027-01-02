@@ -133,3 +133,12 @@ writer — the single-writer rule therefore applies to it too: point `bridges fe
 `log.file` only when the proxy is not also writing that file, or give the command its own path.
 If the file sink cannot be opened there either, it falls back to stderr exactly as the proxy does
 (with a message on the original stderr).
+
+## Connection noise control
+
+- **Pre-login handshake failures** (port scanners, TLS probes) are throttled: at most one WARN
+  per 30 seconds naming the peer address, the fixed reason `prelogin_handshake`, and a
+  `suppressed` count. The full per-connection record (`conn_id`, `stage`, `kind`, `elapsed`) is
+  at DEBUG.
+- **Per-attempt post-proxy setup progress** (dial/handshake/established) is logged at DEBUG, not
+  INFO.
