@@ -1,8 +1,12 @@
+#[path = "batch_early.rs"]
+mod early;
+
 use super::{resolve_and_probe, Outcome, Report};
 use crate::ResolverPolicy;
 use bridge_line::BridgeLine;
 use futures::stream::{self, StreamExt};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 /// Cap on simultaneous in-flight TCP probes — absorbs a large fetched
 /// bridge list without exhausting the per-process file-descriptor budget.
@@ -168,7 +172,7 @@ pub async fn probe_round_with_policy(
     round_from_reports(reports)
 }
 
-/// Like [`probe_round_with_policy`], but for downloaded or pooled bridges.
+/// Like [`probe_public_round_with_policy`], but for downloaded or pooled bridges.
 pub async fn probe_public_round_with_policy(
     bridges: Vec<BridgeLine>,
     per_bridge_timeout: Duration,
@@ -176,6 +180,56 @@ pub async fn probe_public_round_with_policy(
 ) -> ProbeRound {
     let reports = probe_public_all_with_policy(bridges, per_bridge_timeout, resolver_policy).await;
     round_from_reports(reports)
+}
+
+/// [`probe_round_early_with_policy`], but over a **mixed** pool: `is_public`
+/// classifies each bridge individually, so downloaded and manually configured
+/// bridges can be probed together — each with its own resolution semantics
+/// (`Source::Public` vs `Source::Owner`) — while sharing ONE `min_alive`
+/// threshold and ONE `gather_window` over the whole input.
+pub async fn probe_round_early_split_with_policy(
+    bridges: Vec<BridgeLine>,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+    is_public: impl Fn(&BridgeLine) -> bool + Send + Sync + 'static,
+    min_alive: usize,
+    gather_window: Duration,
+) -> (ProbeRound, mpsc::Receiver<Report>) {
+    early::probe_batch_early_with(bridges, min_alive, gather_window, move |bridge| {
+        let source = if is_public(&bridge) {
+            super::Source::Public
+        } else {
+            super::Source::Owner
+        };
+        async move { super::probe_from(&bridge, per_bridge_timeout, resolver_policy, source).await }
+    })
+    .await
+}
+
+/// Early-finish probe round for fast startup: returns as soon as at least
+/// `min_alive` reachable bridges have been observed and `gather_window` has
+/// elapsed since that threshold was first reached (or all bridges finish).
+///
+/// Bridges still in flight when the early window closes are placed in
+/// `round.unmeasured` (never counted dead) and their background tasks keep
+/// running, delivering late [`Report`]s through the returned receiver.
+pub async fn probe_round_early_with_policy(
+    bridges: Vec<BridgeLine>,
+    per_bridge_timeout: Duration,
+    resolver_policy: ResolverPolicy,
+    public_only: bool,
+    min_alive: usize,
+    gather_window: Duration,
+) -> (ProbeRound, mpsc::Receiver<Report>) {
+    probe_round_early_split_with_policy(
+        bridges,
+        per_bridge_timeout,
+        resolver_policy,
+        move |_| public_only,
+        min_alive,
+        gather_window,
+    )
+    .await
 }
 
 fn round_from_reports(reports: Vec<Report>) -> ProbeRound {
