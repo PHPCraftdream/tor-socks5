@@ -21,11 +21,29 @@ tor-socks5 service install --user
 
 ## What `install` does
 
-- Resolves the binary path (`current_exe`) and an **absolute** config path. Because a service
-  has an unpredictable working directory, the config path is pinned into the service definition;
-  if no `--config` is given, `tor-socks5.ktav` in the current directory is used. A default
-  config (with its bridges file) is created there if none exists, so the service can start;
-  an existing bridges file is preserved, never overwritten by the default creation.
+- Resolves the binary path (`current_exe`) and an **absolute** config path using the same fixed
+  order as every other command: `--config <path>`, then `$TOR_SOCKS5_CONFIG`, then an existing
+  `tor-socks5.ktav` in the current directory, then the per-user default. Because a service has an
+  unpredictable working directory, the resolved (canonicalised) config path is pinned into the
+  service definition and the chosen file is printed (`using config: ...`). An explicitly named
+  config (`--config` or `$TOR_SOCKS5_CONFIG`) that does not exist is an error; only the default
+  resolution creates a default config (with its bridges file) when none exists, so the service
+  can start. An existing bridges file is preserved, never overwritten by the default creation.
+- For a system-wide install, refuses (an error, not a warning) when the executable, the config,
+  or any of their parent directories can be modified by an ordinary user; the error names the
+  offending path. On Unix the path must be owned by root and have no group/other write bits, and
+  unreadable metadata is refused. On Windows the owner must be SYSTEM, Administrators or
+  TrustedInstaller, and the DACL must not grant write, append, delete, delete-child,
+  change-permissions or take-ownership rights to any other principal (on the config's own
+  directory also create-file/create-subdirectory); an unreadable security descriptor or a null
+  DACL (everyone has full access) is refused. The default config is created only after the
+  executable and the config's directory ancestors pass this check. `--user` installs skip the
+  check because the service runs as that same user.
+- Carries the safe CLI overrides into the service definition like `enable` does: `--upstream`
+  (validated `host:port`, no quoting/control characters) and `--no-upstream`. Secret-bearing
+  `--upstream-user` / `--upstream-pass` are refused (secrets are never persisted into the
+  service definition; put them in the config file), and the lifecycle launch-mode flags
+  `--angel` / `--pid-file` are refused.
 - On Unix, newly created or replaced guarded data and lock files (config, bridges, users,
   onion services, DNS history) get mode 0600, owned by the writer's user;
   existing SQLite databases, their `-wal`/`-shm` sidecars and their locks are tightened on
@@ -94,6 +112,11 @@ cannot be written, only the SCM exit code remains.
 
 Installing a system-wide service requires administrator/root privileges (the underlying
 `systemctl` / `launchctl` / `sc.exe` calls do). `status` generally does not.
+
+The system-wide install also checks that the executable and the config (and their parent
+directories) sit in a location ordinary users cannot modify, and refuses with an error naming
+the offending path otherwise. Install them into a protected location and retry, or use
+`service install --user` to run the service as the current user.
 
 ## Logging under a service
 

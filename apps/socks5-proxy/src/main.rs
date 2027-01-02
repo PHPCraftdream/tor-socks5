@@ -20,7 +20,7 @@ mod mcp_jack;
 mod onion;
 #[path = "process/mod.rs"]
 mod process;
-#[path = "commands/service.rs"]
+#[path = "commands/service/mod.rs"]
 mod service;
 #[path = "commands/users_cli/mod.rs"]
 mod users_cli;
@@ -244,7 +244,22 @@ async fn async_main(cli: Cli) -> Result<ExitCode> {
                 .map(|()| ExitCode::SUCCESS);
         }
         Some(Command::Service { action, user }) => {
-            return service::run(action, user, cli.config.as_deref()).map(|()| ExitCode::SUCCESS);
+            return service::run(
+                action,
+                user,
+                service::ServiceArgs {
+                    config: cli.config.as_deref(),
+                    upstream: cli.upstream.as_deref(),
+                    upstream_user: cli.upstream_user.as_deref(),
+                    upstream_pass: cli.upstream_pass.as_deref(),
+                    no_upstream: cli.no_upstream,
+                    #[cfg(not(target_os = "android"))]
+                    angel: cli.angel,
+                    #[cfg(not(target_os = "android"))]
+                    pid_file: cli.pid_file.as_deref(),
+                },
+            )
+            .map(|()| ExitCode::SUCCESS);
         }
         Some(Command::Config { ref action }) => {
             return config_cmd::run_cli(&cli, action).map(|()| ExitCode::SUCCESS);
