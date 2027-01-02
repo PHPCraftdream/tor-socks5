@@ -559,6 +559,7 @@ pub(super) async fn stall_watchdog(
     // to bridges outside a pre proxy or feed the health store with what a pre route observed,
     // so none of them runs with one.
     let own_checks = tunnel_allows_own_bridge_checks(&tunnel);
+    let reprobe_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     loop {
         let reset = tokio::select! {
@@ -588,6 +589,7 @@ pub(super) async fn stall_watchdog(
             };
             // Another reset makes this round's channels void.
             let mut next_reset = reset_rx.clone();
+            let epoch = super::rotation::WARM_GATE.epoch();
             let pool = tokio::select! {
                 biased;
                 _ = stop_rx.changed() => return,
@@ -597,25 +599,15 @@ pub(super) async fn stall_watchdog(
             // Persist even when nothing warmed: a round that only retired stale
             // bridges is still progress worth keeping.
             persist_warm_results_async(&pool, &bridge_health).await;
-            if !pool.retired.is_empty() {
-                let retired: HashSet<String> = pool.retired.iter().map(|b| b.to_string()).collect();
-                rotation_bridges.retain(|(b, _)| !retired.contains(&b.to_string()));
-            }
-            if !pool.warmed.is_empty() {
-                rotation_bridges = pool.warmed;
-                crate::set_active_bridges(
-                    bridge_health.config_path.as_deref(),
-                    &rotation_bridges
-                        .iter()
-                        .map(|(bridge, _)| bridge.clone())
-                        .collect::<Vec<_>>(),
-                );
-                info!(
-                    warmed = rotation_bridges.len(),
-                    retired = pool.retired.len(),
-                    "watchdog: rebuilt parallel bridge rotation pool"
-                );
-            }
+            let published = super::rotation::reset_rotation_pool(&mut rotation_bridges, &pool);
+            super::rotation::WARM_GATE.publish_if_current(epoch, || {
+                crate::set_active_bridges(bridge_health.config_path.as_deref(), &published)
+            });
+            info!(
+                warmed = published.len(),
+                retired = pool.retired.len(),
+                "watchdog: rebuilt parallel bridge rotation pool"
+            );
             continue;
         }
 
@@ -648,10 +640,11 @@ pub(super) async fn stall_watchdog(
                 WARM_REFRESH_BATCH
             };
 
-            let already_active: HashSet<String> = rotation_bridges
+            let mut exclude: HashSet<String> = rotation_bridges
                 .iter()
                 .map(|(bridge, _)| bridge.to_string())
                 .collect();
+            exclude.extend(warm_session_failed.iter().cloned());
             // Respect the transport preference the same way the bootstrap-time probe pool
             // does. Without this, ranking-by-reachability over the unfiltered configured pool
             // hands most of every batch to whichever transport is largest and most TCP-reachable
@@ -659,16 +652,13 @@ pub(super) async fn stall_watchdog(
             // layer and every one of those attempts is doomed before it starts, starving the
             // transport the user actually asked for of its share of each round's batch.
             let preferred = preferred_transport_bridges(&bridges, &bridge_health);
-            let batch: Vec<BridgeLine> =
-                select_active_probe_bridges_async(&preferred, &bridge_health)
-                    .await
-                    .into_iter()
-                    .filter(|bridge| {
-                        let text = bridge.to_string();
-                        !already_active.contains(&text) && !warm_session_failed.contains(&text)
-                    })
-                    .take(batch_size)
-                    .collect();
+            let batch = super::rotation::select_topup_batch_async(
+                &preferred,
+                &bridge_health,
+                &exclude,
+                batch_size,
+            )
+            .await;
 
             if !batch.is_empty() {
                 info!(
@@ -678,6 +668,7 @@ pub(super) async fn stall_watchdog(
                     "warm pool: attempting new candidates"
                 );
                 let mut next_reset = reset_rx.clone();
+                let epoch = super::rotation::WARM_GATE.epoch();
                 let pool = tokio::select! {
                     biased;
                     _ = stop_rx.changed() => return,
@@ -714,13 +705,13 @@ pub(super) async fn stall_watchdog(
                     }
                 }
 
-                crate::set_active_bridges(
-                    bridge_health.config_path.as_deref(),
-                    &rotation_bridges
-                        .iter()
-                        .map(|(bridge, _)| bridge.clone())
-                        .collect::<Vec<_>>(),
-                );
+                let active_bridges: Vec<BridgeLine> = rotation_bridges
+                    .iter()
+                    .map(|(bridge, _)| bridge.clone())
+                    .collect();
+                super::rotation::WARM_GATE.publish_if_current(epoch, || {
+                    crate::set_active_bridges(bridge_health.config_path.as_deref(), &active_bridges)
+                });
                 info!(
                     active = rotation_bridges.len(),
                     target = TARGET_WARM_POOL_SIZE,
@@ -738,7 +729,8 @@ pub(super) async fn stall_watchdog(
         // check costs a real Tor circuit per bridge, not a local socket.
         if own_checks && last_circuit_verify.elapsed() >= CIRCUIT_VERIFY_INTERVAL {
             last_circuit_verify = Instant::now();
-            let due = needing_circuit_verification_async(&bridge_health).await;
+            let due =
+                super::rotation::needing_circuit_verification_async(&bridge_health, &bridges).await;
 
             if !due.is_empty() {
                 info!(count = due.len(), "circuit-verify: checking due bridges");
@@ -816,6 +808,11 @@ pub(super) async fn stall_watchdog(
             // for this one -- moving on is the fix, not a race to prevent.
             first_bridge_reprobe = false;
             last_bridge_reprobe = Instant::now();
+            let Some(sweep_guard) = super::rotation::ReprobeSweep::try_begin(&reprobe_running)
+            else {
+                debug!("watchdog: skipping bridge re-probe; previous sweep still running");
+                continue;
+            };
             auto_fetch_round = auto_fetch_round.wrapping_add(1);
 
             let reprobe_tunnel = tunnel.clone();
@@ -832,6 +829,7 @@ pub(super) async fn stall_watchdog(
             // any reason to wait on this; only the health store needs the result, and that's
             // written from inside the spawned task itself.
             tokio::spawn(async move {
+                let _sweep = sweep_guard;
                 if *reprobe_stop_rx.borrow() {
                     return;
                 }
