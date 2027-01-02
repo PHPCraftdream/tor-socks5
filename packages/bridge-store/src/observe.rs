@@ -4,6 +4,22 @@
 
 use super::*;
 
+impl Entry {
+    /// Never probed, never channel-proven, never verified, no circuit
+    /// failures and not retired: an entry existing only because a source
+    /// listed the bridge. A circuit failure is an observation, so such a
+    /// record is not subject to the unprobed limit.
+    pub(super) fn is_unprobed(&self) -> bool {
+        !self.is_retired()
+            && self.fails == 0
+            && self.circuit_fails == 0
+            && self.ok_count == 0
+            && self.channel_ok_count == 0
+            && self.verified_count == 0
+            && self.last_ok.is_none()
+    }
+}
+
 impl BridgeStore {
     /// Record a successful probe: reset the failure counter and stamp the
     /// success time + latency. (Test helper; production goes through
@@ -114,7 +130,7 @@ impl BridgeStore {
         let key = key_of(bridge);
         match self.entries.get_mut(&key) {
             Some(e) => {
-                if now - e.last_circuit_observation >= window
+                if observation_elapsed(e.last_circuit_observation, now, window)
                     && e.circuit_fails < RETIRED_CIRCUIT_FAILS - 1
                 {
                     e.circuit_fails += 1;
@@ -205,7 +221,10 @@ impl BridgeStore {
             last_circuit_observation: now,
             sources: Default::default(),
         });
-        entry.sources.insert(source.to_owned());
+        let label = source.to_owned();
+        if entry.sources.insert(label.clone()) {
+            *self.source_offered.entry(label).or_insert(0) += 1;
+        }
     }
 
     /// Whether this bridge has been retired, i.e. proven unusable as configured
@@ -222,10 +241,14 @@ impl BridgeStore {
     /// failed (`fails > 0` -- a success would have reset it to zero). Lets a caller skip
     /// re-checking a bridge already known dead as of earlier today without waiting through its
     /// live timeout again; unknown to the store at all reads as "not known dead", not "dead".
+    /// An attempt stamped beyond the clock tolerance in the future has no known time and does
+    /// not count.
     pub fn failed_today(&self, bridge: &BridgeLine, today: OffsetDateTime) -> bool {
-        self.entries
-            .get(&key_of(bridge))
-            .is_some_and(|e| e.fails > 0 && e.last_attempt.date() == today.date())
+        self.entries.get(&key_of(bridge)).is_some_and(|e| {
+            e.fails > 0
+                && e.last_attempt.date() == today.date()
+                && e.last_attempt - today <= crate::TIMESTAMP_FUTURE_TOLERANCE
+        })
     }
 
     /// Record a circuit-layer success observed from arti's tracing events:
@@ -285,7 +308,7 @@ impl BridgeStore {
         match self.entries.get_mut(&key) {
             Some(e) => {
                 // Rate-limit: only one increment per `window`.
-                if now - e.last_attempt >= window {
+                if observation_elapsed(e.last_attempt, now, window) {
                     e.fails = e.fails.saturating_add(1);
                     e.last_attempt = now;
                     true
@@ -358,5 +381,50 @@ impl BridgeStore {
             true
         });
         dead
+    }
+
+    /// Keys of unprobed entries that exceed the age or count limits: first
+    /// those older than [`UNPROBED_MAX_AGE`], then the oldest by
+    /// `last_attempt` until within [`MAX_UNPROBED_ENTRIES`].
+    pub(super) fn unprobed_eviction_keys(
+        &self,
+        now: OffsetDateTime,
+    ) -> std::collections::BTreeSet<Key> {
+        let cutoff = now - UNPROBED_MAX_AGE;
+        let mut evicted = std::collections::BTreeSet::new();
+        let mut kept: Vec<(OffsetDateTime, Key)> = Vec::new();
+        for (key, entry) in &self.entries {
+            if !entry.is_unprobed() {
+                continue;
+            }
+            let attempt = clamp_future(entry.last_attempt, now);
+            if attempt < cutoff {
+                evicted.insert(key.clone());
+            } else {
+                kept.push((attempt, key.clone()));
+            }
+        }
+        if kept.len() > MAX_UNPROBED_ENTRIES {
+            kept.sort_by(|(a_ts, a_key), (b_ts, b_key)| {
+                a_ts.cmp(b_ts).then_with(|| a_key.cmp(b_key))
+            });
+            let excess = kept.len() - MAX_UNPROBED_ENTRIES;
+            for (_, key) in kept.into_iter().take(excess) {
+                evicted.insert(key);
+            }
+        }
+        evicted
+    }
+
+    /// Drop stale and excess unprobed entries, leaving probed, confirmed and
+    /// retired records untouched. Never touches confirmation history.
+    /// Returns the number of entries removed.
+    pub(crate) fn enforce_unprobed_limits(&mut self, now: OffsetDateTime) -> usize {
+        let keys = self.unprobed_eviction_keys(now);
+        let removed = keys.len();
+        for key in &keys {
+            self.entries.remove(key);
+        }
+        removed
     }
 }

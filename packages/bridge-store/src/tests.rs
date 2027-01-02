@@ -35,6 +35,7 @@ fn empty() -> BridgeStore {
         path: PathBuf::from("mem.log"),
         entries: BTreeMap::new(),
         confirmation_history: BTreeMap::new(),
+        source_offered: BTreeMap::new(),
     }
 }
 
@@ -48,6 +49,8 @@ mod carrier_identity;
 
 #[path = "tests/circuit.rs"]
 mod circuit;
+#[path = "tests/limits_and_dates.rs"]
+mod limits_and_dates;
 #[path = "tests/persistence.rs"]
 mod persistence;
 #[path = "tests/probe_health.rs"]

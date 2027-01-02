@@ -55,17 +55,6 @@ fn handle_with_seeded_alive_bridge(dir: &tempfile::TempDir, config_path: &Path) 
     TorHandle::new_with_settings(tor, &settings)
 }
 
-/// Record a last-success target on the handle's health: the heal's verify
-/// stage then attempts a REAL connect through the (unbootstrapped) client,
-/// which cannot succeed offline — so every performed heal deterministically
-/// ends in a failure outcome (`StillUnhealthy`, or `TerminateFailed` when
-/// termination itself fails) and bumps `consecutive_failures`.
-fn arm_failing_heal_canary(handle: &TorHandle) {
-    handle
-        .health()
-        .test_record_success_target("10.255.255.1", 1);
-}
-
 /// Await status publications until `predicate` holds on the latest snapshot,
 /// bounded so a regression cannot hang the test (each wake is one tick).
 async fn wait_for(
@@ -149,7 +138,6 @@ async fn cooldown_suppresses_repeat_heals_until_expiry() {
         rebuild_cooldown_secs: 60,
         ..Default::default()
     };
-    arm_failing_heal_canary(&handle);
     let mut run = spawn_tor_watchdog(
         handle.clone(),
         config_path.clone(),
@@ -201,6 +189,227 @@ async fn cooldown_suppresses_repeat_heals_until_expiry() {
         snapshot.consecutive_failures, 2,
         "after cooldown expiry the next qualifying tick must act again"
     );
+
+    token.cancel();
+    run.join.await.expect("watchdog joins after cancel");
+}
+
+/// A window whose failures are all `NoPath`/`NoExit` is declined by the
+/// signature gate on every tick: those failures are not a stale-channel
+/// condition, so channels are never terminated. A `TorNetworkTimeout`-only
+/// window IS the stale-channel signature and must still heal.
+#[tokio::test(start_paused = true)]
+async fn only_no_path_failures_never_terminate_channels_but_net_timeout_heals() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("proxy.ktav");
+    let handle = handle_with_seeded_alive_bridge(&dir, &config_path);
+    let token = CancellationToken::new();
+    let watchdog_cfg = WatchdogConfig {
+        check_interval_secs: 1,
+        stale_after_secs: 0,
+        rebuild_cooldown_secs: 60,
+        ..Default::default()
+    };
+    let mut run = spawn_tor_watchdog(handle.clone(), config_path, watchdog_cfg, token.clone())
+        .expect("enabled config must arm the watchdog");
+
+    let mut checks = wait_for(&mut run, |s| s.checks_started >= 1)
+        .await
+        .checks_started;
+
+    for _ in 0..5 {
+        record_three_attempts(&handle);
+        for _ in 0..3 {
+            handle.health().record_no_path();
+        }
+        let snapshot = wait_for(&mut run, |s| s.checks_started > checks).await;
+        checks = snapshot.checks_started;
+        assert!(
+            snapshot.last_heal.is_none(),
+            "a NoPath-only window must not terminate channels"
+        );
+        assert_eq!(snapshot.consecutive_failures, 0);
+    }
+
+    record_three_attempts(&handle);
+    for _ in 0..3 {
+        handle.health().record_net_timeout();
+    }
+    let snapshot = wait_for(&mut run, |s| s.last_heal.is_some()).await;
+    assert!(
+        matches!(snapshot.last_heal, Some(HealOutcome::TerminateFailed(_))),
+        "a TorNetworkTimeout-dominated window must still attempt the heal"
+    );
+
+    token.cancel();
+    run.join.await.expect("watchdog joins after cancel");
+}
+
+/// A window whose failures are all post-proxy (`PostSocks*`/`PostHttp*`) is
+/// declined by the signature gate on every tick: those failures happen after
+/// Tor carried the traffic, so terminating channels cannot fix them.
+#[tokio::test(start_paused = true)]
+async fn only_post_proxy_failures_never_terminate_channels() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("proxy.ktav");
+    let handle = handle_with_seeded_alive_bridge(&dir, &config_path);
+    let token = CancellationToken::new();
+    let watchdog_cfg = WatchdogConfig {
+        check_interval_secs: 1,
+        stale_after_secs: 0,
+        rebuild_cooldown_secs: 60,
+        ..Default::default()
+    };
+    let mut run = spawn_tor_watchdog(handle.clone(), config_path, watchdog_cfg, token.clone())
+        .expect("enabled config must arm the watchdog");
+
+    let mut checks = wait_for(&mut run, |s| s.checks_started >= 1)
+        .await
+        .checks_started;
+
+    for _ in 0..5 {
+        record_three_attempts(&handle);
+        for _ in 0..3 {
+            handle.health().record_post_proxy();
+        }
+        let snapshot = wait_for(&mut run, |s| s.checks_started > checks).await;
+        checks = snapshot.checks_started;
+        assert!(
+            snapshot.last_heal.is_none(),
+            "a post-proxy-only window must not terminate channels"
+        );
+        assert_eq!(snapshot.consecutive_failures, 0);
+    }
+
+    token.cancel();
+    run.join.await.expect("watchdog joins after cancel");
+}
+
+/// A persistent `RemoteNetworkTimeout`-dominated ("total outage") window is
+/// declined by the signature gate on the first tick, but a second consecutive
+/// declined tick overrides the gate and heals anyway — the outage is proven,
+/// so waiting longer helps nothing.
+#[tokio::test(start_paused = true)]
+async fn total_outage_still_overrides_after_gated_ticks() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("proxy.ktav");
+    let handle = handle_with_seeded_alive_bridge(&dir, &config_path);
+    let token = CancellationToken::new();
+    let watchdog_cfg = WatchdogConfig {
+        check_interval_secs: 1,
+        stale_after_secs: 0,
+        rebuild_cooldown_secs: 60,
+        ..Default::default()
+    };
+    let mut run = spawn_tor_watchdog(handle.clone(), config_path, watchdog_cfg, token.clone())
+        .expect("enabled config must arm the watchdog");
+
+    let checks = wait_for(&mut run, |s| s.checks_started >= 1)
+        .await
+        .checks_started;
+
+    // Tick 1: the gate declines the Tor-side failure window; one gated tick
+    // is not yet enough to override.
+    record_three_attempts(&handle);
+    for _ in 0..3 {
+        handle.health().record_remote_timeout();
+    }
+    let snapshot = wait_for(&mut run, |s| s.checks_started > checks).await;
+    assert!(
+        snapshot.last_heal.is_none(),
+        "a single gated tick must not terminate channels"
+    );
+
+    // Tick 2: the second consecutive gated tick arms the total-outage
+    // override and the heal runs.
+    record_three_attempts(&handle);
+    for _ in 0..3 {
+        handle.health().record_remote_timeout();
+    }
+    let snapshot = wait_for(&mut run, |s| s.last_heal.is_some()).await;
+    assert_eq!(
+        snapshot.consecutive_failures, 1,
+        "the override heal failure must bump the consecutive-failure counter"
+    );
+
+    token.cancel();
+    run.join.await.expect("watchdog joins after cancel");
+}
+
+/// An `Unverified` heal is not recovery: with no successful connect arriving
+/// after it, the next eligible tick counts it as a failed heal, and once the
+/// consecutive-failure threshold is crossed the cooldown stretches from 60 s
+/// to the 30-minute floor. A fresh successful connect clears the counter.
+#[tokio::test(start_paused = true)]
+async fn unverified_heals_without_success_engage_extended_cooldown() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("proxy.ktav");
+    let handle = handle_with_seeded_alive_bridge(&dir, &config_path);
+    handle
+        .health()
+        .force_unverified_heal
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let token = CancellationToken::new();
+    let watchdog_cfg = WatchdogConfig {
+        check_interval_secs: 1,
+        stale_after_secs: 0,
+        rebuild_cooldown_secs: 60,
+        ..Default::default()
+    };
+    let mut run = spawn_tor_watchdog(handle.clone(), config_path, watchdog_cfg, token.clone())
+        .expect("enabled config must arm the watchdog");
+
+    wait_for(&mut run, |s| s.checks_started >= 1).await;
+
+    // First heal: Unverified does not count as a failure yet — it settles on
+    // the next eligible tick only if no success arrives.
+    record_three_attempts(&handle);
+    let snapshot = wait_for(&mut run, |s| s.last_heal == Some(HealOutcome::Unverified)).await;
+    assert_eq!(snapshot.consecutive_failures, 0);
+
+    // Cooldown #1 (60 s): the pending unverified heal settles as failure 1.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    record_three_attempts(&handle);
+    let snapshot = wait_for(&mut run, |s| s.consecutive_failures >= 1).await;
+    assert_eq!(snapshot.consecutive_failures, 1);
+
+    // Cooldown #2 (60 s): failure 2.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    record_three_attempts(&handle);
+    let snapshot = wait_for(&mut run, |s| s.consecutive_failures >= 2).await;
+    assert_eq!(snapshot.consecutive_failures, 2);
+
+    // Cooldown #3 (60 s): failure 3 — the extended cooldown engages.
+    tokio::time::advance(Duration::from_secs(60)).await;
+    record_three_attempts(&handle);
+    let snapshot = wait_for(&mut run, |s| s.consecutive_failures >= 3).await;
+    assert_eq!(snapshot.consecutive_failures, 3);
+    let mut checks = snapshot.checks_started;
+
+    // Inside the extended cooldown nothing is healed or settled. The ticker
+    // skips missed ticks, so a tick may fire before the attempts are
+    // recorded: waiting for later publications covers both orders.
+    tokio::time::advance(Duration::from_secs(1700)).await;
+    record_three_attempts(&handle);
+    let snapshot = wait_for(&mut run, |s| s.checks_started >= checks + 2).await;
+    assert_eq!(snapshot.consecutive_failures, 3);
+    checks = snapshot.checks_started;
+
+    // Past the 1800 s floor heal #4 runs; a publication after the one that
+    // took the attempts means that iteration is complete.
+    tokio::time::advance(Duration::from_secs(101)).await;
+    record_three_attempts(&handle);
+    wait_for(&mut run, |s| s.checks_started >= checks + 3).await;
+
+    // One more full extended cooldown after heal #4 counts it as failure 4.
+    tokio::time::advance(Duration::from_secs(1800)).await;
+    record_three_attempts(&handle);
+    let snapshot = wait_for(&mut run, |s| s.consecutive_failures >= 4).await;
+    assert_eq!(snapshot.consecutive_failures, 4);
+
+    // Actual evidence of recovery clears the backoff counter.
+    handle.health().record_success();
+    wait_for(&mut run, |s| s.consecutive_failures == 0).await;
 
     token.cancel();
     run.join.await.expect("watchdog joins after cancel");
