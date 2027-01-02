@@ -246,8 +246,8 @@ async fn async_main(cli: Cli) -> Result<ExitCode> {
         Some(Command::Service { action, user }) => {
             return service::run(action, user, cli.config.as_deref()).map(|()| ExitCode::SUCCESS);
         }
-        Some(Command::Config { action }) => {
-            return config_cmd::run(action, cli.config.as_deref()).map(|()| ExitCode::SUCCESS);
+        Some(Command::Config { ref action }) => {
+            return config_cmd::run_cli(&cli, action).map(|()| ExitCode::SUCCESS);
         }
         #[cfg(feature = "onion-service")]
         Some(Command::Onion { action }) => {
@@ -298,41 +298,6 @@ fn ensure_first_use_template(config: Option<&std::path::Path>) -> Result<()> {
     {
         config::Config::load_with_override(None).context("creating default config template")?;
     }
-    Ok(())
-}
-
-/// Validate the config exactly as `tor-socks5 config check` does: parse via
-/// the startup load path, load the users registry (only when auth is
-/// enabled) and run the same owner-aware route/pool validation the server
-/// applies at startup. Used before a restart bounces a live instance onto
-/// the config, so a broken config can never be pushed onto a running one.
-#[cfg(not(target_os = "android"))]
-fn validate_config_like_check(config_override: Option<&std::path::Path>) -> Result<()> {
-    use tor_socks5::auth::UsersConfig;
-
-    let path = config::Config::resolve_path(config_override);
-    anyhow::ensure!(
-        path.exists(),
-        "config {} not found (pass --config <path>)",
-        path.display()
-    );
-    let loaded = config::Config::load_with_override(Some(&path))?;
-    let cfg = loaded.into_config();
-    let users = if cfg.auth.enabled {
-        UsersConfig::load(&UsersConfig::resolve_configured_path(
-            &path,
-            &cfg.auth.users_file,
-        ))
-        .context("loading users registry")?
-    } else {
-        UsersConfig::default()
-    };
-    tor_socks5_server::validate_config_route_pools(
-        &cfg,
-        &users,
-        &path,
-        &tor_socks5_server::PtBinary::Environment,
-    )?;
     Ok(())
 }
 
@@ -422,7 +387,7 @@ fn print_start_report(report: &lifecycle::StartReport) {
                 report
                     .log_path
                     .as_deref()
-                    .map(|p| p.display().to_string())
+                    .map(lifecycle::describe_logs)
                     .unwrap_or_else(|| "-".into())
             );
         }
@@ -559,7 +524,13 @@ async fn lifecycle_control(
         }
     } else if action == "restart" {
         // Likewise: the owner is decided under the transition intent.
-        if lifecycle::restart(config, || validate_config_like_check(config)).await? {
+        // Only that the file parses: the owner checks the whole configuration
+        // with its own launch parameters, which this command does not have.
+        let validate = || {
+            let path = crate::config::Config::resolve_path(config);
+            crate::config::Config::load_with_override(Some(&path)).map(|_| ())
+        };
+        if lifecycle::restart(config, validate).await? {
             println!("tor-socks5 restarted");
             Ok(ExitCode::SUCCESS)
         } else {

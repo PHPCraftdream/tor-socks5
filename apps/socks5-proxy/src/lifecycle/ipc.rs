@@ -20,7 +20,10 @@
 //!   from the owner's own published state record.
 //! * `STOP`     → owner performs the graceful stop **and replies only after
 //!   the server has actually finished**; reply `OK stopped`.
-//! * `RESTART`  → like `STOP`, then the owner spawns the detached
+//! * `RESTART`  → the owner first validates the configuration with its own
+//!   launch parameters (argv upstream overrides included); if that fails the
+//!   reply is `ERR restart refused: configuration is not valid` and the owner
+//!   keeps serving. Otherwise like `STOP`, then the owner spawns the detached
 //!   replacement; reply `OK restarting pid=N` (N = the replacement's pid,
 //!   which the controller requires to become ready). On spawn failure the
 //!   reply is `ERR restart failed: ...` and the owner exits, releasing the
@@ -165,12 +168,44 @@ pub(super) async fn dispatch(
             ("OK stopped".to_owned(), Some(Outcome::Stopped))
         }
         "RESTART" => {
+            // Validate the configuration the replacement would load under
+            // this owner's own launch parameters (argv upstream overrides
+            // included) before stopping anything: a refused restart leaves
+            // the owner serving instead of bouncing onto a config it cannot
+            // start with. The peer gets a fixed, safe reason — no paths and
+            // no details from the config.
+            let config_path = match state_file::read(&session.dir) {
+                Ok(Some(record)) => Some(std::path::PathBuf::from(record.config)),
+                _ => None,
+            };
+            let valid = match config_path {
+                Some(path) => spec.with_upstream_overrides(|overrides| {
+                    crate::config_cmd::validate_file(Some(&path), overrides)
+                }),
+                None => Err(anyhow::anyhow!(
+                    "owner state record is missing or unreadable"
+                )),
+            };
+            let checked = match valid {
+                Ok(path) => path,
+                Err(err) => {
+                    tracing::warn!(error = %err, "refusing restart: configuration is not valid");
+                    return (
+                        "ERR restart refused: configuration is not valid".to_owned(),
+                        None,
+                    );
+                }
+            };
             hooks.graceful_stop().await;
             let _ = state_file::write_stopped(&session.dir);
             // If the replacement cannot be spawned the server is already
             // stopped and must not stay live holding a stale state file: the
             // owner exits and releases the lock (Stopped outcome).
-            match spec.spawn_detached_replacement(&session.dir) {
+            // The replacement starts on exactly the file just validated.
+            match spec
+                .pinned_to(&checked)
+                .spawn_detached_replacement(&session.dir)
+            {
                 Ok(pid) => (
                     format!("OK restarting pid={pid}"),
                     Some(Outcome::RestartRequested),

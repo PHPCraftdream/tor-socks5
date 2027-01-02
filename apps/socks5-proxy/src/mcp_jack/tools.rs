@@ -177,7 +177,7 @@ impl Tool {
             Self::UserSetPool => "Replace a hop pool for a proxy user.",
             Self::OnionList => "List onion services.",
             Self::OnionAdd => "Add an onion service.",
-            Self::OnionRemove => "Remove an onion service and its key from the onion services file. Without a copy of the key its address is lost.",
+            Self::OnionRemove => "Remove an onion service from the onion services file. Only a key already copied into the local Arti keystore survives: tor-socks5 onion remove NAME on the machine shows that leftover address and erases the key with --yes. A key that lived only in the file is gone with the entry; until the copy is erased a new service with the same nickname takes the old key and address.",
             Self::OnionChange => "Modify an onion service.",
             Self::BridgeList => "List configured bridge identifiers.",
             Self::BridgeAdd => "Add a bridge line.",

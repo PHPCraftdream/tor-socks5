@@ -82,6 +82,9 @@ fn keystore_address(t: &Temp, nick: &str) -> Option<String> {
 #[path = "ops_tests/groups.rs"]
 mod groups;
 
+#[path = "ops_tests/leftover.rs"]
+mod leftover;
+
 #[test]
 fn new_list_show_export_remove_import_roundtrip() {
     let t = temp();

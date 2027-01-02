@@ -4,6 +4,8 @@
 
 #[cfg(feature = "onion-service")]
 pub(crate) mod commands;
+#[cfg(all(feature = "onion-service", test))]
+mod remove_tests;
 #[cfg(feature = "onion-service")]
 pub(crate) mod store;
 #[cfg(feature = "onion-service")]

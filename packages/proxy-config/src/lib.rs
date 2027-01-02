@@ -268,12 +268,17 @@ pub struct SecurityConfig {
     pub client_access: ClientAccessConfig,
     /// Connections served at once by all proxy listeners together, 16 to 4096.
     /// One non-loopback client address can hold three quarters of them.
+    #[serde(deserialize_with = "max_connections")]
     pub max_connections: u32,
 }
 
 impl SecurityConfig {
     /// Default of [`max_connections`](Self::max_connections).
     pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
+    /// Minimum permitted value of [`max_connections`](Self::max_connections).
+    pub const MIN_MAX_CONNECTIONS: u32 = 16;
+    /// Maximum permitted value of [`max_connections`](Self::max_connections).
+    pub const MAX_MAX_CONNECTIONS: u32 = 4096;
 }
 
 impl Default for SecurityConfig {
@@ -283,6 +288,25 @@ impl Default for SecurityConfig {
             client_access: ClientAccessConfig::default(),
             max_connections: Self::DEFAULT_MAX_CONNECTIONS,
         }
+    }
+}
+
+fn max_connections<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u32::deserialize(deserializer).map_err(|_| {
+        serde::de::Error::custom(
+            "security.max_connections must be an integer; permitted values are 16 to 4096",
+        )
+    })?;
+    if (SecurityConfig::MIN_MAX_CONNECTIONS..=SecurityConfig::MAX_MAX_CONNECTIONS).contains(&value)
+    {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom(
+            "security.max_connections must be between 16 and 4096",
+        ))
     }
 }
 
@@ -895,6 +919,9 @@ impl Config {
 #[cfg(test)]
 #[path = "tests/log_filter.rs"]
 mod log_filter_tests;
+#[cfg(test)]
+#[path = "tests/security_config.rs"]
+mod security_config_tests;
 #[cfg(test)]
 #[path = "tests/socks5_config.rs"]
 mod socks5_config_tests;

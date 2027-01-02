@@ -95,7 +95,13 @@ addresses. IPv4 TEST-NET addresses remain allowed.
 ## Startup: probe, order, bootstrap
 
 Startup probes eligible bridges in bounded batches and ranks responders by
-stability (cumulative successful probes, `seen=N`) first, then latency. Configured bridges, fallback seeds and maintenance
+stability (cumulative successful probes, `seen=N`) first, then latency. The
+startup round returns once at least 3 bridges of the whole startup pool —
+downloaded and configured together — are reachable and a short gathering
+window (~0.5 s) has passed; the remaining probes finish in the
+background and their outcomes are recorded in the same health store. A
+bridge that has not answered yet is never counted as dead — it is simply
+left unmeasured for this round. Configured bridges, fallback seeds and maintenance
 channel candidates exclude known retired identities even when circuit pruning
 is disabled. A round with no responders may indicate a local outage: startup
 retries without recording probe failures or pruning.

@@ -2,10 +2,8 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use clap::Subcommand;
-
-use tor_socks5::auth::UsersConfig;
 
 use crate::config::{migrate_config, Config, MigrationOutcome};
 
@@ -17,52 +15,50 @@ pub(crate) enum ConfigAction {
     /// service first; the old file is kept as `<name>.ktav.bak-N`. A config
     /// that is already current is left untouched.
     Migrate,
-    /// Validate the route/pool configuration of the config file: distinct
-    /// pool scopes and per-endpoint capacity, exactly as the server checks
-    /// them at startup. This checks configuration only — it does not
-    /// contact Tor, bridges, or the network.
+    /// Validate the configuration as the server does at startup: listener
+    /// list, connection limits, upstream resolution, auth exposure, owner
+    /// routes and route/account compatibility. This checks configuration only
+    /// — it does not contact Tor, bridges, or the network.
     Check,
 }
 
-pub(crate) fn run(action: ConfigAction, config_override: Option<&Path>) -> Result<()> {
+/// `config <action>` as dispatched from the command line: the check sees the
+/// same upstream overrides the server would start with.
+pub(crate) fn run_cli(cli: &crate::cli::Cli, action: &ConfigAction) -> Result<()> {
+    run(action, cli.config.as_deref(), cli.upstream_overrides())
+}
+
+pub(crate) fn run(
+    action: &ConfigAction,
+    config_override: Option<&Path>,
+    overrides: tor_socks5_server::UpstreamOverrides<'_>,
+) -> Result<()> {
     match action {
         ConfigAction::Migrate => migrate(config_override),
-        ConfigAction::Check => check(config_override),
+        ConfigAction::Check => check(config_override, overrides),
     }
 }
 
-fn check(config_override: Option<&Path>) -> Result<()> {
+pub(crate) fn validate_file(
+    config_override: Option<&Path>,
+    overrides: tor_socks5_server::UpstreamOverrides<'_>,
+) -> Result<std::path::PathBuf> {
     let path = Config::resolve_path(config_override);
-    ensure!(
-        path.exists(),
-        "config {} not found (pass --config <path>)",
-        path.display()
-    );
-    let loaded = Config::load_with_override(Some(&path))?;
-    let cfg = loaded.into_config();
-    // Same registry load as startup (phase 2): only read the users file when
-    // auth is enabled; a disabled auth section behaves like an empty registry.
-    let users = if cfg.auth.enabled {
-        UsersConfig::load(&UsersConfig::resolve_configured_path(
-            &path,
-            &cfg.auth.users_file,
-        ))
-        .context("loading users registry")?
-    } else {
-        UsersConfig::default()
-    };
-    // Same owner-aware validation as startup (phase 2): the actual config
-    // path and the CLI's default `PtBinary::Environment` policy, so the
-    // restricted owner template is checked exactly like at startup. The hook
-    // also applies the startup auth-exposure guard with the CLI's
-    // `require_auth_for_non_loopback = true`.
-    tor_socks5_server::validate_config_route_pools(
-        &cfg,
-        &users,
+    tor_socks5_server::validate_config_file(
         &path,
+        overrides,
+        true,
         &tor_socks5_server::PtBinary::Environment,
     )?;
-    println!("{}: route configuration is valid", path.display());
+    Ok(path)
+}
+
+fn check(
+    config_override: Option<&Path>,
+    overrides: tor_socks5_server::UpstreamOverrides<'_>,
+) -> Result<()> {
+    let path = validate_file(config_override, overrides)?;
+    println!("{}: configuration is valid", path.display());
     Ok(())
 }
 
@@ -107,4 +103,90 @@ fn migrate(config_override: Option<&Path>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tor_socks5_server::UpstreamOverrides;
+
+    #[test]
+    fn validate_file_refuses_bad_configs_and_accepts_good_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tor-socks5.ktav");
+        let defaults = UpstreamOverrides::default();
+
+        std::fs::write(&path, "listen: 127.0.0.1:1080\n").expect("write good config");
+        assert!(validate_file(Some(&path), defaults).is_ok());
+
+        for (name, body) in [
+            ("max_connections 8", "security.max_connections: 8\n"),
+            ("max_connections 5000", "security.max_connections: 5000\n"),
+            ("non-loopback without users", "listen: 0.0.0.0:1080\n"),
+            ("missing users file", "auth.users_file: missing.ktav\n"),
+            ("empty listen", "listen: []\n"),
+        ] {
+            std::fs::write(&path, body).expect("write bad config");
+            assert!(
+                validate_file(Some(&path), defaults).is_err(),
+                "{name}: must be refused"
+            );
+        }
+
+        std::fs::write(&path, "listen: 127.0.0.1:1080\n").expect("write good config");
+        let broken = UpstreamOverrides {
+            address: Some("not-a-host-port"),
+            ..UpstreamOverrides::default()
+        };
+        assert!(validate_file(Some(&path), broken).is_err());
+
+        let missing = dir.path().join("absent.ktav");
+        assert!(validate_file(Some(&missing), defaults).is_err());
+    }
+
+    #[test]
+    fn config_check_uses_cli_upstream_overrides() {
+        use clap::Parser;
+
+        use crate::cli::Cli;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tor-socks5.ktav");
+        let path_str = path.to_str().expect("config path is UTF-8");
+
+        let check = |args: &[&str]| -> Result<()> {
+            let cli = Cli::try_parse_from(args).expect("arguments parse");
+            run_cli(&cli, &ConfigAction::Check)
+        };
+
+        std::fs::write(&path, "listen: 127.0.0.1:1080\n").expect("write good config");
+        // A malformed --upstream is refused by `config check`, as at startup.
+        assert!(check(&[
+            "tor-socks5",
+            "--config",
+            path_str,
+            "--upstream",
+            "not-a-host-port",
+            "config",
+            "check",
+        ])
+        .is_err());
+        // Without --upstream the same config is valid.
+        assert!(check(&["tor-socks5", "--config", path_str, "config", "check"]).is_ok());
+
+        // dns_server.enabled + a CLI --upstream conflicts exactly as at start.
+        std::fs::write(&path, "listen: 127.0.0.1:1080\ndns_server.enabled: true\n")
+            .expect("write dns config");
+        assert!(check(&[
+            "tor-socks5",
+            "--config",
+            path_str,
+            "--upstream",
+            "127.0.0.1:9050",
+            "config",
+            "check",
+        ])
+        .is_err());
+        assert!(check(&["tor-socks5", "--config", path_str, "config", "check"]).is_ok());
+    }
 }

@@ -126,6 +126,7 @@ pub fn best_known_answer(host: &str) -> Option<DnsHint> {
             }
         }
     }
+    crate::dns_persist::promote_due_deferred_entries();
     let store = disk_fallback_store()
         .lock()
         .unwrap_or_else(|p| p.into_inner());

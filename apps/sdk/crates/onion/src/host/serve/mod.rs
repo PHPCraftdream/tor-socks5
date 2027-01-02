@@ -11,29 +11,34 @@
 //! timeout, and the local target is connected BEFORE the client stream is
 //! accepted (connect-before-accept).
 
-use std::collections::HashMap;
-use std::io::ErrorKind;
-use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use futures::{Stream, StreamExt};
+use futures::StreamExt;
 use proxy_config::OnionServiceEntry;
 use safelog::DisplayRedacted as _;
-use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
-use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
-use tor_cell::relaycell::msg::{Connected, End, EndReason};
-use tor_hsservice::{RendRequest, RunningOnionService, StreamRequest};
-use tor_proto::stream::IncomingStreamRequest;
+use tor_hsservice::RunningOnionService;
 use tor_socks5_runtime::tor_watchdog::TorHandle;
-use tracing::{debug, error, info, trace, warn, Instrument as _};
+use tracing::{debug, error, info, warn, Instrument as _};
+
+mod circuits;
+
+use circuits::MAX_CONCURRENT_STREAMS_PER_CIRCUIT;
+#[cfg(test)]
+use circuits::*;
+pub(crate) use circuits::{per_service_stream_cap, port_map, serve_service};
+
+#[cfg(test)]
+mod circuit_pool_tests;
+#[cfg(test)]
+mod tests;
 
 use super::start_gate;
 use super::status::{
-    error_chain, problem_summary, secs, secs_since, ServiceState, ServiceStatus, StatusTracker,
+    problem_summary, secs, secs_since, ServiceState, ServiceStatus, StatusTracker,
 };
 use super::ServiceFailure;
 use crate::keys;
@@ -43,20 +48,6 @@ use crate::keys;
 pub(crate) const MAX_CONCURRENT_STREAMS: usize = 256;
 /// Maximum concurrent forwarded connections across ALL services together.
 pub(crate) const MAX_TOTAL_CONCURRENT_STREAMS: usize = 512;
-/// Max simultaneous rendezvous handshakes (rend.accept()) per service.
-const MAX_CONCURRENT_RENDEZVOUS_HANDSHAKES: usize = 16;
-/// Maximum accepted client circuits retained by one service.
-const MAX_CONCURRENT_CIRCUITS: usize = 16;
-/// Per-circuit open-stream cap configured in arti.
-const MAX_CONCURRENT_STREAMS_PER_CIRCUIT: u32 = 16;
-/// Lower bound on any single service's fair share of the process-wide stream budget.
-const MIN_PER_SERVICE_STREAM_SHARE: usize = 32;
-/// Idle time allowed while an accepted circuit has no active forwarding.
-const CIRCUIT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-/// Deadline for connecting to a service target.
-const TARGET_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Deadline for acquiring per-service and global stream permits.
-const STREAM_PERMIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// First relaunch delay; doubles up to [`RETRY_DELAY_MAX`] and stays there.
 const RETRY_DELAY_INITIAL: Duration = Duration::from_secs(30);
 /// Upper bound on the launch retry backoff.
@@ -74,448 +65,6 @@ const ADDRESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Total budget for the address wait (lookup/generation: seconds, not the
 /// much longer descriptor publication).
 const ADDRESS_WAIT_LIMIT: Duration = Duration::from_secs(120);
-
-/// Whether a configured host is a non-loopback IP literal or a hostname.
-/// Such targets are valid, but may resolve away from this machine's loopback.
-fn target_needs_warning(target: &str) -> bool {
-    let Some((host, _port)) = target.rsplit_once(':') else {
-        return true;
-    };
-    let host = host
-        .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
-        .unwrap_or(host);
-    match host.parse::<IpAddr>() {
-        Ok(address) => !address.is_loopback(),
-        Err(_) => true,
-    }
-}
-
-/// Virtual-port → local target map for one service (e.g. `80 → 127.0.0.1:8080`).
-pub(crate) type PortMap = Arc<HashMap<u16, String>>;
-
-/// The stream-request stream of one accepted rendezvous (one client
-/// circuit). `rend.accept()` returns an opaque type, so the channel boxes it.
-type BoxedStreamRequests = std::pin::Pin<Box<dyn Stream<Item = StreamRequest> + Send>>;
-
-/// Each service's fair share of the process-wide stream budget: the
-/// per-service cap or the global budget divided evenly, never below
-/// [`MIN_PER_SERVICE_STREAM_SHARE`].
-pub(crate) fn per_service_stream_cap(enabled_services: usize) -> usize {
-    let share =
-        (MAX_TOTAL_CONCURRENT_STREAMS / enabled_services.max(1)).max(MIN_PER_SERVICE_STREAM_SHARE);
-    MAX_CONCURRENT_STREAMS.min(share)
-}
-
-/// Build the port map for a service from its config entries.
-pub(crate) fn port_map(ports: &[proxy_config::OnionServicePort]) -> PortMap {
-    Arc::new(
-        ports
-            .iter()
-            .map(|port| (port.onion_port, port.target.clone()))
-            .collect(),
-    )
-}
-
-/// Which local target, if any, answers a stream request for `port`; `None`
-/// also covers non-BEGIN requests (BEGIN_DIR / RESOLVE) — rejected too.
-fn target_for_port(map: &HashMap<u16, String>, port: Option<u16>) -> Option<&str> {
-    let port = port?;
-    map.get(&port).map(String::as_str)
-}
-
-/// The virtual port a stream request asks for; `None` for non-BEGIN. Only
-/// BEGIN is served, matching other onion service implementations.
-fn requested_port(request: &IncomingStreamRequest) -> Option<u16> {
-    match request {
-        IncomingStreamRequest::Begin(begin) => Some(begin.port()),
-        _ => None,
-    }
-}
-
-/// END reason used for every rejection: DONE, "connection closed" semantics,
-/// exactly what C Tor's onion services send.
-fn end_done() -> End {
-    End::new_with_reason(EndReason::DONE)
-}
-
-/// Gate on the rendezvous-handshake phase (cloning shares the semaphore):
-/// at most [`MAX_CONCURRENT_RENDEZVOUS_HANDSHAKES`] in flight, held only
-/// while `rend.accept()` runs.
-#[derive(Clone)]
-pub(crate) struct AcceptGate(Arc<Semaphore>);
-
-impl AcceptGate {
-    fn new(permits: usize) -> Self {
-        Self(Arc::new(Semaphore::new(permits)))
-    }
-
-    /// Free capacity right now (used to keep rendezvous requests buffered in
-    /// the source stream instead of spawning a waiting task).
-    fn available_permits(&self) -> usize {
-        self.0.available_permits()
-    }
-
-    /// Take a handshake slot, or `None` when the token fired while waiting.
-    async fn acquire(&self, token: &CancellationToken) -> Option<OwnedSemaphorePermit> {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => None,
-            permit = self.0.clone().acquire_owned() => permit.ok(),
-        }
-    }
-}
-
-/// Keep configured strings intact: DNS is resolved by `TcpStream::connect`
-/// for each request, inside the single target-connect timeout.
-fn resolve_targets(ports: &HashMap<u16, String>) -> Arc<HashMap<u16, String>> {
-    Arc::new(ports.clone())
-}
-
-fn reap(result: Option<Result<(), tokio::task::JoinError>>, message: &'static str) {
-    if let Some(Err(error)) = result {
-        if !error.is_cancelled() {
-            warn!(%error, message);
-        }
-    }
-}
-
-/// Top-level serving task for one launched service: runs until the rendezvous
-/// stream ends or the token fires. Handshakes run behind an [`AcceptGate`];
-/// each accepted circuit gets its own long-lived task.
-pub(crate) async fn serve_service(
-    _service: Arc<RunningOnionService>,
-    rend_requests: impl Stream<Item = RendRequest> + Unpin,
-    ports: PortMap,
-    semaphore: Arc<Semaphore>,
-    global: Arc<Semaphore>,
-    token: CancellationToken,
-    activity: Option<super::GroupActivity>,
-) {
-    let mut rend_requests = rend_requests;
-    for (port, target) in ports.iter() {
-        if target_needs_warning(target) {
-            // Logged once per service; deliberately NOT recorded in the
-            // connection-failure rate limiter, so the first target-connect
-            // failure still warns at full level.
-            warn!(%port, %target, "onion service target is not a loopback IP; forwarding may reach a remote host");
-        }
-    }
-    let targets = resolve_targets(&ports);
-    let children_token = token.child_token();
-    let accept_gate = AcceptGate::new(MAX_CONCURRENT_RENDEZVOUS_HANDSHAKES);
-    let mut handshakes = tokio::task::JoinSet::new();
-    let mut circuits = tokio::task::JoinSet::new();
-    let warning = Arc::new(std::sync::Mutex::new(None));
-    let (accepted_tx, mut accepted_rx) =
-        mpsc::channel::<BoxedStreamRequests>(MAX_CONCURRENT_RENDEZVOUS_HANDSHAKES);
-    loop {
-        tokio::select! {
-            biased;
-            () = token.cancelled() => break,
-            result = circuits.join_next(), if !circuits.is_empty() => {
-                reap(result, "onion service circuit task failed");
-                continue;
-            }
-            result = handshakes.join_next(), if !handshakes.is_empty() => {
-                reap(result, "onion service rendezvous handshake task failed");
-                continue;
-            }
-            requests = accepted_rx.recv(), if circuits.len() < MAX_CONCURRENT_CIRCUITS => match requests {
-                Some(requests) => {
-                    circuits.spawn(
-                        serve_stream_requests(
-                            requests,
-                            targets.clone(),
-                            semaphore.clone(),
-                            global.clone(),
-                            warning.clone(),
-                            children_token.clone(),
-                            activity.clone(),
-                        )
-                        .in_current_span(),
-                    );
-                }
-                // Closes only when every handshake task is gone (shutdown);
-                // the cancelled arm above ends the loop.
-                None => continue,
-            },
-            rend = rend_requests.next(), if accept_gate.available_permits() > 0 && handshakes.len() < MAX_CONCURRENT_RENDEZVOUS_HANDSHAKES => match rend {
-                Some(rend) => {
-                    let gate = accept_gate.clone();
-                    let token = children_token.clone();
-                    let accepted_tx = accepted_tx.clone();
-                    let activity = activity.clone();
-                    handshakes.spawn(
-                        async move {
-                            let Some(permit) = gate.acquire(&token).await else { return };
-                            let began = tokio::time::Instant::now();
-                            let accepted = tokio::select! {
-                                biased;
-                                () = token.cancelled() => return,
-                                accepted = rend.accept() => accepted,
-                            };
-                            // The slot is held only for the handshake itself.
-                            drop(permit);
-                            match accepted {
-                                Ok(requests) => {
-                                    debug!(
-                                        handshake_s = secs_since(began),
-                                        "onion service: rendezvous handshake completed"
-                                    );
-                                    // A closed channel means the supervisor is
-                                    // shutting down.
-                                    if let Some(activity) = &activity {
-                                        activity.record();
-                                    }
-                                    let _ = accepted_tx.send(Box::pin(requests)).await;
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        error = %error_chain(&error),
-                                        handshake_s = secs_since(began),
-                                        "onion service: failed to complete rendezvous handshake"
-                                    );
-                                }
-                            }
-                        }
-                        .in_current_span(),
-                    );
-                }
-                None => {
-                    debug!("onion service rendezvous stream ended");
-                    break;
-                }
-            },
-        }
-    }
-
-    // Let each parent observe cancellation and join its own forwarding tasks
-    // before joining the rendezvous workers here.
-    children_token.cancel();
-    handshakes.shutdown().await;
-    circuits.shutdown().await;
-}
-
-/// The two permits one forwarded stream holds for its whole life: the
-/// per-service cap first, then the process-wide cap — always in that order,
-/// so a stream its own service cannot admit never takes a global permit.
-/// `None` when a semaphore is closed (process teardown only).
-async fn acquire_stream_permits(
-    per_service: &Arc<Semaphore>,
-    global: &Arc<Semaphore>,
-) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
-    tokio::time::timeout(STREAM_PERMIT_TIMEOUT, async {
-        let per_service = per_service.clone().acquire_owned().await.ok()?;
-        let global = global.clone().acquire_owned().await.ok()?;
-        Some((per_service, global))
-    })
-    .await
-    .ok()?
-}
-
-struct CircuitActivityGuard(watch::Sender<(usize, tokio::time::Instant)>);
-
-impl CircuitActivityGuard {
-    fn new(sender: watch::Sender<(usize, tokio::time::Instant)>) -> Self {
-        sender.send_modify(|(active, _)| *active += 1);
-        Self(sender)
-    }
-}
-
-impl Drop for CircuitActivityGuard {
-    fn drop(&mut self) {
-        self.0.send_modify(|(active, last_idle)| {
-            *active -= 1;
-            if *active == 0 {
-                *last_idle = tokio::time::Instant::now();
-            }
-        });
-    }
-}
-
-async fn wait_for_idle(mut state: watch::Receiver<(usize, tokio::time::Instant)>) {
-    loop {
-        let (active, last_idle) = *state.borrow_and_update();
-        if active == 0 {
-            let deadline = last_idle + CIRCUIT_IDLE_TIMEOUT;
-            tokio::select! {
-                biased;
-                changed = state.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep_until(deadline) => {
-                    if *state.borrow_and_update() == (0, last_idle) {
-                        return;
-                    }
-                }
-            }
-        } else if state.changed().await.is_err() {
-            return;
-        }
-    }
-}
-
-/// Consume the `StreamRequest`s of one accepted rendezvous (one client
-/// circuit): per request, resolve the virtual port against the pre-resolved
-/// targets, take the per-service and process-wide permits, and forward.
-async fn serve_stream_requests(
-    mut stream_requests: impl Stream<Item = StreamRequest> + Unpin,
-    targets: Arc<HashMap<u16, String>>,
-    semaphore: Arc<Semaphore>,
-    global: Arc<Semaphore>,
-    warning: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
-    token: CancellationToken,
-    activity: Option<super::GroupActivity>,
-) {
-    let mut forwarding_tasks = tokio::task::JoinSet::new();
-    let (activity_tx, activity_rx) = watch::channel((0, tokio::time::Instant::now()));
-    let mut idle = std::pin::pin!(wait_for_idle(activity_rx));
-    let cancelled = loop {
-        let request = tokio::select! {
-            biased;
-            () = token.cancelled() => break true,
-            () = &mut idle => break true,
-            Some(_) = forwarding_tasks.join_next(), if !forwarding_tasks.is_empty() => continue,
-            request = stream_requests.next() => match request {
-                Some(request) => request,
-                None => break false, // client circuit closed
-            },
-        };
-
-        let port = requested_port(request.request());
-        let Some(addr) = target_for_port(&targets, port) else {
-            trace!(
-                ?port,
-                "onion service: rejecting stream for unknown or unresolved port"
-            );
-            let _ = tokio::select! {
-                biased;
-                () = token.cancelled() => break true,
-                () = &mut idle => break true,
-                result = request.reject(end_done()) => result,
-            };
-            continue;
-        };
-
-        let permits = tokio::select! {
-            biased;
-            () = token.cancelled() => break true,
-            () = &mut idle => break true,
-            permits = acquire_stream_permits(&semaphore, &global) => permits,
-        };
-        let Some((permit, global_permit)) = permits else {
-            // Timeout or closed semaphores reject this request without
-            // terminating the circuit; a later request may still be served.
-            let _ = tokio::select! {
-                biased;
-                () = token.cancelled() => break true,
-                () = &mut idle => break true,
-                result = request.reject(end_done()) => result,
-            };
-            continue;
-        };
-        forwarding_tasks.spawn(handle_stream_request(
-            request,
-            addr.to_owned(),
-            permit,
-            global_permit,
-            warning.clone(),
-            activity.clone(),
-            activity_tx.clone(),
-        ));
-    };
-
-    if cancelled {
-        // Cancelling a JoinSet aborts and joins every active forward.
-        forwarding_tasks.shutdown().await;
-    } else {
-        // The circuit may close while accepted streams continue; keep them
-        // owned by this parent until completion, unless shutdown wins.
-        while !forwarding_tasks.is_empty() {
-            tokio::select! {
-                biased;
-                () = token.cancelled() => {
-                    forwarding_tasks.shutdown().await;
-                    return;
-                }
-                () = &mut idle => {
-                    forwarding_tasks.shutdown().await;
-                    break;
-                }
-                _ = forwarding_tasks.join_next() => {}
-            }
-        }
-    }
-}
-
-/// Connect to the configured target, bounded by `timeout` (mapped to TimedOut).
-async fn connect_to_target(
-    target: impl tokio::net::ToSocketAddrs,
-    timeout: Duration,
-) -> std::io::Result<TcpStream> {
-    match tokio::time::timeout(timeout, TcpStream::connect(target)).await {
-        Ok(result) => result,
-        Err(_elapsed) => Err(std::io::Error::new(
-            ErrorKind::TimedOut,
-            "target connect timed out",
-        )),
-    }
-}
-
-/// Serve one accepted stream: connect to the local target FIRST
-/// (connect-before-accept), then accept the client stream (CONNECTED) and
-/// copy in both directions. A failed target connect rejects the stream, so
-/// CONNECTED is never sent for a dead target.
-async fn handle_stream_request(
-    request: StreamRequest,
-    target: String,
-    _permit: OwnedSemaphorePermit,
-    _global_permit: OwnedSemaphorePermit,
-    warning: Arc<std::sync::Mutex<Option<tokio::time::Instant>>>,
-    activity: Option<super::GroupActivity>,
-    circuit_activity: watch::Sender<(usize, tokio::time::Instant)>,
-) {
-    let tcp = match connect_to_target(target.as_str(), TARGET_CONNECT_TIMEOUT).await {
-        Ok(tcp) => tcp,
-        Err(error) => {
-            let now = tokio::time::Instant::now();
-            let should_warn = warning
-                .lock()
-                .map(|mut last| {
-                    let due =
-                        last.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60));
-                    if due {
-                        *last = Some(now);
-                    }
-                    due
-                })
-                .unwrap_or(false);
-            if should_warn {
-                warn!(target = %target, %error, "onion service target connection failed; failures are rate limited");
-            } else {
-                debug!(target = %target, %error, "onion service: target connect failed; rejecting the stream");
-            }
-            if let Err(error) = request.reject(end_done()).await {
-                debug!(%error, "onion service: failed to send END after a failed target connect");
-            }
-            return;
-        }
-    };
-    let data_stream = match request.accept(Connected::new_empty()).await {
-        Ok(data_stream) => data_stream,
-        Err(error) => {
-            debug!(%error, "onion service: client stream vanished before accept");
-            return;
-        }
-    };
-    // DataStream speaks the futures traits; wrap it for tokio's forwarding
-    // (which handles half-close and the idle timeout). The RAII forwarding
-    // lease is held for the whole copy in both directions.
-    let _circuit_activity = CircuitActivityGuard::new(circuit_activity);
-    let _forwarding = activity.as_ref().map(|activity| activity.forwarding());
-    if let Err(error) = super::forward::forward(data_stream.compat(), tcp).await {
-        trace!(target = %target, %error, "onion service: forwarding ended with an I/O error");
-    }
-}
 
 /// Log status transitions of one service (INFO normal lifecycle, WARN when
 /// degraded; every transition is published to `tracker`). `started` fires on
@@ -957,7 +506,3 @@ pub(crate) async fn service_manager(
         delay = (delay * 2).min(RETRY_DELAY_MAX);
     }
 }
-
-#[cfg(test)]
-#[path = "serve_tests.rs"]
-mod tests;

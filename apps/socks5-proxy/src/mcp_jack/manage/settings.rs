@@ -6,7 +6,6 @@ use crate::config::{Config, ConfigFile, DnsOverrideConfig, DnsOverrideKind};
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::Path;
-use tor_socks5::auth::UsersConfig;
 
 /// Well below the body limit of the listener.
 const MAX_TEXT_BYTES: usize = 512 * 1024;
@@ -83,13 +82,7 @@ fn config_file(name: Option<&str>) -> Result<ConfigFile, &'static str> {
 
 /// The validation of a start, with the users that start would load.
 fn check(path: &Path, cfg: &Config, launch: &LaunchOverrides) -> anyhow::Result<()> {
-    // Checked only when the listeners bind, which is too late here.
-    anyhow::ensure!(!cfg.listen.is_empty(), "no listen address");
-    let users = if cfg.auth.enabled {
-        UsersConfig::load(&super::startup_users_path(path, cfg))?
-    } else {
-        UsersConfig::default()
-    };
+    let users = tor_socks5_server::load_users(path, cfg)?;
     launch.validate(cfg, &users, path)
 }
 
@@ -285,5 +278,106 @@ mod tests {
         assert!(write("users", "").is_err());
         assert!(write("../main", "").is_err());
         assert_eq!(load(&path).listen, ["127.0.0.1:1080"]);
+    }
+
+    #[test]
+    fn mcp_jack_refuses_every_bad_config_without_modifying_the_file() {
+        let (_dir, path) = setup("listen: 127.0.0.1:1080\n");
+        let before = std::fs::read(&path).unwrap();
+        for (key, value) in [
+            ("security.max_connections", json!(8)),
+            ("security.max_connections", json!(5000)),
+            ("listen", json!(["0.0.0.0:1080"])),
+            ("auth.users_file", json!("missing.ktav")),
+            ("listen", json!([])),
+        ] {
+            assert_eq!(set(&path, key, value), Err(REFUSED), "{key}");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{key}");
+        }
+        for text in [
+            "listen: []\n",
+            "security.max_connections: 8\n",
+            "security.max_connections: 5000\n",
+            "listen: 0.0.0.0:1080\n",
+            "auth.users_file: missing.ktav\n",
+        ] {
+            assert_eq!(
+                invoke(
+                    &path,
+                    Action::ConfigFileWrite,
+                    json!({"file":"main","text":text})
+                ),
+                Err(REFUSED),
+                "{text:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{text:?}");
+        }
+        let broken = LaunchOverrides::new(Some("not-a-host-port".into()), None, None, false);
+        assert_eq!(
+            run(
+                &path,
+                Action::ConfigSet,
+                json!({"key":"log.default","value":"debug"}),
+                &broken,
+            ),
+            Err(REFUSED)
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(
+            super::super::launch::check_saved(&path, &Config::default(), json!({}), &broken,)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        set(&path, "log.default", json!("debug")).expect("default config passes");
+        super::super::launch::check_saved(
+            &path,
+            &Config::default(),
+            json!({}),
+            &LaunchOverrides::default(),
+        )
+        .expect("good config passes check_saved");
+    }
+
+    #[test]
+    fn config_apply_refuses_every_bad_config_without_modifying_the_file() {
+        const NOT_VALID: &str = "The saved configuration is not valid; nothing was applied";
+        const UNREADABLE: &str = "The saved configuration cannot be read; nothing was applied";
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (i, (text, expected)) in [
+            ("security.max_connections: 8\n", UNREADABLE),
+            ("security.max_connections: 5000\n", UNREADABLE),
+            ("listen: 0.0.0.0:1080\n", NOT_VALID),
+            ("auth.users_file: missing.ktav\n", NOT_VALID),
+            ("listen: []\n", NOT_VALID),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("bad-{i}.ktav"));
+            std::fs::write(&path, text).expect("seed bad config");
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(
+                super::super::launch::check_saved(
+                    &path,
+                    &Config::default(),
+                    json!({}),
+                    &LaunchOverrides::default(),
+                ),
+                Err(expected),
+                "{text:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{text:?}");
+        }
+
+        let good = dir.path().join("good.ktav");
+        std::fs::write(&good, "listen: 127.0.0.1:1080\n").expect("seed good config");
+        let before = std::fs::read(&good).unwrap();
+        let broken = LaunchOverrides::new(Some("not-a-host-port".into()), None, None, false);
+        assert_eq!(
+            super::super::launch::check_saved(&good, &Config::default(), json!({}), &broken),
+            Err(NOT_VALID)
+        );
+        assert_eq!(std::fs::read(&good).unwrap(), before);
     }
 }

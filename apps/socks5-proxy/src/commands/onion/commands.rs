@@ -379,15 +379,40 @@ fn cmd_import_group(
 fn cmd_remove(at: &Target, nick: &str, yes: bool) -> Result<()> {
     let nick_hs = store::nickname(nick)?;
     if !yes {
+        let target = keys::removal_target(&at.config, &at.keystore, nick).map_err(with_hint)?;
+        let listed = target.addresses.join(", ");
+        let what = if target.had_entry {
+            if listed.is_empty() {
+                "no address yet".to_owned()
+            } else {
+                format!("address {listed}")
+            }
+        } else {
+            format!("leftover key, address {listed}; the service entry is already gone")
+        };
         bail!(
-            "refusing to remove {:?} without --yes: this deletes the service's \
+            "refusing to remove {:?} ({what}) without --yes: this deletes the \
              identity key and is irreversible — the .onion address is lost \
              unless it was exported first",
             nick_hs.to_string()
         );
     }
-    keys::remove_service(&at.config, &at.keystore, nick).map_err(with_hint)?;
-    println!("removed {nick_hs} (the service and its key are deleted)");
+    let removed =
+        keys::remove_service_reporting(&at.config, &at.keystore, nick).map_err(with_hint)?;
+    let listed = removed.addresses.join(", ");
+    if removed.had_entry {
+        let listed = if listed.is_empty() {
+            "none yet".to_owned()
+        } else {
+            listed
+        };
+        println!("removed {nick_hs} (the service and its key are deleted; address {listed})");
+    } else {
+        println!(
+            "removed the leftover key of {nick_hs} (address {listed}); \
+             it had no service entry"
+        );
+    }
     Ok(())
 }
 

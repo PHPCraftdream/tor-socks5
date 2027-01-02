@@ -13,7 +13,9 @@ const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 #[path = "diagnostics.rs"]
 mod diagnostics;
 pub(crate) use diagnostics::load_bridge_store_logged;
-use diagnostics::{native_start_listen_addr_with_throw, resolve_users_path};
+use diagnostics::{
+    load_bridge_store_for_write_logged, native_start_listen_addr_with_throw, resolve_users_path,
+};
 
 // Shared verbatim with the CI managed-egress harness (`#[path]` from
 // apps/pt-helper/examples/managed_egress.rs).
@@ -858,7 +860,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             }
         };
 
-        let mut store = match load_bridge_store_logged(store_path) {
+        let mut store = match load_bridge_store_for_write_logged(store_path) {
             Ok(store) => store,
             Err(_) => return,
         };

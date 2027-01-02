@@ -39,7 +39,7 @@ Dropping a handle requests cancellation only: it does not block, spawn cleanup, 
 
 There is one live server per process. `start()` obtains an RAII admission reservation before recovery begins; a concurrent attempt returns `ServerError::AlreadyRunning` without running recovery. The reservation remains held through worker cleanup and is released on every exit path, including startup failure and cancellation, so sequential stop-then-start is supported. Runs that allocate owner storage are additionally limited by the process-lifetime quarantine described below.
 
-Owner storage has a process-lifetime quarantine of 15 slots. Each run that allocates an owner-storage slot consumes one slot, which is not released before process exit; repeated runs using owner storage can exhaust the limit.
+Owner storage has a process-lifetime quarantine of 15 slots. Once a Tor client for an owner-storage slot has been created, the slot's file lock is retained until process exit; repeated runs that create owner clients can exhaust the limit. When storage setup or client creation fails before a client exists, the file lock is released and any half-initialised slot directory created by that attempt is rolled back, so the slot can be reused.
 
 The library does not load the config file: the host loads `Config` and must pass an associated path via `config_path`. Process-wide tracing/subscriber setup, rustls crypto-provider installation, child-process binding, `NO_COLOR` handling, OS signal registration, and CLI/service management remain host responsibilities.
 
@@ -48,7 +48,7 @@ The library does not load the config file: the host loads `Config` and must pass
 Two cases do not rotate a connection to the next member of a pre pool:
 
 - **Unassigned timeout.** The setup deadline wraps the whole connector, including the post pool, so a timeout cannot be attributed to the pre proxy. Such timeouts are scored `NotProxy` and stop the rotation without quarantining the member.
-- **Failed secondary bootstrap.** A member other than the main one whose background bootstrap fails keeps its retained tunnel and retries starting every 30 seconds, independently of quarantine. Only a client that cannot start behind its pre proxy is scored `ProxyHard` and quarantined until the direct proxy probe answers again.
+- **Failed secondary bootstrap.** A member other than the main one whose background bootstrap fails retries every 30 seconds, independently of quarantine; this covers both reusing a retained tunnel and re-attempting client creation after a failed creation released its reservation. Only a client that cannot start behind its pre proxy is scored `ProxyHard` and quarantined until the direct proxy probe answers again.
 
 ## Internal compatibility surface
 
