@@ -7,7 +7,9 @@ mod backend;
 /// SOCKS5 CONNECT-клиент для исходящих соединений.
 pub mod client;
 mod verified;
-pub use verified::{accept_verified, ProofVerifier, VerifiedError, VerifiedRequest};
+pub use verified::{
+    accept_verified, AdmitFuture, ProofPermit, ProofVerifier, VerifiedError, VerifiedRequest,
+};
 #[cfg(test)]
 mod verified_tests;
 
@@ -19,15 +21,26 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
 // Both hosts cap connections at 256, but cancellation releases their connection
-// permits while blocking verification may still run. Independently cap queued +
-// running verifications process-wide at 256, matching the host connection cap
-// (1280 MiB for the current 5 MiB KDF, excluding overhead). Custom verifiers must
-// bound their own memory and duration.
+// permits while blocking verification may still run. Independently cap running
+// verifications process-wide at 256 (4864 MiB for the current 19 MiB KDF,
+// excluding overhead). Handshakes beyond that wait in their async future for a
+// slot, and the bounded wait list admits at most 256 more. Custom verifiers
+// must bound their own memory and duration.
 const MAX_BLOCKING_VERIFICATIONS: usize = 256;
+const MAX_WAITING_VERIFICATIONS: usize = 256;
 
 fn verification_slots() -> Arc<Semaphore> {
     static SLOTS: OnceLock<Arc<Semaphore>> = OnceLock::new();
     Arc::clone(SLOTS.get_or_init(|| Arc::new(Semaphore::new(MAX_BLOCKING_VERIFICATIONS))))
+}
+
+fn verification_admission() -> Arc<Semaphore> {
+    static ADMISSION: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    Arc::clone(ADMISSION.get_or_init(|| {
+        Arc::new(Semaphore::new(
+            MAX_BLOCKING_VERIFICATIONS + MAX_WAITING_VERIFICATIONS,
+        ))
+    }))
 }
 
 /// Host-owned credential store; no dependency on the application's auth store.
@@ -47,8 +60,9 @@ pub trait PasswordVerifier: Send + Sync {
 /// inverse. The supplied absolute deadline covers every SDK phase, including
 /// waiting for verification to finish, and is never renewed by this adapter.
 /// An expired deadline does not poll the stream or invoke the verifier.
-/// Saturated verification admission fails closed through SDK authentication
-/// failure framing; it is not a host tunnel `Reply::Overloaded` outcome.
+/// Handshakes wait asynchronously for a free verification slot; when the bounded
+/// wait list is full, admission fails closed through SDK authentication failure
+/// framing; it is not a host tunnel `Reply::Overloaded` outcome.
 /// No final tunnel success is sent: use `IncomingRequest::reply` after egress.
 ///
 /// cancel-safe: NO — SDK reads and writes can be partial. On error, deadline,
@@ -63,7 +77,14 @@ pub async fn accept<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    accept_with_slots(stream, deadline, auth, verification_slots()).await
+    accept_with_slots(
+        stream,
+        deadline,
+        auth,
+        verification_slots(),
+        verification_admission(),
+    )
+    .await
 }
 
 // cancel-safe: NO — same terminal stream contract as accept. The gate parameter
@@ -73,6 +94,7 @@ async fn accept_with_slots<S>(
     deadline: Instant,
     auth: Option<Arc<dyn PasswordVerifier>>,
     slots: Arc<Semaphore>,
+    admission: Arc<Semaphore>,
 ) -> Result<IncomingRequest, ServerError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -81,19 +103,20 @@ where
     backend::accept_checked(stream, deadline, password, move |username, password| {
         let auth = auth.clone();
         let slots = Arc::clone(&slots);
+        let admission = Arc::clone(&admission);
         async move {
             let Some(verifier) = auth else {
                 return false;
             };
-            // Drop-newest admission: never build an attacker-sized wait queue.
-            let Ok(permit) = slots.try_acquire_owned() else {
+            let Ok(waiting) = admission.try_acquire_owned() else {
                 return false;
             };
-            // Await normally; fire-and-forget: detached by design ONLY if the SDK
-            // deadline or host cancellation drops this await. Blocking work cannot
-            // be aborted; its owned permit remains captured even while queued.
+            let Ok(slot) = slots.clone().acquire_owned().await else {
+                return false;
+            };
             tokio::task::spawn_blocking(move || {
-                let _permit = permit;
+                let _slot = slot;
+                let _waiting = waiting;
                 verifier.verify(&username, &password)
             })
             .await
@@ -402,11 +425,13 @@ mod tests {
         let (mut server, mut client) = duplex(256);
         client.write_all(&[5, 1, 2]).await.unwrap();
         client.write_all(AUTH).await.unwrap();
+        client.write_all(CONNECT).await.unwrap();
         let mut accepting = Box::pin(accept_with_slots(
             &mut server,
             Instant::now() + Duration::from_secs(30),
             Some(verifier),
             slots.clone(),
+            Arc::new(Semaphore::new(2)),
         ));
         let pending = std::future::poll_fn(|cx| {
             std::task::Poll::Ready(accepting.as_mut().poll(cx).is_pending())
@@ -441,6 +466,7 @@ mod tests {
             Instant::now() + Duration::from_secs(30),
             Some(verifier),
             slots.clone(),
+            Arc::new(Semaphore::new(2)),
         ));
         std::future::poll_fn(|cx| {
             let _ = accepting.as_mut().poll(cx);
@@ -525,8 +551,8 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_gate_rejects_without_invoking_verifier() {
-        let slots = Arc::new(Semaphore::new(1));
-        let held = slots.acquire().await.unwrap();
+        let admission = Arc::new(Semaphore::new(1));
+        let held = admission.acquire().await.unwrap();
         let verifier = recorder(true, false);
         let (mut server, mut client) = duplex(256);
         client.write_all(&[5, 1, 2]).await.unwrap();
@@ -535,7 +561,65 @@ mod tests {
             &mut server,
             Instant::now() + Duration::from_secs(30),
             Some(verifier.clone()),
+            Arc::new(Semaphore::new(1)),
+            admission.clone(),
+        )
+        .await;
+        drop(server);
+        let mut replies = Vec::new();
+        client.read_to_end(&mut replies).await.unwrap();
+        assert!(matches!(result, Err(ServerError::Authentication(_))));
+        assert_eq!(replies, [5, 2, 1, 1]);
+        assert!(verifier.calls.lock().unwrap().is_empty());
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn saturated_verification_slots_queue_the_password_check() {
+        let slots = Arc::new(Semaphore::new(1));
+        let held = slots.acquire().await.unwrap();
+        let verifier = recorder(true, false);
+        let (mut server, mut client) = duplex(256);
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        client.write_all(AUTH).await.unwrap();
+        client.write_all(CONNECT).await.unwrap();
+        let mut accepting = Box::pin(accept_with_slots(
+            &mut server,
+            Instant::now() + Duration::from_secs(30),
+            Some(verifier.clone()),
             slots.clone(),
+            Arc::new(Semaphore::new(2)),
+        ));
+        let pending = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(accepting.as_mut().poll(cx).is_pending())
+        })
+        .await;
+        assert!(pending);
+        assert!(verifier.calls.lock().unwrap().is_empty());
+        drop(held);
+        let request = accepting.await.unwrap();
+        drop(server);
+        assert_eq!(request.username(), Some("alice"));
+        assert_eq!(
+            *verifier.calls.lock().unwrap(),
+            [("alice".into(), "public".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_wait_list_refuses_further_attempts() {
+        let admission = Arc::new(Semaphore::new(1));
+        let held = admission.acquire().await.unwrap();
+        let verifier = recorder(true, false);
+        let (mut server, mut client) = duplex(256);
+        client.write_all(&[5, 1, 2]).await.unwrap();
+        client.write_all(AUTH).await.unwrap();
+        let result = accept_with_slots(
+            &mut server,
+            Instant::now() + Duration::from_secs(30),
+            Some(verifier.clone()),
+            Arc::new(Semaphore::new(1)),
+            admission.clone(),
         )
         .await;
         drop(server);
