@@ -169,6 +169,19 @@ async fn exchange(stream: &mut TcpStream, request: &Message) -> Message {
     Message::from_vec(&frame).unwrap()
 }
 
+/// Lets the connection task run and the listener reap it, without moving time.
+/// `advance` moves the clock before any task runs, so a deadline has to be
+/// armed before it.
+async fn settle<F: std::future::Future>(service: &mut std::pin::Pin<Box<F>>) {
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+        assert!(poll!(&mut *service).is_pending());
+    }
+}
+
+/// Timers have millisecond resolution and round up.
+const TICK: Duration = Duration::from_millis(10);
+
 #[tokio::test]
 async fn tcp_first_frame_timeout_closes_idle_connection_at_five_seconds() {
     let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -215,15 +228,14 @@ async fn tcp_first_frame_timeout_closes_idle_connection_at_five_seconds() {
     assert_eq!(backend.available_permits(), MAX_DNS_CONCURRENT_QUERIES);
     tokio::time::pause();
     gate_tx.send(()).unwrap();
-    assert!(poll!(&mut service).is_pending());
-    let start = Instant::now();
+    settle(&mut service).await;
     advance(Duration::from_secs(4)).await;
-    assert!(poll!(&mut service).is_pending());
+    settle(&mut service).await;
     assert_eq!(connections.available_permits(), 0);
     assert!(completed_rx.try_recv().is_err());
-    advance(Duration::from_secs(1)).await;
-    assert_eq!(Instant::now() - start, listener::FIRST_FRAME_TIMEOUT);
-    assert!(poll!(&mut service).is_pending());
+    assert_eq!(listener::FIRST_FRAME_TIMEOUT, Duration::from_secs(5));
+    advance(Duration::from_secs(1) + TICK).await;
+    settle(&mut service).await;
     assert!(completed_rx.try_recv().is_ok());
     assert_eq!(connections.available_permits(), 1);
     assert_eq!(backend.available_permits(), MAX_DNS_CONCURRENT_QUERIES);
@@ -288,16 +300,15 @@ async fn tcp_subsequent_frame_timeout_stays_at_thirty_seconds() {
     assert_eq!(connections.available_permits(), 0);
     tokio::time::pause();
     gate_tx.send(()).unwrap();
-    assert!(poll!(&mut service).is_pending());
-    let start = Instant::now();
+    settle(&mut service).await;
     advance(Duration::from_secs(29)).await;
-    assert!(poll!(&mut service).is_pending());
+    settle(&mut service).await;
     assert_eq!(connections.available_permits(), 0);
     assert_eq!(backend.available_permits(), MAX_DNS_CONCURRENT_QUERIES);
     assert!(completed_rx.try_recv().is_err());
-    advance(Duration::from_secs(1)).await;
-    assert_eq!(Instant::now() - start, listener::IO_TIMEOUT);
-    assert!(poll!(&mut service).is_pending());
+    assert_eq!(listener::IO_TIMEOUT, Duration::from_secs(30));
+    advance(Duration::from_secs(1) + TICK).await;
+    settle(&mut service).await;
     assert!(completed_rx.try_recv().is_ok());
     assert_eq!(connections.available_permits(), 1);
     tokio::time::resume();
