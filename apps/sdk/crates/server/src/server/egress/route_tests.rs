@@ -383,11 +383,13 @@ fn retained_map_rejects_policy_that_fits_fresh() {
             .collect(),
     };
     let retained = route_pool::ScopeMap::new();
-    for index in 0..64 {
-        retained
-            .scope_for(&pool(&format!("127.0.0.1:{}", 9000 + index)))
-            .unwrap();
-    }
+    let held: Vec<_> = (0..64)
+        .map(|index| {
+            retained
+                .scope_for(&pool(&format!("127.0.0.1:{}", 9000 + index)))
+                .unwrap()
+        })
+        .collect();
     // Fresh maps: 64 candidate scopes fit exactly.
     assert!(crate::route::validate_retained_route_pools(
         &users(64),
@@ -397,7 +399,7 @@ fn retained_map_rejects_policy_that_fits_fresh() {
         &route_pool::ScopeMap::new()
     )
     .is_ok());
-    // Live maps with 64 retained scopes: zero candidates still fit...
+    // Live maps with 64 scopes in use: zero candidates still fit...
     assert!(crate::route::validate_retained_route_pools(
         &users(0),
         None,
@@ -411,6 +413,16 @@ fn retained_map_rejects_policy_that_fits_fresh() {
         crate::route::validate_retained_route_pools(&users(1), None, None, &retained, &retained)
             .unwrap_err();
     assert!(error.to_string().contains("more than 64"), "{error}");
+    // Scopes nothing uses any more are freed by the check itself.
+    drop(held);
+    assert!(crate::route::validate_retained_route_pools(
+        &users(1),
+        None,
+        None,
+        &retained,
+        &retained
+    )
+    .is_ok());
 }
 
 #[tokio::test]

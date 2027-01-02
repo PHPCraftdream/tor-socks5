@@ -135,6 +135,16 @@ impl UsersConfig {
         }
     }
 
+    /// Parse and validate a registry from its exact raw bytes (the bytes a
+    /// caller already read under its own lock). Same parse and validation
+    /// as [`load`](Self::load), minus the disk read.
+    pub fn parse_raw(bytes: &[u8]) -> Result<Self> {
+        let src = std::str::from_utf8(bytes).context("users file is not valid UTF-8")?;
+        let cfg: UsersConfig = ktav::from_str(src).context("parsing Ktav users file")?;
+        cfg.validate().context("validating users file")?;
+        Ok(cfg)
+    }
+
     /// Atomic write via [`persist_lock::TempFileGuard`]: a sibling temp
     /// whose canonical name is built and recognised by the one
     /// builder/recogniser pair (`persist_lock::temp_file_name` /
