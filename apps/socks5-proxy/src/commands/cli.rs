@@ -105,6 +105,20 @@ pub(crate) struct Cli {
     pub(crate) command: Option<Command>,
 }
 
+impl Cli {
+    /// The CLI upstream overrides (`--upstream`, `--upstream-user`,
+    /// `--upstream-pass`, `--no-upstream`) exactly as startup validation
+    /// consumes them.
+    pub(crate) fn upstream_overrides(&self) -> tor_socks5_server::UpstreamOverrides<'_> {
+        tor_socks5_server::UpstreamOverrides {
+            address: self.upstream.as_deref(),
+            user: self.upstream_user.as_deref(),
+            pass: self.upstream_pass.as_deref(),
+            no_upstream: self.no_upstream,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Manage user accounts for SOCKS5 authentication.

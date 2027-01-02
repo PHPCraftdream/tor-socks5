@@ -176,6 +176,56 @@ impl LaunchSpec {
         Ok((child, log_path, bg_log, bg_offset))
     }
 
+    /// Resolve the owner's own upstream overrides from its captured argv,
+    /// using the same CLI parser as startup, and hand them to `f`. Returns
+    /// defaults when the captured argv does not parse as a `tor-socks5`
+    /// invocation (for example the libtest harness running a fixture child)
+    /// or carries no upstream flags.
+    pub(super) fn with_upstream_overrides<T>(
+        &self,
+        f: impl FnOnce(tor_socks5_server::UpstreamOverrides<'_>) -> T,
+    ) -> T {
+        use clap::Parser as _;
+        let parsed = crate::cli::Cli::try_parse_from(
+            std::iter::once(OsString::from("tor-socks5")).chain(self.args.iter().cloned()),
+        );
+        match parsed {
+            Ok(cli) => f(cli.upstream_overrides()),
+            Err(_) => f(tor_socks5_server::UpstreamOverrides::default()),
+        }
+    }
+
+    /// The same launch with the configuration fixed to `config`, so that the
+    /// replacement cannot resolve another file than the one just validated.
+    /// An argv that is not a `tor-socks5` command line (the libtest harness
+    /// running a fixture child) is kept as it is: it takes no `--config`.
+    pub(super) fn pinned_to(&self, config: &Path) -> LaunchSpec {
+        use clap::Parser as _;
+        let own_command_line = crate::cli::Cli::try_parse_from(
+            std::iter::once(OsString::from("tor-socks5")).chain(self.args.iter().cloned()),
+        )
+        .is_ok();
+        if !own_command_line {
+            return LaunchSpec {
+                exe: self.exe.clone(),
+                args: self.args.clone(),
+            };
+        }
+        let mut args = vec![OsString::from("--config"), config.as_os_str().to_owned()];
+        let mut rest = self.args.iter();
+        while let Some(arg) = rest.next() {
+            if arg == "--config" {
+                rest.next();
+            } else if !arg.to_str().is_some_and(|a| a.starts_with("--config=")) {
+                args.push(arg.clone());
+            }
+        }
+        LaunchSpec {
+            exe: self.exe.clone(),
+            args,
+        }
+    }
+
     /// Spawn the restart replacement (marked to wait for lock release).
     ///
     /// Launch-mode flags (`--angel` / `-a`, `--pid-file` in both the
@@ -345,6 +395,45 @@ mod tests {
                 "127.0.0.1:9050".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn upstream_overrides_follow_parsed_argv_and_ignore_libtest_args() {
+        let spec = LaunchSpec {
+            exe: PathBuf::new(),
+            args: [
+                "--upstream",
+                "127.0.0.1:9050",
+                "--upstream-user",
+                "u",
+                "--upstream-pass",
+                "p",
+                "--no-upstream",
+            ]
+            .iter()
+            .map(OsString::from)
+            .collect(),
+        };
+        spec.with_upstream_overrides(|o| {
+            assert_eq!(o.address, Some("127.0.0.1:9050"));
+            assert_eq!(o.user, Some("u"));
+            assert_eq!(o.pass, Some("p"));
+            assert!(o.no_upstream);
+        });
+
+        let libtest = LaunchSpec {
+            exe: PathBuf::new(),
+            args: ["--exact", "lifecycle::tests::transitions::fixture"]
+                .iter()
+                .map(OsString::from)
+                .collect(),
+        };
+        libtest.with_upstream_overrides(|o| {
+            assert_eq!(o.address, None);
+            assert_eq!(o.user, None);
+            assert_eq!(o.pass, None);
+            assert!(!o.no_upstream);
+        });
     }
 
     #[test]
