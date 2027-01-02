@@ -128,6 +128,10 @@ fn validate_known_path(root: &ObjectMap, segments: &[&str]) -> Result<()> {
                 );
                 return Ok(());
             }
+            None if index == 1 && segments.first() == Some(&"tor") && *name == "exit_country" => {
+                anyhow::ensure!(segments.len() == 2, "tor.exit_country is not a section");
+                return Ok(());
+            }
             None => anyhow::bail!("unknown setting `{}`", segments[..=index].join(".")),
         };
         if index + 1 < segments.len() {

@@ -301,41 +301,6 @@ fn ensure_first_use_template(config: Option<&std::path::Path>) -> Result<()> {
     Ok(())
 }
 
-/// Validate the config exactly as `tor-socks5 config check` does: parse via
-/// the startup load path, load the users registry (only when auth is
-/// enabled) and run the same owner-aware route/pool validation the server
-/// applies at startup. Used before a restart bounces a live instance onto
-/// the config, so a broken config can never be pushed onto a running one.
-#[cfg(not(target_os = "android"))]
-fn validate_config_like_check(config_override: Option<&std::path::Path>) -> Result<()> {
-    use tor_socks5::auth::UsersConfig;
-
-    let path = config::Config::resolve_path(config_override);
-    anyhow::ensure!(
-        path.exists(),
-        "config {} not found (pass --config <path>)",
-        path.display()
-    );
-    let loaded = config::Config::load_with_override(Some(&path))?;
-    let cfg = loaded.into_config();
-    let users = if cfg.auth.enabled {
-        UsersConfig::load(&UsersConfig::resolve_configured_path(
-            &path,
-            &cfg.auth.users_file,
-        ))
-        .context("loading users registry")?
-    } else {
-        UsersConfig::default()
-    };
-    tor_socks5_server::validate_config_route_pools(
-        &cfg,
-        &users,
-        &path,
-        &tor_socks5_server::PtBinary::Environment,
-    )?;
-    Ok(())
-}
-
 /// The bare foreground server path (no subcommand, or an explicit `start`
 /// that found nothing to delegate to): run until Ctrl-C / SIGINT / SIGTERM.
 async fn run_foreground(cli: Cli) -> Result<()> {
@@ -559,7 +524,11 @@ async fn lifecycle_control(
         }
     } else if action == "restart" {
         // Likewise: the owner is decided under the transition intent.
-        if lifecycle::restart(config, || validate_config_like_check(config)).await? {
+        let validate = || {
+            config_cmd::validate_file(config, tor_socks5_server::UpstreamOverrides::default())
+                .map(|_| ())
+        };
+        if lifecycle::restart(config, validate).await? {
             println!("tor-socks5 restarted");
             Ok(ExitCode::SUCCESS)
         } else {

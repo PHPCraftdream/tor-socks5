@@ -38,16 +38,17 @@ impl LaunchOverrides {
         users: &tor_socks5::auth::UsersConfig,
         path: &std::path::Path,
     ) -> anyhow::Result<()> {
-        tor_socks5_server::validate_startup_config_with_upstream_overrides(
+        tor_socks5_server::validate_startup_config(
             cfg,
             users,
             path,
-            (
-                self.addr.as_deref(),
-                self.user.as_deref(),
-                self.pass.as_deref(),
-                self.no_upstream,
-            ),
+            tor_socks5_server::UpstreamOverrides {
+                address: self.addr.as_deref(),
+                user: self.user.as_deref(),
+                pass: self.pass.as_deref(),
+                no_upstream: self.no_upstream,
+            },
+            true,
             &tor_socks5_server::PtBinary::Environment,
         )
     }
@@ -61,7 +62,6 @@ pub(super) fn check_saved(
     args: serde_json::Value,
     launch: &LaunchOverrides,
 ) -> Result<serde_json::Value, &'static str> {
-    use tor_socks5::auth::UsersConfig;
     const UNREADABLE: &str = "The saved configuration cannot be read; nothing was applied";
 
     if args.as_object().is_none_or(|fields| !fields.is_empty()) {
@@ -73,11 +73,7 @@ pub(super) fn check_saved(
     let cfg = crate::config::Config::load_with_override(Some(path))
         .map_err(|_| UNREADABLE)?
         .into_config();
-    let users = if cfg.auth.enabled {
-        UsersConfig::load(&startup_users_path(path, &cfg)).map_err(|_| UNREADABLE)?
-    } else {
-        UsersConfig::default()
-    };
+    let users = tor_socks5_server::load_users(path, &cfg).map_err(|_| UNREADABLE)?;
     launch
         .validate(&cfg, &users, path)
         .map_err(|_| "The saved configuration is not valid; nothing was applied")?;

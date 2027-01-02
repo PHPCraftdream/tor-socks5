@@ -18,10 +18,9 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::dns_wiring::{convert_custom_doh_providers, convert_dns_overrides, dns_cache_path};
-use crate::route::{validate_account_routes, validate_post_compatibility};
-use crate::startup::{
-    ensure_bridges_file, validate_pre_compatibility, warn_enabled_onion_services_with_upstream,
-};
+use crate::route::validate_account_routes;
+use crate::startup::{ensure_bridges_file, warn_enabled_onion_services_with_upstream};
+use crate::validation::{load_users, validate, UpstreamOverrides};
 use tor_socks5_runtime::arti_observability::ObservationSink;
 
 use tor_socks5_runtime::pt::PtBinary;
@@ -123,36 +122,26 @@ pub(super) async fn phase_recovery(ctx: &mut RunContext<'_>) -> Result<()> {
 pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     let cfg = ctx.cfg.clone();
     let source = format!("file: {}", ctx.config_path.display());
-    if !(16..=4096).contains(&cfg.security.max_connections) {
-        bail!("security.max_connections must be between 16 and 4096");
-    }
-    let pre_socks = cfg.pre_proxies.clone().map(Arc::new);
-    validate_pre_compatibility(
-        pre_socks.is_some(),
-        cfg.dns_server.enabled,
-        cfg.onion_services.iter().any(|service| service.enabled),
-        false,
+    let users = load_users(&ctx.config_path, &cfg)?;
+    let upstream = validate(
+        &cfg,
+        &users,
+        &ctx.config_path,
+        UpstreamOverrides {
+            address: ctx.upstream_addr.as_deref(),
+            user: ctx.upstream_user.as_deref(),
+            pass: ctx.upstream_pass.as_deref(),
+            no_upstream: ctx.no_upstream,
+        },
+        ctx.require_auth_for_non_loopback,
+        &ctx.pt_binary,
     )?;
+    let pre_socks = cfg.pre_proxies.clone().map(Arc::new);
     let post_socks = cfg.post_proxies.clone().map(Arc::new);
-    validate_post_compatibility(post_socks.is_some(), cfg.dns_server.enabled, false)?;
-
     info!(%source, "loaded configuration");
     ensure_bridges_file(&cfg, &ctx.config_path).await;
 
-    // Load the users registry (sits next to the main config). A missing file
-    // is warned about once; when absent or empty, the SOCKS5 listener falls
-    // back to the legacy NO_AUTH path.
     let users_path = UsersConfig::resolve_configured_path(&ctx.config_path, &cfg.auth.users_file);
-    let users = if cfg.auth.enabled {
-        UsersConfig::load(&users_path).context("loading users registry")?
-    } else {
-        UsersConfig::default()
-    };
-    validate_auth_exposure(
-        &cfg,
-        ctx.require_auth_for_non_loopback,
-        users.users.is_empty(),
-    )?;
     if cfg.auth.enabled && users.users.is_empty() {
         if users_path.exists() {
             info!(
@@ -166,38 +155,11 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
             );
         }
     }
-    let config_ref = &ctx.config_path;
-    // Route validation runs for every configuration — including the
-    // anonymous (empty registry) path — so the owner template and global
-    // route settings are checked before anything is bound.
-    tor_socks5_runtime::tor_setup::validate_owner_routes(&cfg, &users, config_ref, &ctx.pt_binary)?;
-    let owner_template =
-        tor_socks5_runtime::tor_setup::restricted_owner_settings(&cfg, config_ref, &ctx.pt_binary);
-    validate_account_routes(
-        &users,
-        cfg.pre_proxies.as_ref(),
-        cfg.post_proxies.as_ref(),
-        cfg.dns_server.enabled,
-        false,
-    )?;
-
-    // Resolve the egress BEFORE building the auth state: the effective
-    // egress decides the route-compatibility mode the publication validator
-    // must enforce for every later registry candidate.
-    let upstream = crate::upstream::pick_upstream(
-        &cfg.upstream,
-        ctx.upstream_addr.as_deref(),
-        ctx.upstream_user.as_deref(),
-        ctx.upstream_pass.as_deref(),
-        ctx.no_upstream,
-    )?;
-    // Optional local DNS listener (opt-in, default OFF). Every DoH exchange
-    // it performs is tunnelled through the live Tor tunnel, so the feature
-    // requires the Tor egress: behind an upstream SOCKS5 proxy the premise
-    // ("client DNS leaves the machine only inside Tor") cannot be honoured,
-    // and refusing to start beats silently leaking plaintext queries.
-    // Checked here so it fires before any listener is bound.
-    crate::route::validate_route_configuration(&cfg, &users, upstream.is_some())?;
+    let owner_template = tor_socks5_runtime::tor_setup::restricted_owner_settings(
+        &cfg,
+        &ctx.config_path,
+        &ctx.pt_binary,
+    );
     let egress = match upstream {
         Some(up) => {
             (ctx.set_stage)(crate::api::ServerStage::Startup);
@@ -288,34 +250,16 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_auth_exposure(
-    cfg: &Config,
-    required: bool,
-    registry_empty: bool,
-) -> Result<()> {
-    if cfg.auth.enabled && !cfg.auth.users_file.is_empty() && registry_empty {
-        bail!("configured auth.users_file is missing or empty; provision at least one user or clear auth.users_file");
-    }
-    if required
-        && registry_empty
-        && !cfg.auth.allow_anonymous_non_loopback
-        && cfg.listen.iter().any(|addr| !is_loopback_listener(addr))
-    {
-        bail!("non-loopback SOCKS5 listener requires at least one user; add a user or explicitly set auth.allow_anonymous_non_loopback: true");
-    }
-    Ok(())
-}
-
-fn is_loopback_listener(address: &str) -> bool {
-    use std::net::SocketAddr;
-    address
-        .parse::<SocketAddr>()
-        .is_ok_and(|socket| socket.ip().to_canonical().is_loopback())
-}
+#[cfg(test)]
+pub(crate) use crate::validation::{is_loopback_listener, validate_auth_exposure};
 
 #[cfg(test)]
 #[path = "auth_controls/exposure_tests.rs"]
 mod auth_exposure_tests;
+
+#[cfg(test)]
+#[path = "config_validation_tests.rs"]
+mod config_validation_tests;
 
 /// Phase 3: bootstrap Tor (skipped on the upstream egress path), install the
 /// owner registry and hand the initialized client over to the runtime. Sets
