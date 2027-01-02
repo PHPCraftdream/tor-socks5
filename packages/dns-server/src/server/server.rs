@@ -1,10 +1,11 @@
 //! Plain DNS frontend. Local policy and cache hits bypass backend admission.
 //! Misses share 64 slots and one absolute 30-second resolution deadline.
 
+use std::collections::HashMap;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -62,6 +63,9 @@ mod coalesce;
 mod coalesce_tests;
 #[path = "server_lifecycle.rs"]
 mod lifecycle;
+#[cfg(test)]
+#[path = "tests/server_limits_tests.rs"]
+mod limits_tests;
 #[path = "server_listener.rs"]
 mod listener;
 #[path = "server_local.rs"]
@@ -85,6 +89,96 @@ const MAX_DNS_CONCURRENT_QUERIES: usize = 64;
 const RESOLUTION_TIMEOUT: Duration = Duration::from_secs(30);
 const CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(300);
 const LISTENER_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const FAILURE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Rate-limits DNS resolution failure warnings while counting suppressed ones.
+struct FailureWarningGate {
+    state: Mutex<(Option<Instant>, u64)>,
+}
+
+impl FailureWarningGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((None, 0)),
+        }
+    }
+
+    /// `None` when suppressed (counter incremented); `Some(n)` when a warning
+    /// is due, `n` being the number of records suppressed since the last one.
+    fn record(&self, now: Instant) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .0
+            .is_some_and(|t| now.saturating_duration_since(t) < FAILURE_WARN_INTERVAL)
+        {
+            state.1 += 1;
+            return None;
+        }
+        state.0 = Some(now);
+        Some(std::mem::replace(&mut state.1, 0))
+    }
+}
+
+/// Groups IPv4 peers by address and IPv6 peers by /64 prefix.
+fn peer_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(Ipv6Addr::from(octets))
+        }
+    }
+}
+
+/// Per-peer share is 3/4 of the global limit, rounded down.
+const fn per_peer_limit(total: usize) -> usize {
+    total / 4 * 3
+}
+
+#[derive(Clone, Default)]
+pub(super) struct PeerSlots {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+pub(super) struct PeerSlot {
+    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
+impl PeerSlots {
+    /// Loopback peers are exempt from per-peer quotas (`Ok(None)`).
+    pub(super) fn try_acquire(&self, ip: IpAddr, limit: usize) -> Result<Option<PeerSlot>, ()> {
+        let canonical = ip.to_canonical();
+        if canonical.is_loopback() {
+            return Ok(None);
+        }
+        let key = peer_limit_key(canonical);
+        let mut counts = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(key).or_insert(0);
+        if *count >= limit {
+            return Err(());
+        }
+        *count += 1;
+        drop(counts);
+        Ok(Some(PeerSlot {
+            counts: self.counts.clone(),
+            ip: key,
+        }))
+    }
+}
 
 struct QueryCtx<T> {
     tunnel: T,
@@ -101,6 +195,9 @@ struct QueryCtx<T> {
     // валидация до старта); в hot path разбора пакета её нет — только проверка
     // скомпилированных правил.
     client_access: Arc<AllowedClients>,
+    failure_warnings: Arc<FailureWarningGate>,
+    peer_connections: Arc<PeerSlots>,
+    peer_queries: Arc<PeerSlots>,
 }
 
 impl<T: Clone> Clone for QueryCtx<T> {
@@ -116,6 +213,9 @@ impl<T: Clone> Clone for QueryCtx<T> {
             coalescer: self.coalescer.clone(),
             pool: self.pool.clone(),
             client_access: self.client_access.clone(),
+            failure_warnings: self.failure_warnings.clone(),
+            peer_connections: self.peer_connections.clone(),
+            peer_queries: self.peer_queries.clone(),
         }
     }
 }
@@ -245,6 +345,9 @@ where
         coalescer: coalesce::MissCoalescer::default(),
         pool: Arc::new(ConnectionPool::default()),
         client_access: Arc::new(client_access),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     };
     serve_owned_lifecycle(
         (udp_sockets, tcp_listeners, retry, updates),
@@ -624,7 +727,7 @@ where
         .read()
         .expect("DNS endpoints lock poisoned")
         .clone();
-    finish_miss(deadline, async move {
+    finish_miss(deadline, &ctx.failure_warnings, async move {
         let host = wire::hostname_of(&question);
         let answer = if let Some(entry) = find_override(&ctx.overrides, &host) {
             match &entry.resolver {
@@ -664,6 +767,7 @@ fn pool_exchange<'a>(
 /// deadline-wait on the shared handle.
 fn coalesced_miss<T, F>(
     ctx: &QueryCtx<T>,
+    peer_ip: IpAddr,
     question: Query,
     deadline: Instant,
     backend: &Arc<Semaphore>,
@@ -674,20 +778,24 @@ where
 {
     use coalesce::Registration;
 
-    let registration = ctx.coalescer.register(&question, backend, |permit| {
-        let ctx = ctx.clone();
-        let question = question.clone();
-        async move {
-            let answer = resolve_miss(ctx, question, deadline).await;
-            drop(permit);
-            answer
-        }
-    });
+    let registration = ctx
+        .coalescer
+        .register(&question, peer_ip, backend, |permit| {
+            let ctx = ctx.clone();
+            let question = question.clone();
+            async move {
+                let answer = resolve_miss(ctx, question, deadline).await;
+                drop(permit);
+                answer
+            }
+        });
     let (shared, guard) = match registration {
         Registration::Leader(shared, guard) | Registration::Follower(shared, guard) => {
             (shared, guard)
         }
-        Registration::Saturated | Registration::NoPermit => return None,
+        Registration::Saturated | Registration::PeerSaturated | Registration::NoPermit => {
+            return None
+        }
     };
     Some(async move {
         let _guard = guard;
@@ -714,7 +822,11 @@ where
 }
 
 /// cancel-safe: yes — the absolute deadline drops the whole miss future.
-async fn finish_miss<F>(deadline: Instant, work: F) -> Option<ResolvedAnswer>
+async fn finish_miss<F>(
+    deadline: Instant,
+    warnings: &FailureWarningGate,
+    work: F,
+) -> Option<ResolvedAnswer>
 where
     F: Future<Output = Result<Option<ResolvedAnswer>, DnsServerError>>,
 {
@@ -722,7 +834,10 @@ where
     match result {
         Ok(Ok(answer)) => answer,
         Ok(Err(error)) => {
-            warn!(%error, "dns resolution failed; answering SERVFAIL");
+            debug!(%error, "dns resolution failed; answering SERVFAIL");
+            if let Some(suppressed) = warnings.record(Instant::now()) {
+                warn!(%error, suppressed, "dns resolution failed; answering SERVFAIL");
+            }
             None
         }
         Err(_) => None,

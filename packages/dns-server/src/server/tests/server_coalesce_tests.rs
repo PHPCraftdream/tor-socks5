@@ -3,6 +3,8 @@ use hickory_proto::rr::{DNSClass, Name, RecordType};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
+const LOOPBACK: std::net::IpAddr = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
 fn question(name: &str) -> Query {
     Query::query(Name::from_ascii(name).unwrap(), RecordType::A)
 }
@@ -29,6 +31,9 @@ fn context(
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Default::default(),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     }
 }
 
@@ -40,10 +45,20 @@ async fn followers_drive_one_backend_after_leader_cancellation() {
     let backend = Arc::new(Semaphore::new(1));
     let deadline = Instant::now() + RESOLUTION_TIMEOUT;
     let q = question("shared.example.");
-    let mut leader = Box::pin(coalesced_miss(&ctx, q.clone(), deadline, &backend).unwrap());
+    let mut leader =
+        Box::pin(coalesced_miss(&ctx, LOOPBACK, q.clone(), deadline, &backend).unwrap());
     assert!(futures::poll!(&mut leader).is_pending());
     assert_eq!(backend.available_permits(), 0);
-    let join = || coalesced_miss(&ctx, question("SHARED.example"), deadline, &backend).unwrap();
+    let join = || {
+        coalesced_miss(
+            &ctx,
+            LOOPBACK,
+            question("SHARED.example"),
+            deadline,
+            &backend,
+        )
+        .unwrap()
+    };
     let mut first = Box::pin(join());
     let second = join();
     assert!(futures::poll!(&mut first).is_pending());
@@ -64,10 +79,11 @@ async fn follower_timeout_then_last_drop_releases_pending_backend() {
     let backend = Arc::new(Semaphore::new(1));
     let q = question("cancel.example.");
     let deadline = Instant::now() + RESOLUTION_TIMEOUT;
-    let mut leader = Box::pin(coalesced_miss(&ctx, q.clone(), deadline, &backend).unwrap());
+    let mut leader =
+        Box::pin(coalesced_miss(&ctx, LOOPBACK, q.clone(), deadline, &backend).unwrap());
     assert!(futures::poll!(&mut leader).is_pending());
     let early = Instant::now() + Duration::from_secs(1);
-    let follower = coalesced_miss(&ctx, q.clone(), early, &backend).unwrap();
+    let follower = coalesced_miss(&ctx, LOOPBACK, q.clone(), early, &backend).unwrap();
     assert!(follower.await.is_none());
     assert!(Instant::now() < deadline);
     assert_eq!(backend.available_permits(), 0);
@@ -82,7 +98,7 @@ async fn bounded_registration_rejects_overflow_and_separates_classes() {
     let backend = Arc::new(Semaphore::new(2));
     let q = question("bounded.example.");
     let deadline = Instant::now() + RESOLUTION_TIMEOUT;
-    let register = |query| coalesced_miss(&ctx, query, deadline, &backend);
+    let register = |query| coalesced_miss(&ctx, LOOPBACK, query, deadline, &backend);
     let mut participants: Vec<_> = (0..17).map(|_| register(q.clone()).unwrap()).collect();
     assert!(register(q.clone()).is_none());
     assert_eq!(backend.available_permits(), 1);

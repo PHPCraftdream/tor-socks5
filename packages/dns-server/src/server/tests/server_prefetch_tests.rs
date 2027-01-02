@@ -50,6 +50,9 @@ fn run_and_refresh_remain_send_with_non_sync_factory() {
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Arc::new(AllowedClients::default()),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     };
     send(refresh_question(
         context,
@@ -259,6 +262,9 @@ async fn gated_background_leaves_foreground_responsive_and_cancel_releases_permi
             coalescer: Default::default(),
             pool: Default::default(),
             client_access: Arc::new(AllowedClients::default()),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
         };
         let warm = request("cached.example.", RecordType::TXT, 5);
         context.cache.insert(&warm.queries[0], &ResolvedAnswer { message: upstream_reply(&warm), ttl: Duration::from_secs(60), resolved_at: time::OffsetDateTime::now_utc() });
@@ -318,6 +324,9 @@ async fn expired_refresh_deadline_drops_pending_acquisition_and_preserves_cache(
             coalescer: Default::default(),
             pool: Default::default(),
             client_access: Arc::new(AllowedClients::default()),
+            failure_warnings: Arc::new(FailureWarningGate::new()),
+            peer_connections: Arc::new(PeerSlots::default()),
+            peer_queries: Arc::new(PeerSlots::default()),
         };
         let req = request("deadline.example.", RecordType::A, 1);
         context.cache.insert(
@@ -364,6 +373,9 @@ async fn unavailable_tor_and_expired_admission_keep_cache_then_next_refresh_reco
             coalescer: Default::default(),
             pool: Default::default(),
             client_access: Arc::new(AllowedClients::default()),
+            failure_warnings: Arc::new(FailureWarningGate::new()),
+            peer_connections: Arc::new(PeerSlots::default()),
+            peer_queries: Arc::new(PeerSlots::default()),
         };
         context.cache.insert(
             &req.queries[0],

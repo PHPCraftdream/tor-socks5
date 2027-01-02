@@ -1,5 +1,6 @@
 //! Admission and scoped socket ownership. No backend queue and no detached tasks.
 use std::future::Future;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,10 +14,13 @@ use tokio::sync::Semaphore;
 use tokio::time::{timeout, Instant};
 use tracing::debug;
 
-use super::{coalesced_miss, inline_answer, response, wire, QueryCtx, RESOLUTION_TIMEOUT};
+use super::{
+    coalesced_miss, inline_answer, per_peer_limit, response, wire, QueryCtx, RESOLUTION_TIMEOUT,
+};
 
 pub(super) const MAX_TCP_CONNECTIONS: usize = 64;
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(300);
 type Work = Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -78,12 +82,25 @@ pub(super) async fn udp_loop_observed<T, F, Observe>(
                     wire::send_udp_response(&socket, peer, response(&request, None)).await;
                     continue;
                 }
-                let Some(miss) = coalesced_miss(&ctx, question, deadline, &backend) else {
+                let peer_query_slot = match ctx.peer_queries.try_acquire(
+                    peer.ip(),
+                    per_peer_limit(super::MAX_DNS_CONCURRENT_QUERIES),
+                ) {
+                    Ok(slot) => slot,
+                    Err(()) => {
+                        wire::send_udp_response(&socket, peer, response(&request, None)).await;
+                        continue;
+                    }
+                };
+                let Some(miss) =
+                    coalesced_miss(&ctx, peer.ip(), question, deadline, &backend)
+                else {
                     wire::send_udp_response(&socket, peer, response(&request, None)).await;
                     continue;
                 };
                 let socket = socket.clone();
                 work.push(Box::pin(async move {
+                    let _peer_query_slot = peer_query_slot;
                     let answer = miss.await;
                     wire::send_udp_response(&socket, peer, response(&request, answer)).await;
                 }));
@@ -190,6 +207,18 @@ pub(super) async fn tcp_loop_gated<T, F, MakeGate, Gate, G, Completed>(
                     ));
                     continue;
                 };
+                let Ok(peer_slot) = ctx.peer_connections.try_acquire(
+                    peer.ip(),
+                    per_peer_limit(MAX_TCP_CONNECTIONS),
+                ) else {
+                    #[cfg(test)]
+                    tcp_diag::emit(&tcp_diag::format_accept_state(
+                        &listener.local_addr().ok(),
+                        &peer,
+                        "dropped_peer_limit",
+                    ));
+                    continue;
+                };
                 // Small request/response frames: never wait for a delayed ACK.
                 let _ = stream.set_nodelay(true);
                 let ctx = ctx.clone();
@@ -207,11 +236,12 @@ pub(super) async fn tcp_loop_gated<T, F, MakeGate, Gate, G, Completed>(
                 ));
                 let connection = async move {
                     let _permit = permit;
+                    let _peer_slot = peer_slot;
                     // Finite connection lifetime also bounds peers continuously
                     // sending valid local/cache queries, not merely idle peers.
                     let _ = timeout(
                         CONNECTION_LIFETIME,
-                        handle_tcp_gated(stream, ctx, backend, gate),
+                        handle_tcp_gated(stream, ctx, backend, gate, peer.ip()),
                     )
                     .await;
                 };
@@ -240,6 +270,7 @@ async fn handle_tcp_gated<T, F, Gate, G>(
     ctx: QueryCtx<T>,
     backend: Arc<Semaphore>,
     mut gate: Gate,
+    peer_ip: IpAddr,
 ) where
     T: Fn() -> F + Send + Clone + 'static,
     F: Future<Output = Option<TorTunnel>> + Send + 'static,
@@ -248,13 +279,19 @@ async fn handle_tcp_gated<T, F, Gate, G>(
 {
     #[cfg(test)]
     let mut diag = tcp_diag::TcpDiagGuard::new(stream.local_addr().ok(), stream.peer_addr().ok());
+    let mut first_frame = true;
     loop {
         #[cfg(test)]
         diag.stage("gate");
         gate().await;
         #[cfg(test)]
         diag.stage("read");
-        let framed = wire::read_framed_message(&mut stream, IO_TIMEOUT).await;
+        let read_timeout = if first_frame {
+            FIRST_FRAME_TIMEOUT
+        } else {
+            IO_TIMEOUT
+        };
+        let framed = wire::read_framed_message(&mut stream, read_timeout).await;
         let body = match framed {
             Ok(Some(body)) => body,
             Ok(None) => {
@@ -276,6 +313,7 @@ async fn handle_tcp_gated<T, F, Gate, G>(
                 return;
             }
         };
+        first_frame = false;
         #[cfg(test)]
         diag.stage("parse");
         let Some(request) = wire::parse_query(&body) else {
@@ -293,9 +331,20 @@ async fn handle_tcp_gated<T, F, Gate, G>(
                 Some(answer)
             } else {
                 let deadline = Instant::now() + RESOLUTION_TIMEOUT;
-                match coalesced_miss(&ctx, question, deadline, &backend) {
-                    Some(miss) => miss.await,
-                    None => None,
+                match ctx
+                    .peer_queries
+                    .try_acquire(peer_ip, per_peer_limit(super::MAX_DNS_CONCURRENT_QUERIES))
+                {
+                    Err(()) => None,
+                    Ok(peer_query_slot) => {
+                        match coalesced_miss(&ctx, peer_ip, question, deadline, &backend) {
+                            Some(miss) => {
+                                let _peer_query_slot = peer_query_slot;
+                                miss.await
+                            }
+                            None => None,
+                        }
+                    }
                 }
             };
             response(&request, answer)
