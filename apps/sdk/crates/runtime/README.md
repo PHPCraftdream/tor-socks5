@@ -46,10 +46,13 @@ is public now:
   `tokio::sync::watch::Receiver<WatchdogStatus>` (checks started,
   consecutive heal failures, the last `HealOutcome` — `Healed` only after a
   canary-verified reconnect; production retains no canary target, so an
-  unverifiable heal publishes `Unverified`, keeps the backoff counter, and
-  only a fresh successful connect observed on the hot path clears it);
+  unverifiable heal publishes `Unverified`, counts as a failed heal if no
+  subsequent successful connect arrives before the next eligible tick
+  (engaging the extended cooldown), and a fresh successful connect clears
+  it);
   `spawn_bridge_failover_watchdog` for the soft-failover signals;
-  `classify_and_record` for failure classification.
+  `classify_and_record`, which also classifies `NoPath` and post-proxy
+  failures so they do not reset healthy channels.
 - `TorHandle::new_with_settings(tunnel, &settings)` wraps the bootstrapped
   client and initializes the handle's active bridge set from those settings.
   Bridge verification filters due candidates against that active set. Use this
