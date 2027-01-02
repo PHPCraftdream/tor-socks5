@@ -505,7 +505,6 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
                 }
                 Err(failure) => {
                     req.reply(&mut client, failure.reply()).await.ok();
-                    conn_health.record_connect_failed();
                     return Err(failure.into_error().context(STAGE_CONNECT_TOR));
                 }
             };
@@ -540,7 +539,6 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
                 Ok(stream) => stream,
                 Err(e) => {
                     req.reply(&mut client, Reply::GeneralFailure).await.ok();
-                    conn_health.record_connect_failed();
                     return Err(e.context(STAGE_CONNECT_UPSTREAM));
                 }
             };
