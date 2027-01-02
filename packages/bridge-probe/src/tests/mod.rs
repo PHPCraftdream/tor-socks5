@@ -10,6 +10,8 @@ mod dns_load_async_tests;
 mod dns_registry_tests;
 #[path = "dns_save/dns_save_regression_tests.rs"]
 mod dns_save_regression_tests;
+#[path = "dns_save/dns_save_skip_tests.rs"]
+mod dns_save_skip_tests;
 #[path = "dns_save/dns_save_tests.rs"]
 mod dns_save_tests;
 #[path = "dns/dns_temp_ownership_tests.rs"]
@@ -20,6 +22,8 @@ mod dns_timestamp_tests;
 mod probe_coalesce_regression_tests;
 #[path = "probe/probe_coalesce_tests.rs"]
 mod probe_coalesce_tests;
+#[path = "probe/probe_doh_timeout_tests.rs"]
+mod probe_doh_timeout_tests;
 #[path = "probe/probe_identity_tests.rs"]
 mod probe_identity_tests;
 #[path = "probe/probe_ordering_tests.rs"]
