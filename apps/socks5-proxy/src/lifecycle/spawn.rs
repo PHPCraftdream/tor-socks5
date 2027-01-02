@@ -197,7 +197,20 @@ impl LaunchSpec {
 
     /// The same launch with the configuration fixed to `config`, so that the
     /// replacement cannot resolve another file than the one just validated.
+    /// An argv that is not a `tor-socks5` command line (the libtest harness
+    /// running a fixture child) is kept as it is: it takes no `--config`.
     pub(super) fn pinned_to(&self, config: &Path) -> LaunchSpec {
+        use clap::Parser as _;
+        let own_command_line = crate::cli::Cli::try_parse_from(
+            std::iter::once(OsString::from("tor-socks5")).chain(self.args.iter().cloned()),
+        )
+        .is_ok();
+        if !own_command_line {
+            return LaunchSpec {
+                exe: self.exe.clone(),
+                args: self.args.clone(),
+            };
+        }
         let mut args = vec![OsString::from("--config"), config.as_os_str().to_owned()];
         let mut rest = self.args.iter();
         while let Some(arg) = rest.next() {

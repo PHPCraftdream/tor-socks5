@@ -464,22 +464,23 @@ fn the_replacement_is_pinned_to_the_validated_config() {
     use std::ffi::OsString;
 
     let words = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
-    let spec = LaunchSpec {
-        exe: PathBuf::from("tor-socks5"),
-        args: words(&[
+    let pinned = |list: &[&str]| {
+        LaunchSpec {
+            exe: PathBuf::from("tor-socks5"),
+            args: words(list),
+        }
+        .pinned_to(Path::new("checked.ktav"))
+        .args
+    };
+
+    assert_eq!(
+        pinned(&[
             "--upstream",
             "127.0.0.1:9050",
             "--config",
             "old.ktav",
             "--no-upstream",
-            "--config=other.ktav",
         ]),
-    };
-
-    let pinned = spec.pinned_to(Path::new("checked.ktav"));
-
-    assert_eq!(
-        pinned.args,
         words(&[
             "--config",
             "checked.ktav",
@@ -488,4 +489,11 @@ fn the_replacement_is_pinned_to_the_validated_config() {
             "--no-upstream",
         ])
     );
+    assert_eq!(
+        pinned(&["--config=old.ktav"]),
+        words(&["--config", "checked.ktav"])
+    );
+    // A test harness argv takes no `--config` and is left alone.
+    let harness = ["--exact", "lifecycle::tests::transitions::fixture"];
+    assert_eq!(pinned(&harness), words(&harness));
 }
