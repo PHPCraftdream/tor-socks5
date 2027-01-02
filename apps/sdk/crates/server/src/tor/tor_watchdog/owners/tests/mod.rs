@@ -820,6 +820,7 @@ mod pt_policy_tests;
 #[path = "restart_tests.rs"]
 mod restart_tests;
 
+mod handshake_log_tests;
 #[cfg(test)]
 #[path = "isolation_tests.rs"]
 mod isolation_tests;

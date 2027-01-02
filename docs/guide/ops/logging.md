@@ -175,3 +175,12 @@ never touched.
 `logs/background.log`. On early exit it quotes the per-launch file, falling back
 to the bytes written to `logs/background.log` since before this launch (or from the start of the
 file if `background.log` rotated or became shorter). On readiness timeout it reports both paths.
+
+## Connection noise control
+
+- **Pre-login handshake failures** (port scanners, TLS probes) are throttled: at most one WARN
+  per 30 seconds naming the peer address, the fixed reason `prelogin_handshake`, and a
+  `suppressed` count. The full per-connection record (`conn_id`, `stage`, `kind`, `elapsed`) is
+  at DEBUG.
+- **Per-attempt post-proxy setup progress** (dial/handshake/established) is logged at DEBUG, not
+  INFO.

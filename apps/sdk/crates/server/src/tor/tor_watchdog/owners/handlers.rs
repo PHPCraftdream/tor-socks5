@@ -67,6 +67,50 @@ fn log_connection_error(
     }
 }
 
+/// A handshake failure raised before any login: any non-authentication
+/// `resocks5_net::server::ServerError` in the chain. These are the
+/// scanner/probe noise this file throttles; authentication failures have
+/// their own gate, and post-login failures keep the plain warning.
+fn is_pre_login_handshake_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<resocks5_net::server::ServerError>(),
+            Some(err) if !matches!(err, resocks5_net::server::ServerError::Authentication(_))
+        )
+    })
+}
+
+/// Pre-login handshake failures are expected client noise (port scanners,
+/// TLS probes): they share a global rate-limited gate with a suppression counter.
+pub(super) const HANDSHAKE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(super) struct HandshakeWarningGate {
+    state: Mutex<(Option<tokio::time::Instant>, u64)>,
+}
+
+impl HandshakeWarningGate {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new((None, 0)),
+        }
+    }
+
+    /// `None` when suppressed (counter incremented); `Some(n)` when a warning
+    /// is due, `n` being the number of records suppressed since the last one.
+    pub(super) fn record(&self, now: tokio::time::Instant) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .0
+            .is_some_and(|t| now.saturating_duration_since(t) < HANDSHAKE_WARN_INTERVAL)
+        {
+            state.1 += 1;
+            return None;
+        }
+        state.0 = Some(now);
+        Some(std::mem::replace(&mut state.1, 0))
+    }
+}
+
 const HANDLER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -137,6 +181,7 @@ pub(super) struct HandlerTasks {
     max_per_ip: usize,
     security: Arc<LoginSecurity>,
     last_warning: Mutex<Option<tokio::time::Instant>>,
+    handshake_gate: Arc<HandshakeWarningGate>,
     #[cfg(test)]
     waiting: tokio::sync::Notify,
     closed: AtomicBool,
@@ -154,6 +199,7 @@ impl HandlerTasks {
             max_per_ip: per_ip_limit(256),
             security,
             last_warning: Mutex::new(None),
+            handshake_gate: Arc::new(HandshakeWarningGate::new()),
             #[cfg(test)]
             waiting: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
@@ -368,6 +414,7 @@ impl HandlerTasks {
                 let egress = egress.clone();
                 let auth = auth.clone();
                 let login_security = Arc::clone(&self.security);
+                let handshake_gate = Arc::clone(&self.handshake_gate);
                 // Clone before the Arc is moved into `handle_client_with_security`, so
                 // the failure path can emit the throttled auth warning.
                 let login_security_warn = Arc::clone(&login_security);
@@ -404,6 +451,25 @@ impl HandlerTasks {
                             login_security_warn
                                 .warn(peer.ip(), WarningReason::ProtocolAuthentication);
                             debug!(conn_id, %peer, "authentication failed");
+                        } else if is_pre_login_handshake_failure(&e) {
+                            // Full sanitized record at DEBUG; the bounded WARN surfaces the peer.
+                            debug!(
+                                conn_id,
+                                stage = ?stage,
+                                kind = ?kind,
+                                elapsed = ?accepted_at.elapsed(),
+                                "connection handshake rejected"
+                            );
+                            let due = handshake_gate.record(tokio::time::Instant::now());
+                            if let Some(suppressed) = due {
+                                warn!(
+                                    conn_id,
+                                    peer = %peer,
+                                    reason = "prelogin_handshake",
+                                    suppressed,
+                                    "connection handshake rejected"
+                                );
+                            }
                         } else {
                             log_connection_error(conn_id, peer, accepted_at, &e, stage, kind);
                         }
