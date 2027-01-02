@@ -17,35 +17,26 @@ pub struct TorHealth {
     success: Arc<Mutex<SuccessSnapshot>>,
     #[cfg(test)]
     pub(super) pending_pre: Arc<std::sync::OnceLock<Notify>>,
-    /// Monotonic count of `TorTunnel::connect` calls (success or failure).
-    /// The watchdog compares this between ticks to detect "attempts are
-    /// still being made" — the difference between *no traffic* and
-    /// *circuits failing*.
-    attempts: Arc<AtomicU64>,
-    /// `(host, port)` of the most recent successful `TorTunnel::connect`.
-    /// Production never retains this (the post-rebuild canary runs with
-    /// `None`, which does no network I/O); the storage exists only under
-    /// `cfg(test)` for synthetic-target scenarios in tests.
     #[cfg(test)]
-    last_success_target: Arc<Mutex<Option<(String, u16)>>>,
-    /// Monotonic count of `TorTunnel::connect` failures classified as
-    /// `tor_error::ErrorKind::RemoteNetworkTimeout` — the circuit reached
-    /// the exit but the exit went silent. The Tor stack itself is working;
-    /// rebuilding the client would not help this class of failure. Like
-    /// `attempts`, the watchdog reads the *delta* between ticks rather than
-    /// a value reset in place — see `spawn_tor_watchdog`'s loop.
+    pub(super) force_unverified_heal: Arc<AtomicBool>,
+    /// Monotonic count of `TorTunnel::connect` calls (success or failure).
+    /// The watchdog compares deltas between ticks to tell "no traffic" from
+    /// "circuits failing".
+    attempts: Arc<AtomicU64>,
+    /// Monotonic `RemoteNetworkTimeout` connect failures — circuit reached
+    /// the exit but the exit went silent; a rebuild would not help.
     remote_timeout_count: Arc<AtomicU64>,
-    /// Monotonic count of `TorTunnel::connect` failures classified as
-    /// `tor_error::ErrorKind::TorAccessFailed` — guards are down or
-    /// unsuitable (e.g. missing bridge descriptors). A rebuild would land
-    /// in the same state, so this class does not indicate a stale-channel
-    /// condition the watchdog can fix.
+    /// Monotonic `TorAccessFailed` connect failures — guards down or
+    /// unsuitable; a rebuild reproduces the same state.
     access_failed_count: Arc<AtomicU64>,
-    /// Monotonic count of `TorTunnel::connect` failures classified as
-    /// `tor_error::ErrorKind::TorNetworkTimeout` — genuine circuit-build
-    /// timeouts. Unlike the other two classes, a rebuild (fresh channels)
-    /// can plausibly fix this one.
+    /// Monotonic `TorNetworkTimeout` connect failures — genuine
+    /// circuit-build timeouts a fresh channel can plausibly fix.
     net_timeout_count: Arc<AtomicU64>,
+    /// Monotonic `NoPath`/`NoExit` connect failures — no usable exit path;
+    /// not a stale-channel condition.
+    no_path_count: Arc<AtomicU64>,
+    /// Monotonic post-proxy failures (`PostSocks*`/`PostHttp*`).
+    post_proxy_count: Arc<AtomicU64>,
 }
 
 impl TorHealth {
@@ -74,36 +65,9 @@ impl TorHealth {
             .is_some_and(|last| last.elapsed() < window)
     }
 
-    /// Compatibility no-op: production no longer retains the last
-    /// successful connect target. Kept public so callers compile unchanged.
+    /// Compatibility no-op: the last successful target is not retained.
+    /// Kept public so callers compile unchanged.
     pub fn record_success_target(&self, _host: &str, _port: u16) {}
-
-    /// The most recently recorded successful target, if any. Always `None`
-    /// in production; under `cfg(test)` it returns a synthetic target set
-    /// via [`test_record_success_target`].
-    pub(super) fn last_success_target(&self) -> Option<(String, u16)> {
-        #[cfg(not(test))]
-        {
-            None
-        }
-        #[cfg(test)]
-        {
-            self.last_success_target
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-        }
-    }
-
-    /// Test-only: set a synthetic success target (e.g. so the heal canary
-    /// attempts a real — doomed — connect in offline orchestration tests).
-    #[cfg(test)]
-    pub(super) fn test_record_success_target(&self, host: &str, port: u16) {
-        *self
-            .last_success_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some((host.to_string(), port));
-    }
 
     /// Unix-seconds of the last successful connect; 0 until the first
     /// success is recorded. Part of the public status surface.
@@ -133,6 +97,16 @@ impl TorHealth {
         self.net_timeout_count.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Bump the `NoPath`/`NoExit` class counter.
+    pub fn record_no_path(&self) {
+        self.no_path_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Bump the post-proxy failure counter.
+    pub fn record_post_proxy(&self) {
+        self.post_proxy_count.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Cumulative `RemoteNetworkTimeout` count. The watchdog loop is
     /// expected to compare this against the previous tick's value (the same
     /// delta pattern as `attempt_count`) rather than treat it as a
@@ -155,34 +129,62 @@ impl TorHealth {
     pub fn net_timeout_count(&self) -> u64 {
         self.net_timeout_count.load(Ordering::Relaxed)
     }
+
+    /// Cumulative `NoPath`/`NoExit` count.
+    pub fn no_path_count(&self) -> u64 {
+        self.no_path_count.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative post-proxy failure count.
+    pub fn post_proxy_count(&self) -> u64 {
+        self.post_proxy_count.load(Ordering::Relaxed)
+    }
 }
 
-/// Classify a failed `TorTunnel::connect` and bump the matching counter on
-/// `health`, if the error falls into one of the three classes the watchdog
-/// cares about (see the module-level doc comment on [`TorHealth`]'s
-/// `*_count` fields). Any other `TorError` variant, or any other
-/// `tor_error::ErrorKind`, is left uncounted — this classification is
-/// deliberately narrow, not exhaustive.
-///
-/// Pulled out as a free function (rather than inlined at the `server.rs`
-/// call site) so it can be unit-tested without a live Tor connection: the
-/// three `ErrorKind`s below can only be produced by real network activity
-/// deep inside arti, so the classification match itself is what gets
-/// exercised here, gated on a hand-built `arti_client::Error`/`ErrorKind`.
-///
-/// | `ErrorKind`            | meaning                                             |
-/// |------------------------|------------------------------------------------------|
-/// | `RemoteNetworkTimeout` | circuit built, exit went silent — rebuild won't help |
-/// | `TorAccessFailed`      | guards down/unsuitable — rebuild reproduces the same |
-/// | `TorNetworkTimeout`    | genuine circuit-build timeout — rebuild can help     |
+/// Failure classes the watchdog's signature gate distinguishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FailureClass {
+    RemoteTimeout,
+    AccessFailed,
+    NetTimeout,
+    NoPath,
+}
+
+/// Map a connect error kind to a watchdog failure class, when relevant.
+pub(super) fn classify_connect_kind(kind: tor_error::ErrorKind) -> Option<FailureClass> {
+    match kind {
+        tor_error::ErrorKind::RemoteNetworkTimeout => Some(FailureClass::RemoteTimeout),
+        tor_error::ErrorKind::TorAccessFailed => Some(FailureClass::AccessFailed),
+        tor_error::ErrorKind::TorNetworkTimeout => Some(FailureClass::NetTimeout),
+        tor_error::ErrorKind::NoPath | tor_error::ErrorKind::NoExit => Some(FailureClass::NoPath),
+        _ => None,
+    }
+}
+
+/// Bump the counter matching `class`.
+pub(super) fn record_failure_class(class: FailureClass, health: &TorHealth) {
+    match class {
+        FailureClass::RemoteTimeout => health.record_remote_timeout(),
+        FailureClass::AccessFailed => health.record_access_failed(),
+        FailureClass::NetTimeout => health.record_net_timeout(),
+        FailureClass::NoPath => health.record_no_path(),
+    }
+}
+
+/// Classify a failed connect/post-proxy error and bump the matching counter
+/// on `health`. Other `TorError` variants and unrelated error kinds are left
+/// uncounted — the classification is deliberately narrow.
 pub fn classify_and_record(err: &arti_wrapper::TorError, health: &TorHealth) {
-    let arti_wrapper::TorError::Connect { source, .. } = err else {
-        return;
-    };
-    match tor_error::HasKind::kind(source) {
-        tor_error::ErrorKind::RemoteNetworkTimeout => health.record_remote_timeout(),
-        tor_error::ErrorKind::TorAccessFailed => health.record_access_failed(),
-        tor_error::ErrorKind::TorNetworkTimeout => health.record_net_timeout(),
+    match err {
+        arti_wrapper::TorError::Connect { source, .. } => {
+            if let Some(class) = classify_connect_kind(tor_error::HasKind::kind(source)) {
+                record_failure_class(class, health);
+            }
+        }
+        arti_wrapper::TorError::PostSocks(_)
+        | arti_wrapper::TorError::PostSocksTimeout
+        | arti_wrapper::TorError::PostHttp(_)
+        | arti_wrapper::TorError::PostHttpTimeout => health.record_post_proxy(),
         _ => {}
     }
 }
