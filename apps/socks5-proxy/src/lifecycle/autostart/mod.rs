@@ -189,7 +189,7 @@ fn expected_argv(canonical_config: &Path, overrides: &[String]) -> Result<Vec<St
 /// non-empty `host:port` with a numeric port, and none of the characters
 /// that could escape quoting on any target launcher (quotes, backslash,
 /// control characters, shell metacharacters).
-fn validate_upstream(upstream: &str) -> Result<()> {
+pub(crate) fn validate_upstream(upstream: &str) -> Result<()> {
     anyhow::ensure!(
         !upstream.chars().any(|c| {
             c.is_control()

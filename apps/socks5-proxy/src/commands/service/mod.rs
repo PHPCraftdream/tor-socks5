@@ -12,15 +12,21 @@
 //! the [`WINDOWS_SERVICE_RUN_ARG`] marker and the binary hands control to
 //! the SCM dispatcher in [`windows_runtime`].
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::Subcommand;
 use service_manager::{
     ServiceInstallCtx, ServiceLabel, ServiceLevel, ServiceManager, ServiceStartCtx, ServiceStatus,
     ServiceStatusCtx, ServiceStopCtx, ServiceUninstallCtx,
 };
+
+mod guard;
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
 
 /// Service identifier. Resolves to the systemd unit name `tor-socks5`,
 /// the launchd label `tor-socks5`, and the Windows service name
@@ -30,6 +36,9 @@ const SERVICE_LABEL: &str = "tor-socks5";
 /// Default config filename created/pinned at install time when no
 /// explicit `--config` is given. Mirrors `config::DEFAULT_FILE`.
 pub(crate) const DEFAULT_CONFIG_FILE: &str = "tor-socks5.ktav";
+
+/// Mirrors the crate-private `TOR_SOCKS5_CONFIG` constant of `proxy-config`.
+const CONFIG_ENV_VAR: &str = "TOR_SOCKS5_CONFIG";
 
 /// Marker argument injected into the installed Windows service image
 /// path so the binary knows to enter the SCM dispatcher at startup.
@@ -68,11 +77,24 @@ fn manager(user: bool) -> Result<Box<dyn ServiceManager>> {
     Ok(mgr)
 }
 
+/// CLI overrides borrowed for `service install` after `cli.command` is moved.
+pub struct ServiceArgs<'a> {
+    pub config: Option<&'a Path>,
+    pub upstream: Option<&'a str>,
+    pub upstream_user: Option<&'a str>,
+    pub upstream_pass: Option<&'a str>,
+    pub no_upstream: bool,
+    #[cfg(not(target_os = "android"))]
+    pub angel: bool,
+    #[cfg(not(target_os = "android"))]
+    pub pid_file: Option<&'a Path>,
+}
+
 /// Entry point for the `service` subcommand.
-pub fn run(action: ServiceAction, user: bool, config_override: Option<&Path>) -> Result<()> {
+pub fn run(action: ServiceAction, user: bool, args: ServiceArgs<'_>) -> Result<()> {
     let mgr = manager(user)?;
     match action {
-        ServiceAction::Install => install(mgr.as_ref(), config_override),
+        ServiceAction::Install => install(mgr.as_ref(), user, &args),
         ServiceAction::Uninstall => {
             mgr.uninstall(ServiceUninstallCtx { label: label() })
                 .context("uninstalling the service")?;
@@ -101,38 +123,121 @@ pub fn run(action: ServiceAction, user: bool, config_override: Option<&Path>) ->
     }
 }
 
-fn install(mgr: &dyn ServiceManager, config_override: Option<&Path>) -> Result<()> {
+fn install(mgr: &dyn ServiceManager, user: bool, args: &ServiceArgs<'_>) -> Result<()> {
+    let cwd = std::env::current_dir().context("resolving the current directory")?;
+    let env_override = std::env::var_os(CONFIG_ENV_VAR);
+    let default_config = crate::config::Config::resolve_path(None);
+    install_with(
+        mgr,
+        &guard::SystemProbe,
+        user,
+        args,
+        &cwd,
+        env_override.as_deref(),
+        &default_config,
+    )
+}
+
+/// Testable seam over the service manager, the permission probe, the working
+/// directory, the `TOR_SOCKS5_CONFIG` value and the per-user default config
+/// path (used when no explicit override applies and no CWD default exists).
+fn install_with(
+    mgr: &dyn ServiceManager,
+    probe: &dyn guard::WritableProbe,
+    user: bool,
+    args: &ServiceArgs<'_>,
+    cwd: &Path,
+    env_override: Option<&OsStr>,
+    default_config: &Path,
+) -> Result<()> {
+    // Secrets are refused before anything else, so no write or probe can
+    // happen while a secret-bearing override is present.
+    if args.upstream_user.is_some() || args.upstream_pass.is_some() {
+        bail!(
+            "refusing to install the service with secret-bearing overrides \
+             (--upstream-user / --upstream-pass): secrets are never written into the \
+             service definition; place them in the config file instead"
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    if args.angel || args.pid_file.is_some() {
+        bail!(
+            "--angel / --pid-file are lifecycle launch-mode flags and are not carried \
+             into a service definition"
+        );
+    }
+    let mut overrides: Vec<OsString> = Vec::new();
+    if let Some(upstream) = args.upstream {
+        validate_upstream(upstream)?;
+        overrides.push("--upstream".into());
+        overrides.push(upstream.into());
+    }
+    if args.no_upstream {
+        overrides.push("--no-upstream".into());
+    }
+
     let program = std::env::current_exe().context("resolving the current executable path")?;
 
     // A service has an unpredictable working directory, so always pin an
-    // absolute config path into the service definition. Create a default
-    // config there if none exists yet, so the service can actually start.
-    let config_path = resolve_config_path(config_override)?;
-    if !config_path.exists() {
-        crate::config::Config::create_default(&config_path)
-            .with_context(|| format!("creating default config at {}", config_path.display()))?;
-        println!("created default config at {}", config_path.display());
+    // absolute config path into the service definition.
+    let chosen = choose_config(args.config, env_override, cwd, default_config);
+    let anchored = if chosen.is_absolute() {
+        chosen
+    } else {
+        cwd.join(chosen)
+    };
+    let explicit = args.config.is_some() || env_override.is_some();
+    let config_path = if anchored.exists() {
+        anchored
+            .canonicalize()
+            .with_context(|| format!("resolving config path {}", anchored.display()))?
+    } else {
+        if explicit {
+            bail!(
+                "config file {} must exist; service install does not create an explicitly named config",
+                anchored.display()
+            );
+        }
+        // Nothing may be created in an unchecked location: verify the
+        // program and every ancestor of the not-yet-existing config file
+        // before the default config is written, then run the full check
+        // (which now includes the config file itself) below.
+        if !user {
+            guard::ensure_protected(probe, &[&program])?;
+            guard::ensure_ancestors_protected(probe, &anchored)?;
+        }
+        crate::config::Config::create_default(&anchored)
+            .with_context(|| format!("creating default config at {}", anchored.display()))?;
+        println!("created default config at {}", anchored.display());
+        anchored
+    };
+    println!("using config: {}", config_path.display());
+
+    if !user {
+        guard::ensure_protected(probe, &[&program, &config_path])?;
     }
 
-    let mut args: Vec<OsString> = vec!["--config".into(), config_path.clone().into_os_string()];
+    let mut service_args: Vec<OsString> =
+        vec!["--config".into(), config_path.clone().into_os_string()];
+    service_args.extend(overrides);
 
     // On Unix the service process must know it is service-managed (a
     // supervisor owns the lifecycle), so an explicit marker is pinned
     // alongside the config path; the process worker sees it and skips its
     // own lifecycle ownership registration. Never rewritten after install.
     #[cfg(not(windows))]
-    args.push("--service-managed".into());
+    service_args.push("--service-managed".into());
 
     // On Windows the service process must enter the SCM dispatcher; the
     // marker arg trips that path at startup (and marks the process as
     // service-managed the same way).
     #[cfg(windows)]
-    args.push(WINDOWS_SERVICE_RUN_ARG.into());
+    service_args.push(WINDOWS_SERVICE_RUN_ARG.into());
 
     mgr.install(ServiceInstallCtx {
         label: label(),
         program,
-        args,
+        args: service_args,
         contents: None,
         username: None,
         working_directory: None,
@@ -152,20 +257,61 @@ fn install(mgr: &dyn ServiceManager, config_override: Option<&Path>) -> Result<(
     Ok(())
 }
 
-/// Resolve the config path to pin into the service definition: the given
-/// override, or `tor-socks5.ktav` in the current directory — made
-/// absolute either way.
-fn resolve_config_path(config_override: Option<&Path>) -> Result<PathBuf> {
-    let cwd = std::env::current_dir().context("resolving the current directory")?;
-    let raw = match config_override {
-        Some(p) => p.to_path_buf(),
-        None => cwd.join(DEFAULT_CONFIG_FILE),
+/// Resolve the config path to pin into the service definition, following the
+/// same fixed order as every other verb: `--config`, the env override, an
+/// existing CWD default, then the proxy-config fallback (per-user default).
+fn choose_config(
+    cli_override: Option<&Path>,
+    env_override: Option<&OsStr>,
+    cwd: &Path,
+    default_config: &Path,
+) -> PathBuf {
+    fn anchored(path: &Path, cwd: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        }
+    }
+    if let Some(path) = cli_override {
+        return anchored(path, cwd);
+    }
+    if let Some(path) = env_override {
+        return anchored(Path::new(path), cwd);
+    }
+    let cwd_default = cwd.join(DEFAULT_CONFIG_FILE);
+    if cwd_default.exists() {
+        return cwd_default;
+    }
+    default_config.to_path_buf()
+}
+
+#[cfg(not(target_os = "android"))]
+use crate::lifecycle::autostart::validate_upstream;
+
+/// Android has no lifecycle module; mirror the same `HOST:PORT` validation so
+/// a pinned `--upstream` is still checked before it reaches the service file.
+#[cfg(target_os = "android")]
+fn validate_upstream(upstream: &str) -> Result<()> {
+    anyhow::ensure!(
+        !upstream.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '\\' | '$' | '`' | '|' | '&' | ';' | '<' | '>' | '@' | '/'
+                )
+        }),
+        "upstream override {upstream:?} contains characters that cannot be safely quoted \
+         (credential, path-separator or whitespace characters are never persisted)"
+    );
+    let Some((host, port)) = upstream.rsplit_once(':') else {
+        bail!("upstream override must be HOST:PORT, got {upstream:?}");
     };
-    Ok(if raw.is_absolute() {
-        raw
-    } else {
-        cwd.join(raw)
-    })
+    anyhow::ensure!(!host.is_empty(), "upstream host must not be empty");
+    port.parse::<u16>()
+        .with_context(|| format!("upstream port must be numeric, got {port:?}"))?;
+    Ok(())
 }
 
 fn describe(status: &ServiceStatus) -> &'static str {
@@ -331,6 +477,10 @@ pub mod windows_runtime {
         status_handle: &ServiceStatusHandle,
         notify: Arc<tokio::sync::Notify>,
     ) -> anyhow::Result<()> {
+        // The runtime consumes exactly the overrides parsed from the
+        // installed image path (no other source): the same flags `service
+        // install` pins into the service definition.
+        let overrides = image_overrides(std::env::args_os());
         let runtime = crate::build_runtime()?;
         // The publisher reports StopPending via the SCM handle; a handle
         // error is persisted with the same payload-free rendering.
@@ -346,11 +496,12 @@ pub mod windows_runtime {
             }
         });
         runtime.block_on(crate::process::run_server_process(
-            config_from_image_args(),
+            overrides.config,
+            overrides.upstream_addr,
+            // Secrets are never persisted into the image path.
             None,
             None,
-            None,
-            false,
+            overrides.no_upstream,
             // The SCM owns this process's lifecycle: mark it managed.
             true,
             shutdown,
@@ -393,16 +544,56 @@ pub mod windows_runtime {
         }
     }
 
+    /// Launch overrides recovered from the installed image path. Only the
+    /// flags `service install` may persist are represented: secrets
+    /// (`--upstream-user` / `--upstream-pass`) are never recognized here.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub(super) struct ImageOverrides {
+        pub(super) config: Option<PathBuf>,
+        pub(super) upstream_addr: Option<String>,
+        pub(super) no_upstream: bool,
+    }
+
+    /// Parse image-path arguments into [`ImageOverrides`] (`--config <v>` /
+    /// `--config=<v>`, `--upstream <v>` / `--upstream=<v>`, `--no-upstream`).
+    /// Last occurrence wins; unknown arguments are ignored.
+    pub(super) fn image_overrides(args: impl IntoIterator<Item = OsString>) -> ImageOverrides {
+        let args: Vec<OsString> = args.into_iter().collect();
+        let mut parsed = ImageOverrides::default();
+        let mut index = 0;
+        while index < args.len() {
+            match args[index].to_str() {
+                Some("--config") => {
+                    if let Some(value) = args.get(index + 1) {
+                        parsed.config = Some(PathBuf::from(value));
+                        index += 1;
+                    }
+                }
+                Some("--upstream") => {
+                    if let Some(value) = args.get(index + 1) {
+                        parsed.upstream_addr = Some(value.to_string_lossy().into_owned());
+                        index += 1;
+                    }
+                }
+                Some("--no-upstream") => parsed.no_upstream = true,
+                Some(text) => {
+                    if let Some(value) = text.strip_prefix("--config=") {
+                        parsed.config = Some(PathBuf::from(value));
+                    } else if let Some(value) = text.strip_prefix("--upstream=") {
+                        parsed.upstream_addr = Some(value.to_string());
+                    }
+                }
+                None => {}
+            }
+            index += 1;
+        }
+        parsed
+    }
+
     /// Recover the `--config <path>` pinned into the installed image path,
     /// mirroring `run_server_process`'s defaults resolution.
     fn config_from_image_args() -> Option<PathBuf> {
-        let mut it = std::env::args_os();
-        while let Some(arg) = it.next() {
-            if arg.to_str() == Some("--config") {
-                return it.next().map(PathBuf::from);
-            }
-        }
-        None
+        image_overrides(std::env::args_os()).config
     }
 
     /// Best-effort diagnostic sink: a sibling file of the pinned config.
