@@ -275,6 +275,10 @@ pub struct SecurityConfig {
 impl SecurityConfig {
     /// Default of [`max_connections`](Self::max_connections).
     pub const DEFAULT_MAX_CONNECTIONS: u32 = 256;
+    /// Minimum permitted value of [`max_connections`](Self::max_connections).
+    pub const MIN_MAX_CONNECTIONS: u32 = 16;
+    /// Maximum permitted value of [`max_connections`](Self::max_connections).
+    pub const MAX_MAX_CONNECTIONS: u32 = 4096;
 }
 
 impl Default for SecurityConfig {
@@ -296,7 +300,8 @@ where
             "security.max_connections must be an integer; permitted values are 16 to 4096",
         )
     })?;
-    if (16..=4096).contains(&value) {
+    if (SecurityConfig::MIN_MAX_CONNECTIONS..=SecurityConfig::MAX_MAX_CONNECTIONS).contains(&value)
+    {
         Ok(value)
     } else {
         Err(serde::de::Error::custom(

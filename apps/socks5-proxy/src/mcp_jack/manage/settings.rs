@@ -338,4 +338,46 @@ mod tests {
         )
         .expect("good config passes check_saved");
     }
+
+    #[test]
+    fn config_apply_refuses_every_bad_config_without_modifying_the_file() {
+        const NOT_VALID: &str = "The saved configuration is not valid; nothing was applied";
+        const UNREADABLE: &str = "The saved configuration cannot be read; nothing was applied";
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (i, (text, expected)) in [
+            ("security.max_connections: 8\n", UNREADABLE),
+            ("security.max_connections: 5000\n", UNREADABLE),
+            ("listen: 0.0.0.0:1080\n", NOT_VALID),
+            ("auth.users_file: missing.ktav\n", NOT_VALID),
+            ("listen: []\n", NOT_VALID),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = dir.path().join(format!("bad-{i}.ktav"));
+            std::fs::write(&path, text).expect("seed bad config");
+            let before = std::fs::read(&path).unwrap();
+            assert_eq!(
+                super::super::launch::check_saved(
+                    &path,
+                    &Config::default(),
+                    json!({}),
+                    &LaunchOverrides::default(),
+                ),
+                Err(expected),
+                "{text:?}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{text:?}");
+        }
+
+        let good = dir.path().join("good.ktav");
+        std::fs::write(&good, "listen: 127.0.0.1:1080\n").expect("seed good config");
+        let before = std::fs::read(&good).unwrap();
+        let broken = LaunchOverrides::new(Some("not-a-host-port".into()), None, None, false);
+        assert_eq!(
+            super::super::launch::check_saved(&good, &Config::default(), json!({}), &broken),
+            Err(NOT_VALID)
+        );
+        assert_eq!(std::fs::read(&good).unwrap(), before);
+    }
 }

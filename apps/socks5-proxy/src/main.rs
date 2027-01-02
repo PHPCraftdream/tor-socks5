@@ -246,8 +246,8 @@ async fn async_main(cli: Cli) -> Result<ExitCode> {
         Some(Command::Service { action, user }) => {
             return service::run(action, user, cli.config.as_deref()).map(|()| ExitCode::SUCCESS);
         }
-        Some(Command::Config { action }) => {
-            return config_cmd::run(action, cli.config.as_deref()).map(|()| ExitCode::SUCCESS);
+        Some(Command::Config { ref action }) => {
+            return config_cmd::run_cli(&cli, action).map(|()| ExitCode::SUCCESS);
         }
         #[cfg(feature = "onion-service")]
         Some(Command::Onion { action }) => {
@@ -524,9 +524,11 @@ async fn lifecycle_control(
         }
     } else if action == "restart" {
         // Likewise: the owner is decided under the transition intent.
+        // Only that the file parses: the owner checks the whole configuration
+        // with its own launch parameters, which this command does not have.
         let validate = || {
-            config_cmd::validate_file(config, tor_socks5_server::UpstreamOverrides::default())
-                .map(|_| ())
+            let path = crate::config::Config::resolve_path(config);
+            crate::config::Config::load_with_override(Some(&path)).map(|_| ())
         };
         if lifecycle::restart(config, validate).await? {
             println!("tor-socks5 restarted");

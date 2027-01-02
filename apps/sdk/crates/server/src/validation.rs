@@ -12,7 +12,7 @@ use crate::upstream::{self, Upstream};
 
 /// Command-line upstream overrides resolved like the server's own start path.
 /// Default: no overrides, the upstream comes from the config.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct UpstreamOverrides<'a> {
     /// `--upstream HOST:PORT`.
     pub address: Option<&'a str>,
@@ -54,7 +54,10 @@ pub(crate) fn validate(
     require_auth_for_non_loopback: bool,
     pt: &PtBinary,
 ) -> Result<Option<Upstream>> {
-    if !(16..=4096).contains(&cfg.security.max_connections) {
+    if !(proxy_config::SecurityConfig::MIN_MAX_CONNECTIONS
+        ..=proxy_config::SecurityConfig::MAX_MAX_CONNECTIONS)
+        .contains(&cfg.security.max_connections)
+    {
         bail!("security.max_connections must be between 16 and 4096");
     }
     if cfg.listen.is_empty() {

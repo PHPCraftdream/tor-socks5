@@ -258,6 +258,65 @@ async fn the_channel_answers_every_client_and_then_stops() {
     ));
 }
 
+#[tokio::test]
+async fn restart_is_refused_when_config_conflicts_with_owner_upstream_and_owner_keeps_serving() {
+    let cfg = TempConfig::new("restart-refused");
+    std::fs::write(
+        cfg.override_path(),
+        "listen: 127.0.0.1:1080\ndns_server.enabled: true\n",
+    )
+    .expect("write dns config");
+    let session = OwnerSession::acquire(Some(cfg.override_path())).expect("acquire");
+    super::ctl::publish_running(&session, "127.0.0.1:19051").expect("publish running");
+    let dir = session.dir.clone();
+
+    struct RecordingStop(std::sync::atomic::AtomicBool);
+    impl super::ipc::GracefulStop for RecordingStop {
+        fn graceful_stop(
+            &self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            self.0.store(true, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+    let stopped = std::sync::Arc::new(RecordingStop(std::sync::atomic::AtomicBool::new(false)));
+
+    let spec = LaunchSpec {
+        exe: PathBuf::new(),
+        args: vec![
+            std::ffi::OsString::from("--config"),
+            cfg.override_path().as_os_str().to_owned(),
+            std::ffi::OsString::from("--upstream"),
+            std::ffi::OsString::from("127.0.0.1:9050"),
+        ],
+    };
+    let listener = super::ipc::prepare(&dir).expect("prepare");
+    let owner = tokio::spawn(super::ipc::listen(
+        listener,
+        std::sync::Arc::new(session),
+        spec,
+        stopped.clone(),
+    ));
+    let patience = std::time::Duration::from_secs(30);
+    let ask = |request: &'static str| super::ipc::transact(&dir, request, patience);
+
+    let reply = ask("RESTART").await.expect("reply");
+    assert_eq!(reply, "ERR restart refused: configuration is not valid");
+    assert!(
+        !stopped.0.load(Ordering::SeqCst),
+        "owner must not stop when the restart is refused"
+    );
+    let status = ask("STATUS").await.expect("reply");
+    assert!(status.starts_with("OK running pid="), "{status}");
+
+    assert_eq!(ask("STOP").await.unwrap(), "OK stopped");
+    let outcome = tokio::time::timeout(patience, owner).await.expect("ends");
+    assert!(matches!(
+        outcome.unwrap().unwrap(),
+        super::ipc::Outcome::Stopped
+    ));
+}
+
 #[test]
 fn unit_state_root_is_config_parent_scoped_and_reexec_stable() {
     let cfg = TempConfig::new("isolated-root");
@@ -398,4 +457,35 @@ fn entry_names(dir: &Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn the_replacement_is_pinned_to_the_validated_config() {
+    use std::ffi::OsString;
+
+    let words = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+    let spec = LaunchSpec {
+        exe: PathBuf::from("tor-socks5"),
+        args: words(&[
+            "--upstream",
+            "127.0.0.1:9050",
+            "--config",
+            "old.ktav",
+            "--no-upstream",
+            "--config=other.ktav",
+        ]),
+    };
+
+    let pinned = spec.pinned_to(Path::new("checked.ktav"));
+
+    assert_eq!(
+        pinned.args,
+        words(&[
+            "--config",
+            "checked.ktav",
+            "--upstream",
+            "127.0.0.1:9050",
+            "--no-upstream",
+        ])
+    );
 }

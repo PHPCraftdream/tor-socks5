@@ -111,7 +111,8 @@ mod tests {
             .validate(&cfg, &users, &path)
             .expect_err("CLI upstream override conflicts with the DNS listener");
         assert!(
-            err.to_string().contains("DNS listener requires Tor egress"),
+            err.to_string()
+                .contains("dns_server.enabled requires Tor egress"),
             "unexpected error: {err:#}"
         );
 
