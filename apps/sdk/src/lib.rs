@@ -246,7 +246,10 @@ pub mod runtime {
     /// (build the tracing fmt layer from a [`LogConfig`](crate::config::LogConfig)
     /// together with its non-blocking writer's guard, without installing a
     /// global subscriber).
-    pub use ::tor_socks5_runtime::host::logging::log_layer;
+    pub use ::tor_socks5_runtime::host::logging::{
+        log_layer, spawn_log_trimmer_from_env, trim_log_if_oversized, SPAWN_LOG_CAP, SPAWN_LOG_ENV,
+        SPAWN_LOG_TRIM_INTERVAL,
+    };
 }
 
 /// Pluggable-transport dispatch for an embedding host: when arti spawns

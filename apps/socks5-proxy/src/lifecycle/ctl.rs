@@ -223,11 +223,11 @@ fn spawn_and_settle(dir: &Path, canonical: &Path, extra_args: &[OsString]) -> Re
     args.extend(extra_args.iter().cloned());
     let exe = std::env::current_exe().context("resolving current executable")?;
     let spec = LaunchSpec { exe, args };
-    let (child, log_path) = spec
-        .spawn_detached_logged(dir, false)
+    let (child, log_path, bg_log_path, bg_offset) = spec
+        .spawn_detached_logged_with_sink(dir, false)
         .context("spawning detached instance")?;
     let pid = child.id();
-    wait_for_start_readiness(dir, canonical, child, &log_path)?;
+    wait_for_start_readiness(dir, canonical, child, &log_path, &bg_log_path, bg_offset)?;
     let address = record_address(dir, canonical, pid);
     Ok(StartReport {
         pid,
@@ -243,15 +243,23 @@ fn wait_for_start_readiness(
     canonical: &Path,
     mut child: std::process::Child,
     log_path: &Path,
+    fallback_log_path: &Path,
+    fallback_offset: u64,
 ) -> Result<()> {
     let canonical = canonical.to_string_lossy().into_owned();
     let deadline = std::time::Instant::now() + START_SETTLE_TIMEOUT;
     loop {
         if let Some(exit) = child.try_wait().context("inspecting spawned instance")? {
-            let tail = log_tail(log_path).unwrap_or_default();
+            let (shown_path, tail) = match log_tail(log_path).filter(|t| !t.is_empty()) {
+                Some(tail) => (log_path, tail),
+                None => match log_tail_from(fallback_log_path, fallback_offset) {
+                    Some(tail) => (fallback_log_path, tail),
+                    None => (log_path, String::new()),
+                },
+            };
             bail!(
                 "spawned instance exited early ({exit}); log: {}{}",
-                log_path.display(),
+                shown_path.display(),
                 if tail.is_empty() {
                     String::new()
                 } else {
@@ -277,8 +285,10 @@ fn wait_for_start_readiness(
         if std::time::Instant::now() >= deadline {
             bail!(
                 "spawned instance did not report readiness in time and may still be starting; \
-                 check it with `tor-socks5 status`, cancel it with `tor-socks5 stop`; log: {}",
-                log_path.display()
+                 check it with `tor-socks5 status`, cancel it with `tor-socks5 stop`; \
+                 log: {}, background log: {}",
+                log_path.display(),
+                fallback_log_path.display()
             );
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -319,6 +329,32 @@ fn log_tail(path: &Path) -> Option<String> {
     let text = String::from_utf8_lossy(&buf);
     let text = text.trim_start_matches(char::is_whitespace);
     Some(text.to_owned())
+}
+
+/// Last [`LOG_TAIL_BYTES`] of `path` starting at `offset` (or from 0 if the
+/// file is shorter than `offset`, e.g. after rotation or truncation).
+/// Returns `None` if `path` is not a regular file or has no new bytes.
+fn log_tail_from(path: &Path, offset: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let start = if len < offset { 0 } else { offset };
+    if len <= start {
+        return None;
+    }
+    let read_from = start.max(len.saturating_sub(LOG_TAIL_BYTES));
+    let to_read = len - read_from;
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(read_from)).ok()?;
+    let mut buf = Vec::with_capacity(to_read as usize);
+    file.take(to_read).read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
 // ------------------------------------------------------------------ status
@@ -718,5 +754,45 @@ pub(crate) async fn restart(
             bail!("replacement (pid {replacement_pid}) did not publish readiness in time");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[cfg(test)]
+mod spawn_log_tail_tests {
+    use super::log_tail_from;
+    use std::io::Write;
+
+    #[test]
+    fn log_tail_from_reads_only_bytes_after_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bg.log");
+        std::fs::write(&p, b"old launch output\n").unwrap();
+        let offset = 18;
+        assert!(log_tail_from(&p, offset).is_none());
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"new failure\n").unwrap();
+        assert_eq!(log_tail_from(&p, offset).as_deref(), Some("new failure\n"));
+    }
+
+    #[test]
+    fn log_tail_from_reads_from_start_when_file_shrank() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bg.log");
+        std::fs::write(&p, b"fresh after rotate\n").unwrap();
+        assert_eq!(
+            log_tail_from(&p, 5000).as_deref(),
+            Some("fresh after rotate\n")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_tail_from_refuses_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        let link = dir.path().join("link");
+        std::fs::write(&victim, b"secret").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(log_tail_from(&link, 0).is_none());
     }
 }

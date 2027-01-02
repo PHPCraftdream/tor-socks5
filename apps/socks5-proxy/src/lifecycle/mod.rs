@@ -90,6 +90,8 @@ pub(crate) use ctl::{
 };
 pub(crate) use ownership::OwnerSession;
 pub(crate) use spawn::current_launch_spec;
+#[cfg(not(target_os = "android"))]
+pub(crate) use spawn::describe_logs;
 
 /// Canonical config path resolution shared with the autostart module.
 /// For an absent config this still derives a stable absolute path (see
