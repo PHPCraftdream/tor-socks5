@@ -4,32 +4,14 @@ use crate::bridge_maintenance::seam_site::Site;
 #[cfg(any(test, feature = "test-seams"))]
 use crate::test_seams::Site;
 
-/// Budget for the post-termination usability check: how long [`heal`] waits
-/// for the live client to actually carry traffic again after
-/// `terminate_all_channels`, before giving up on this tick and letting the
-/// cooldown/backoff machinery gate the next attempt.
-pub(super) const VERIFY_TIMEOUT: Duration = Duration::from_secs(90);
-
 /// Minimum number of `TorTunnel::connect` attempts observed within a single
 /// tick before "attempts are still coming" (trigger condition 2) is treated
-/// as a real signal rather than noise. The incident analyzed in
-/// docs/upstream/guard-exhaustion-watchdog-spiral.md fired a rebuild on just
-/// 8 attempts over 218 s — already a weak sample to decide "this looks like
-/// a stale-channel problem" from. `1` (the previous implicit threshold, since
-/// the old check was only `== 0`) lets a single stray retry arm the rebuild
-/// decision; this raises the bar slightly without meaningfully delaying a
-/// real, live-traffic-driven trigger — a genuinely stale channel under
-/// actual use produces many attempts per tick, not one or two.
+/// as a real signal rather than noise.
 pub(super) const MIN_ATTEMPTS_TO_TRIGGER: u64 = 3;
 
-/// Once this many heal attempts (terminate-then-reconnect) fail in a row
-/// (terminate error, or the client still doesn't reconnect within
-/// [`VERIFY_TIMEOUT`]), the cooldown is raised to at least
-/// [`EXTENDED_REBUILD_COOLDOWN`]: a persistently blocked network does not merit
-/// retrying every few minutes. Field/constant names still say "rebuild" —
-/// that's the configured `[watchdog]` key (`rebuild_cooldown_secs`) this
-/// mirrors, kept stable across the rebuild-slot → in-place-heal switch so
-/// existing config files do not need to change.
+/// Once this many heal attempts fail in a row (or an `Unverified` heal is
+/// not followed by a successful connect), the cooldown is raised to at least
+/// [`EXTENDED_REBUILD_COOLDOWN`].
 pub(super) const CONSECUTIVE_FAILURES_BEFORE_BACKOFF: u32 = 3;
 
 /// Minimum cooldown once the consecutive failure threshold is reached.
@@ -59,49 +41,79 @@ pub(super) fn next_cooldown(consecutive_failures: u32, normal: Duration) -> Dura
     }
 }
 
-/// Signature gate on top of the three existing trigger conditions (stale
-/// success, fresh attempts, alive bridges) — see
-/// docs/upstream/guard-exhaustion-watchdog-spiral.md §3.A/§4.2 for the full
-/// analysis this implements.
+/// Failure counts observed in one watchdog tick window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WindowFailures {
+    pub(super) remote_timeout: u64,
+    pub(super) access_failed: u64,
+    pub(super) net_timeout: u64,
+    pub(super) no_path: u64,
+    pub(super) post_proxy: u64,
+}
+
+/// What the signature gate decided for a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GateDecision {
+    Allow,
+    DeclineTor,
+    DeclineNonTor,
+}
+
+/// Decide whether a heal window may proceed. Pure: no side effects.
 ///
-/// A rebuild only replaces *channels*; it cannot fix a class of failure that
-/// has nothing to do with stale channels. Two of the three classified
-/// `TorTunnel::connect` failure kinds are exactly that:
-/// - `RemoteNetworkTimeout`: the circuit reached the exit and the exit went
-///   silent. The Tor stack (guards, circuits, channels) is healthy — this is
-///   the far side's problem, and a rebuild changes nothing about it.
-/// - `TorAccessFailed`: guards are down or unsuitable (e.g. bridge
-///   descriptors missing). A rebuild lands in a *cold* slot whose guard
-///   state starts from scratch — it reproduces this exact condition rather
-///   than curing it (this is the mechanism behind the 12-minute outage
-///   analyzed in the spiral doc: rebuild swapped a live, merely degraded
-///   client for one that was guaranteed-broken for minutes).
-///
-/// Only `TorNetworkTimeout` (genuine circuit-build timeouts) is the
-/// "zombie channel after a network change" signature the watchdog exists to
-/// fix — fresh channels from a rebuild can plausibly resolve it.
-///
-/// Decision rule: decline (return `true`) when `net_timeout` is not the
-/// strict maximum of the three deltas *and* at least one of the other two
-/// is non-zero. This lets a `net_timeout`-dominated window (or a tie broken
-/// in its favor) through unconditionally, while a window dominated by
-/// `remote_timeout`/`access_failed` — including the incident's 8-for-8
-/// `RemoteNetworkTimeout` case — is declined. When all three deltas are
-/// zero (the failures came from some other, unclassified path, or there
-/// were no `TorTunnel::connect` failures at all this tick) the function
-/// returns `false`: no data means "behave as before", not "assume the
-/// worst".
+/// Only a window in which `TorNetworkTimeout` outnumbers every other class,
+/// or one with no classified failure at all, may heal. A declined window
+/// dominated by failures that are not about Tor's channels (`NoPath`,
+/// post-proxy) does not count towards the total-outage override.
+pub(super) fn evaluate_gate(f: WindowFailures) -> GateDecision {
+    let tor_side = f.remote_timeout.saturating_add(f.access_failed);
+    let not_channels = f.no_path.saturating_add(f.post_proxy);
+    let others = [f.remote_timeout, f.access_failed, f.no_path, f.post_proxy];
+    if f.net_timeout > 0 && others.iter().all(|&count| f.net_timeout > count) {
+        GateDecision::Allow
+    } else if not_channels > 0 && not_channels >= tor_side {
+        GateDecision::DeclineNonTor
+    } else if tor_side > 0 {
+        GateDecision::DeclineTor
+    } else {
+        GateDecision::Allow
+    }
+}
+
+/// [`evaluate_gate`] over the Tor classes alone, as the unit tests state it.
+#[cfg(test)]
 pub(super) fn should_decline_rebuild(
     new_remote_timeout: u64,
     new_access_failed: u64,
     new_net_timeout: u64,
 ) -> bool {
-    if new_remote_timeout == 0 && new_access_failed == 0 && new_net_timeout == 0 {
+    evaluate_gate(WindowFailures {
+        remote_timeout: new_remote_timeout,
+        access_failed: new_access_failed,
+        net_timeout: new_net_timeout,
+        no_path: 0,
+        post_proxy: 0,
+    }) != GateDecision::Allow
+}
+
+/// Settle a pending `Unverified` heal: count it as failed only when the
+/// success generation has not advanced since the heal; always clears the
+/// pending marker.
+pub(super) fn settle_unverified_heal(
+    pending_gen: &mut Option<u64>,
+    current_gen: u64,
+    consecutive_failures: &mut u32,
+) -> bool {
+    let Some(gen) = *pending_gen else {
         return false;
+    };
+    *pending_gen = None;
+    if current_gen == gen {
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        true
+    } else {
+        false
     }
-    let net_is_strict_max =
-        new_net_timeout > new_remote_timeout && new_net_timeout > new_access_failed;
-    !net_is_strict_max && (new_remote_timeout > 0 || new_access_failed > 0)
 }
 
 /// Whether enough consecutive gate-declined ticks have accumulated to
@@ -501,6 +513,9 @@ pub fn spawn_tor_watchdog(
             let mut prev_remote_timeout = handle.health().remote_timeout_count();
             let mut prev_access_failed = handle.health().access_failed_count();
             let mut prev_net_timeout = handle.health().net_timeout_count();
+            let mut prev_no_path = handle.health().no_path_count();
+            let mut prev_post_proxy = handle.health().post_proxy_count();
+            let mut unverified_heal_gen: Option<u64> = None;
             let mut last_rebuild: Option<tokio::time::Instant> = None;
             // Consecutive failed heal attempts (post-termination reconnect
             // verification timed out or never succeeded). Once it crosses
@@ -568,6 +583,22 @@ pub fn spawn_tor_watchdog(
                 let new_net_timeout = net_timeout.saturating_sub(prev_net_timeout);
                 prev_net_timeout = net_timeout;
 
+                let no_path = health.no_path_count();
+                let new_no_path = no_path.saturating_sub(prev_no_path);
+                prev_no_path = no_path;
+
+                let post_proxy = health.post_proxy_count();
+                let new_post_proxy = post_proxy.saturating_sub(prev_post_proxy);
+                prev_post_proxy = post_proxy;
+
+                let window = WindowFailures {
+                    remote_timeout: new_remote_timeout,
+                    access_failed: new_access_failed,
+                    net_timeout: new_net_timeout,
+                    no_path: new_no_path,
+                    post_proxy: new_post_proxy,
+                };
+
                 let since_anchor = readiness::success_age(started, last_success.instant);
                 if since_anchor < stale {
                     continue;
@@ -582,6 +613,31 @@ pub fn spawn_tor_watchdog(
                 let effective_cooldown = next_cooldown(consecutive_failures, cooldown);
                 if last_rebuild.is_some_and(|last| last.elapsed() < effective_cooldown) {
                     continue;
+                }
+                if settle_unverified_heal(
+                    &mut unverified_heal_gen,
+                    last_success.generation,
+                    &mut consecutive_failures,
+                ) {
+                    let settled_cooldown = next_cooldown(consecutive_failures, cooldown);
+                    if settled_cooldown > effective_cooldown {
+                        // Start the longer cooldown when the failure is confirmed.
+                        last_rebuild = Some(tokio::time::Instant::now());
+                    }
+                    warn!(
+                        consecutive_failures,
+                        threshold = CONSECUTIVE_FAILURES_BEFORE_BACKOFF,
+                        next_cooldown_secs = settled_cooldown.as_secs(),
+                        "tor stale-channel watchdog: previous unverified heal was not followed by a \
+                         successful connect — counting as failed"
+                    );
+                    if last_rebuild.is_some_and(|last| last.elapsed() < settled_cooldown) {
+                        let mut snapshot = status_tx.borrow().clone();
+                        snapshot.checks_started = checks_started;
+                        snapshot.consecutive_failures = consecutive_failures;
+                        status_tx.send_replace(snapshot);
+                        continue;
+                    }
                 }
                 let tor = tokio::select! {
                     biased;
@@ -611,54 +667,46 @@ pub fn spawn_tor_watchdog(
                     }
                     readiness::Outcome::NotReady => continue,
                 };
-                // Condition 4 (signature gate): the first three conditions only
-                // tell us "circuits are failing while attempts and bridges are
-                // both fine" — they cannot tell a stale channel from a healthy
-                // stack whose exits or guards are simply having a bad time.
-                // Terminating channels only forces a reconnect; if the failures
-                // this window are dominated by `RemoteNetworkTimeout` (exit went
-                // silent, Tor stack is fine) or `TorAccessFailed` (guards down/
-                // unsuitable), a reconnect over the same guards changes nothing.
-                // See `should_decline_rebuild`'s doc comment for the exact rule
-                // and docs/upstream/guard-exhaustion-watchdog-spiral.md §3.A/§4.2
-                // for the incident this closes (8 attempts in 218 s, all
-                // RemoteNetworkTimeout/ExitTimeout to one Telegram DC).
-                //
-                // Declining here is a deliberate non-attempt, not a failed one:
-                // `last_rebuild`/`consecutive_failures` are left untouched so
-                // the cooldown timer does not arm and a legitimate heal is not
-                // deferred if the signature flips to net-timeout-dominated on a
-                // later tick.
-                //
-                // After [`GATED_TICKS_BEFORE_OVERRIDE`] consecutive declined
-                // ticks the gate is overridden: the heal proceeds anyway (with
-                // cooldown/backoff/canary still applying), per the stability plan
-                // §1a — a sustained total outage is worth healing even when the
-                // failure signature is ambiguous.
-                let gate_declined =
-                    should_decline_rebuild(new_remote_timeout, new_access_failed, new_net_timeout);
-                gated_ticks = step_gated_ticks(gated_ticks, gate_declined);
-                if gate_declined {
-                    if should_override_decline(gated_ticks) {
+                // Condition 4 (signature gate): see `evaluate_gate`. Non-channel
+                // failures decline without arming the total-outage override;
+                // Tor-side failures decline until `GATED_TICKS_BEFORE_OVERRIDE`.
+                match evaluate_gate(window) {
+                    GateDecision::Allow => {}
+                    GateDecision::DeclineNonTor => {
                         warn!(
-                            gated_ticks,
-                            new_remote_timeout,
-                            new_access_failed,
-                            new_net_timeout,
-                            "signature override: total outage persists — healing despite a \
-                         RemoteNetworkTimeout/TorAccessFailed-dominated window"
-                        );
-                    } else {
-                        warn!(
-                            new_remote_timeout,
-                            new_access_failed,
-                            new_net_timeout,
+                            new_no_path = window.no_path,
+                            new_post_proxy = window.post_proxy,
+                            new_remote_timeout = window.remote_timeout,
+                            new_access_failed = window.access_failed,
+                            new_net_timeout = window.net_timeout,
                             "declining channel termination: failures in this window are \
-                         RemoteNetworkTimeout/TorAccessFailed, not TorNetworkTimeout \
-                         — reconnecting over the same guards would reproduce the same \
-                         state, not fix it"
+                             non-channel failures (NoPath/post-proxy), not TorNetworkTimeout"
                         );
                         continue;
+                    }
+                    GateDecision::DeclineTor => {
+                        gated_ticks = step_gated_ticks(gated_ticks, true);
+                        if should_override_decline(gated_ticks) {
+                            warn!(
+                                gated_ticks,
+                                new_remote_timeout = window.remote_timeout,
+                                new_access_failed = window.access_failed,
+                                new_net_timeout = window.net_timeout,
+                                "signature override: total outage persists — healing despite a \
+                                 RemoteNetworkTimeout/TorAccessFailed-dominated window"
+                            );
+                        } else {
+                            warn!(
+                                new_remote_timeout = window.remote_timeout,
+                                new_access_failed = window.access_failed,
+                                new_net_timeout = window.net_timeout,
+                                "declining channel termination: failures in this window are \
+                                 RemoteNetworkTimeout/TorAccessFailed, not TorNetworkTimeout \
+                                 — reconnecting over the same guards would reproduce the same \
+                                 state, not fix it"
+                            );
+                            continue;
+                        }
                     }
                 }
                 warn!(
@@ -673,7 +721,6 @@ pub fn spawn_tor_watchdog(
                  possibly stale channels from a network change"
                 );
 
-                let canary_target = health.last_success_target();
                 let heal_result = tokio::select! {
                     biased;
                     _ = token.cancelled() => break,
@@ -681,7 +728,13 @@ pub fn spawn_tor_watchdog(
                         health,
                         last_success.generation,
                         || handle.still_current(&tor) && handle.active_bridges() == active,
-                        || heal(&tor, canary_target),
+                        || async {
+                            #[cfg(test)]
+                            if health.force_unverified_heal.load(Ordering::Relaxed) {
+                                return HealResult::Unverified;
+                            }
+                            heal(&tor).await
+                        },
                     ) => result,
                 };
                 let Some(heal_result) = heal_result else {
@@ -690,6 +743,7 @@ pub fn spawn_tor_watchdog(
                 match &heal_result {
                     HealResult::Healed => {
                         last_rebuild = Some(tokio::time::Instant::now());
+                        unverified_heal_gen = None;
                         if consecutive_failures > 0 {
                             info!(
                             prior_consecutive_failures = consecutive_failures,
@@ -705,8 +759,8 @@ pub fn spawn_tor_watchdog(
                     HealResult::StillUnhealthy => {
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         last_rebuild = Some(tokio::time::Instant::now());
+                        unverified_heal_gen = None;
                         warn!(
-                            verify_timeout_secs = VERIFY_TIMEOUT.as_secs(),
                             consecutive_failures,
                             threshold = CONSECUTIVE_FAILURES_BEFORE_BACKOFF,
                             next_cooldown_secs =
@@ -717,25 +771,19 @@ pub fn spawn_tor_watchdog(
                         );
                     }
                     HealResult::Unverified => {
-                        // Termination succeeded but recovery was not (and
-                        // could not be) verified: production retains no
-                        // canary target. Arm the cooldown so the next
-                        // qualifying tick does not immediately re-heal
-                        // (retry-storm guard), but keep the backoff
-                        // counter — there is no evidence of recovery to
-                        // justify resetting it, and `Healed` must not be
-                        // published without actual evidence. Real recovery
-                        // shows up as a fresh `last_success` on the hot
-                        // path, which resets the counter above.
+                        // Termination ran but recovery was not verified: arm the
+                        // cooldown, keep the backoff counter, and count this as
+                        // failed if no success arrives before the next eligible tick.
                         last_rebuild = Some(tokio::time::Instant::now());
+                        unverified_heal_gen = Some(last_success.generation);
                         warn!(
                             consecutive_failures,
                             threshold = CONSECUTIVE_FAILURES_BEFORE_BACKOFF,
                             next_cooldown_secs =
                                 next_cooldown(consecutive_failures, cooldown).as_secs(),
                             "tor stale-channel watchdog: channels terminated but recovery could \
-                         not be verified (no canary target retained) — backoff kept, \
-                         will retry after cooldown"
+                         not be verified — backoff will advance if no success arrives \
+                         before the next eligible tick"
                         );
                     }
                     HealResult::TerminateFailed(e) => {
@@ -773,69 +821,36 @@ pub fn spawn_tor_watchdog(
     })
 }
 
-/// Outcome of one [`heal`] attempt.
+/// Outcome of one heal attempt.
 pub(super) enum HealResult {
-    /// Channels were terminated and the client reconnected successfully
-    /// (verified via [`verify_usable`]) within [`VERIFY_TIMEOUT`].
+    /// Channels were terminated and a caller-supplied verifier confirmed the
+    /// client reconnected.
     Healed,
-    /// Channels were terminated, but the client did not carry traffic again
-    /// within [`VERIFY_TIMEOUT`] — arti did not (yet) reconnect, or the
-    /// underlying network problem is not actually channel-related. The old
-    /// client is still live (there was never a second one to fall back to);
-    /// the caller backs off via the cooldown/consecutive-failures machinery.
+    /// Channels were terminated but the client did not carry traffic again
+    /// according to the verifier; the caller backs off via cooldown/backoff.
     StillUnhealthy,
-    /// `TorTunnel::terminate_all_channels` itself failed — e.g. the client
-    /// is not in a "running" state (see `arti_wrapper::TorTunnel::
-    /// terminate_all_channels`'s doc comment). No channels were touched.
+    /// `TorTunnel::terminate_all_channels` itself failed; no channels touched.
     TerminateFailed(anyhow::Error),
-    /// Channels were terminated, but recovery was **not verified**: the
-    /// caller passed no canary target (production always does — the handle
-    /// retains no last-success target), so no connect was attempted and
-    /// there is no evidence the client reconnected. The watchdog arms its
-    /// cooldown against a retry storm but does **not** reset
-    /// `consecutive_failures` — backoff clears only on evidence.
+    /// Channels were terminated, but recovery was **not verified** (production
+    /// runs no canary connect): no evidence the client reconnected. The
+    /// watchdog arms its cooldown and counts it as failed if no success
+    /// arrives before the next eligible tick.
     Unverified,
 }
 
 #[cfg(test)]
 pub(crate) async fn test_heal(tor: &TorTunnel) -> bool {
-    // With no canary target the heal cannot be verified, so "performed"
-    // means the termination stage completed (Healed or Unverified) —
-    // these call sites only assert that channels were actually reset.
-    matches!(
-        heal(tor, None).await,
-        HealResult::Healed | HealResult::Unverified
-    )
+    // "Performed" means the termination stage completed (Unverified).
+    matches!(heal(tor).await, HealResult::Unverified)
 }
 
-/// Terminate every channel the live `tor` client's `ChanMgr` currently
-/// tracks, then judge whether the client actually recovers.
-///
-/// ## Why there is still a canary here
-///
-/// The rebuild-slot design canary-tested a *second*, freshly bootstrapped
-/// client before trusting it enough to replace the first — the two-client
-/// setup was the whole point of the canary (never trust the newcomer
-/// blindly). Here there is exactly one client, and terminating its channels
-/// cannot itself be undone or second-guessed — there is no alternative to
-/// swap to. So the canary's role changes from "gatekeeper before a swap" to
-/// "signal for the backoff/cooldown machinery": did terminating the
-/// channels actually let the client reconnect, or is whatever was wrong
-/// with the network still wrong? Reusing [`verify_usable`] (retry the most
-/// recent successful `(host, port)` under [`VERIFY_TIMEOUT`]) keeps that
-/// judgment identical to the old design's *when a target exists*: a verified
-/// reconnect reports [`HealResult::Healed`], a failed one
-/// [`HealResult::StillUnhealthy`] with the backoff machinery engaged. In
-/// production no target is retained, so the verify stage reports
-/// [`HealResult::Unverified`] — the reset happened, but success is claimed
-/// on no evidence: the watchdog keeps its backoff counter, arms its cooldown
-/// against a retry storm, and publishes `HealOutcome::Unverified` (never
-/// `Healed`). Only a later verified heal or a fresh successful connect
-/// observed on the hot path clears the counter.
-pub(super) async fn heal(tor: &TorTunnel, canary_target: Option<(String, u16)>) -> HealResult {
+/// Terminate every channel the live `tor` client tracks and report the
+/// outcome. Production runs no canary connect; the watchdog judges recovery
+/// from a fresh successful connect observed on the hot path.
+pub(super) async fn heal(tor: &TorTunnel) -> HealResult {
     heal_with(
         || tor.terminate_all_channels().map_err(anyhow::Error::new),
-        || verify_usable(tor, canary_target),
+        || async { None },
     )
     .await
 }
@@ -856,22 +871,6 @@ where
         // whether the client recovered. Never report Healed here.
         None => HealResult::Unverified,
     }
-}
-
-/// Try to actually establish a connection through the client before
-/// declaring a heal attempt successful. `target` is a (host, port) pair to
-/// retry against; production always passes `None` (no target is retained),
-/// which performs **no network I/O and returns `None`** — "unverified",
-/// not "verified". The `Some` path (tests that arm a synthetic target via
-/// the `cfg(test)` setter) returns `Some(connect succeeded)`.
-pub(super) async fn verify_usable(tor: &TorTunnel, target: Option<(String, u16)>) -> Option<bool> {
-    let (host, port) = target?;
-    Some(
-        tokio::time::timeout(VERIFY_TIMEOUT, tor.connect(&host, port))
-            .await
-            .map(|r| r.is_ok())
-            .unwrap_or(false),
-    )
 }
 
 #[cfg(test)]

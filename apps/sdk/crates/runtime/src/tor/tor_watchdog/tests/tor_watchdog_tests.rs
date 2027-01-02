@@ -1,3 +1,4 @@
+use super::health::{classify_connect_kind, record_failure_class, FailureClass};
 use super::runtime::*;
 use super::*;
 use std::sync::Once;
@@ -60,10 +61,9 @@ async fn heal_calls_real_channel_manager_termination() {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
         tor.terminate_all_channels().unwrap();
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let result = heal(&tor, None).await;
-        // No canary target (production always passes None): the termination
-        // ran, but recovery was NOT verified — this is the PRIV-N6 fix. The
-        // old behavior reported Healed here without any evidence.
+        let result = heal(&tor).await;
+        // Production runs without a canary target: termination ran, but
+        // recovery is unverified without post-heal evidence.
         assert!(matches!(result, HealResult::Unverified));
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
         tor.terminate_all_channels().unwrap();
@@ -130,8 +130,8 @@ async fn heal_orchestration_orders_fake_termination_and_relaunch() {
     assert!(!called.get());
 }
 
-/// The verifier IS polled; with a `None` target `verify_usable` performs no
-/// network I/O and returns `None`. Fully offline and deterministic.
+/// The verifier IS polled; a verifier that returns `None` (production) is no
+/// evidence of recovery. Fully offline and deterministic.
 #[tokio::test]
 async fn heal_without_canary_target_reports_unverified_not_healed() {
     let result = heal_with(|| Ok(()), || async { None }).await;
@@ -158,33 +158,6 @@ fn record_success_stamps_nonzero() {
     h.record_success();
     let s = h.last_success_secs();
     assert!(s > 0, "record_success must stamp a real unix time");
-}
-
-/// `record_success_target` is a compatibility no-op — production does not
-/// retain the last successful target. Recording therefore retains nothing.
-#[test]
-fn success_target_roundtrips_and_starts_empty() {
-    let h = TorHealth::default();
-    assert_eq!(h.last_success_target(), None);
-    h.record_success_target("example.com", 443);
-    assert_eq!(
-        h.last_success_target(),
-        None,
-        "production must not retain the recorded success target"
-    );
-}
-
-/// Repeated `record_success_target` calls retain nothing.
-#[test]
-fn success_target_last_write_wins() {
-    let h = TorHealth::default();
-    h.record_success_target("first.example", 80);
-    h.record_success_target("second.example", 8080);
-    assert_eq!(
-        h.last_success_target(),
-        None,
-        "no success target may be retained after recording"
-    );
 }
 
 #[test]
@@ -221,44 +194,6 @@ fn unix_secs_is_plausible() {
 }
 
 #[tokio::test]
-async fn verify_usable_skips_network_when_no_target() {
-    // `target: None` must short-circuit to `true` without ever touching
-    // the network — this is the "nothing to compare against yet" case
-    // (process just started, no success recorded on this handle). We
-    // can't cheaply fake a *bootstrapped* TorTunnel in a unit test, but
-    // `create_unbootstrapped_with` is synchronous and does no I/O, so it
-    // is safe to use here purely to get a real `&TorTunnel` reference —
-    // if `verify_usable` ever tried to use it (it must not, for
-    // `target: None`), the call would hang/fail and the test would
-    // never reach the assertion below within the runtime's default
-    // behavior, since nothing here awaits a bootstrap.
-    //
-    // `state_dir` must point at a fresh tempdir, not `Default::default()`'s
-    // `None` (which falls back to arti's shared per-user OS-default
-    // state/cache location): constructing even an "unbootstrapped"
-    // client eagerly opens that directory's storage, which is flaky on
-    // CI (`DirMgrSetup(ReadOnlyStorage(NoDatabase))` on a fresh runner
-    // with no prior arti state, or a real `SqliteError` when concurrent
-    // tests in this same binary race on the same shared path) — this is
-    // exactly the fragility `packages/arti-wrapper/src/lib.rs`'s
-    // `signal_bridge_failure_*` tests hit and fixed the same way.
-    let dir = tempfile::tempdir().unwrap();
-    let settings = arti_wrapper::Settings {
-        state_dir: Some(dir.path().to_path_buf()),
-        ..Default::default()
-    };
-    ensure_crypto_provider();
-    let tor = arti_wrapper::TorTunnel::create_unbootstrapped_with(settings)
-        .expect("synchronous, no-I/O construction must succeed");
-    assert_eq!(
-        verify_usable(&tor, None).await,
-        None,
-        "target: None must be reported as UNVERIFIED without a network round-trip — \
-         never as verified usable"
-    );
-}
-
-#[tokio::test]
 async fn heal_reports_terminate_failed_on_a_client_that_is_not_running() {
     // A `TorTunnel` built via `create_unbootstrapped_with` is
     // synchronous, does no I/O, and never reaches arti's "running"
@@ -280,7 +215,7 @@ async fn heal_reports_terminate_failed_on_a_client_that_is_not_running() {
     ensure_crypto_provider();
     let tor = arti_wrapper::TorTunnel::create_unbootstrapped_with(settings)
         .expect("synchronous, no-I/O construction must succeed");
-    match heal(&tor, None).await {
+    match heal(&tor).await {
         HealResult::TerminateFailed(_) => {}
         HealResult::Healed => panic!("an unbootstrapped client cannot have healed"),
         HealResult::StillUnhealthy => panic!(
@@ -296,15 +231,16 @@ async fn heal_reports_terminate_failed_on_a_client_that_is_not_running() {
 
 #[test]
 fn error_class_counters_roundtrip_independently() {
-    // Each of the three class counters starts at 0 and accumulates
-    // independently of the others — the same "record N times, read N"
-    // shape as `attempt_count`, but exercised three times over so a
-    // copy-paste mistake wiring one counter to the wrong field would
-    // fail this test.
+    // Each class counter starts at 0 and accumulates independently of
+    // the others — the same "record N times, read N" shape as
+    // `attempt_count`, but exercised for every class so a copy-paste
+    // mistake wiring one counter to the wrong field would fail this test.
     let h = TorHealth::default();
     assert_eq!(h.remote_timeout_count(), 0);
     assert_eq!(h.access_failed_count(), 0);
     assert_eq!(h.net_timeout_count(), 0);
+    assert_eq!(h.no_path_count(), 0);
+    assert_eq!(h.post_proxy_count(), 0);
 
     h.record_remote_timeout();
     h.record_remote_timeout();
@@ -320,6 +256,16 @@ fn error_class_counters_roundtrip_independently() {
         0,
         "recording remote_timeout must not bump net_timeout"
     );
+    assert_eq!(
+        h.no_path_count(),
+        0,
+        "recording remote_timeout must not bump no_path"
+    );
+    assert_eq!(
+        h.post_proxy_count(),
+        0,
+        "recording remote_timeout must not bump post_proxy"
+    );
 
     h.record_access_failed();
     h.record_access_failed();
@@ -334,6 +280,16 @@ fn error_class_counters_roundtrip_independently() {
         0,
         "recording access_failed must not bump net_timeout"
     );
+    assert_eq!(
+        h.no_path_count(),
+        0,
+        "recording access_failed must not bump no_path"
+    );
+    assert_eq!(
+        h.post_proxy_count(),
+        0,
+        "recording access_failed must not bump post_proxy"
+    );
 
     h.record_net_timeout();
     assert_eq!(h.net_timeout_count(), 1);
@@ -347,13 +303,73 @@ fn error_class_counters_roundtrip_independently() {
         2,
         "recording net_timeout must not touch access_failed"
     );
+    assert_eq!(
+        h.no_path_count(),
+        0,
+        "recording net_timeout must not bump no_path"
+    );
+    assert_eq!(
+        h.post_proxy_count(),
+        0,
+        "recording net_timeout must not bump post_proxy"
+    );
+
+    h.record_no_path();
+    h.record_no_path();
+    h.record_no_path();
+    h.record_no_path();
+    assert_eq!(h.no_path_count(), 4);
+    assert_eq!(
+        h.remote_timeout_count(),
+        3,
+        "recording no_path must not touch remote_timeout"
+    );
+    assert_eq!(
+        h.access_failed_count(),
+        2,
+        "recording no_path must not touch access_failed"
+    );
+    assert_eq!(
+        h.net_timeout_count(),
+        1,
+        "recording no_path must not touch net_timeout"
+    );
+    assert_eq!(
+        h.post_proxy_count(),
+        0,
+        "recording no_path must not bump post_proxy"
+    );
+
+    h.record_post_proxy();
+    h.record_post_proxy();
+    assert_eq!(h.post_proxy_count(), 2);
+    assert_eq!(
+        h.remote_timeout_count(),
+        3,
+        "recording post_proxy must not touch remote_timeout"
+    );
+    assert_eq!(
+        h.access_failed_count(),
+        2,
+        "recording post_proxy must not touch access_failed"
+    );
+    assert_eq!(
+        h.net_timeout_count(),
+        1,
+        "recording post_proxy must not touch net_timeout"
+    );
+    assert_eq!(
+        h.no_path_count(),
+        4,
+        "recording post_proxy must not touch no_path"
+    );
 }
 
 #[test]
 fn classify_and_record_ignores_non_connect_variants() {
     // `TorError` variants other than `Connect` (e.g. a config error
     // raised before any network activity) carry no `arti_client::Error`
-    // to classify — `classify_and_record` must leave all three counters
+    // to classify — `classify_and_record` must leave all counters
     // untouched rather than guess.
     let h = TorHealth::default();
     let err = arti_wrapper::TorError::InvalidBridge("not a real bridge line".to_string());
@@ -361,6 +377,161 @@ fn classify_and_record_ignores_non_connect_variants() {
     assert_eq!(h.remote_timeout_count(), 0);
     assert_eq!(h.access_failed_count(), 0);
     assert_eq!(h.net_timeout_count(), 0);
+    assert_eq!(h.no_path_count(), 0);
+    assert_eq!(h.post_proxy_count(), 0);
+}
+
+#[test]
+fn classify_and_record_counts_post_proxy_variants() {
+    let h = TorHealth::default();
+    let errors = [
+        arti_wrapper::TorError::PostSocksTimeout,
+        arti_wrapper::TorError::PostHttpTimeout,
+    ];
+    for err in &errors {
+        classify_and_record(err, &h);
+    }
+    assert_eq!(h.post_proxy_count(), 2);
+    assert_eq!(h.remote_timeout_count(), 0);
+    assert_eq!(h.access_failed_count(), 0);
+    assert_eq!(h.net_timeout_count(), 0);
+    assert_eq!(h.no_path_count(), 0);
+}
+
+#[test]
+fn classify_connect_kind_maps_tor_error_kinds() {
+    for kind in [tor_error::ErrorKind::NoPath, tor_error::ErrorKind::NoExit] {
+        assert_eq!(classify_connect_kind(kind), Some(FailureClass::NoPath));
+    }
+    assert_eq!(
+        classify_connect_kind(tor_error::ErrorKind::RemoteNetworkTimeout),
+        Some(FailureClass::RemoteTimeout)
+    );
+    assert_eq!(
+        classify_connect_kind(tor_error::ErrorKind::TorAccessFailed),
+        Some(FailureClass::AccessFailed)
+    );
+    assert_eq!(
+        classify_connect_kind(tor_error::ErrorKind::TorNetworkTimeout),
+        Some(FailureClass::NetTimeout)
+    );
+    assert_eq!(classify_connect_kind(tor_error::ErrorKind::Other), None);
+
+    let h = TorHealth::default();
+    record_failure_class(FailureClass::NoPath, &h);
+    assert_eq!(h.no_path_count(), 1);
+    record_failure_class(FailureClass::RemoteTimeout, &h);
+    assert_eq!(h.remote_timeout_count(), 1);
+    record_failure_class(FailureClass::AccessFailed, &h);
+    assert_eq!(h.access_failed_count(), 1);
+    record_failure_class(FailureClass::NetTimeout, &h);
+    assert_eq!(h.net_timeout_count(), 1);
+    assert_eq!(h.post_proxy_count(), 0);
+}
+
+#[test]
+fn evaluate_gate_declines_no_path_only_without_override() {
+    let f = WindowFailures {
+        no_path: 5,
+        ..Default::default()
+    };
+    assert_eq!(evaluate_gate(f), GateDecision::DeclineNonTor);
+}
+
+#[test]
+fn evaluate_gate_declines_post_proxy_only_without_override() {
+    for f in [
+        WindowFailures {
+            post_proxy: 5,
+            ..Default::default()
+        },
+        WindowFailures {
+            no_path: 3,
+            post_proxy: 5,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(evaluate_gate(f), GateDecision::DeclineNonTor);
+    }
+}
+
+#[test]
+fn evaluate_gate_allows_net_timeout_dominant_even_with_no_path_and_post_proxy() {
+    for f in [
+        WindowFailures {
+            net_timeout: 5,
+            no_path: 2,
+            post_proxy: 2,
+            ..Default::default()
+        },
+        WindowFailures {
+            net_timeout: 3,
+            remote_timeout: 1,
+            access_failed: 1,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(evaluate_gate(f), GateDecision::Allow);
+    }
+}
+
+#[test]
+fn evaluate_gate_declines_tor_for_remote_timeout_and_access_failed_but_allows_no_data() {
+    for f in [
+        WindowFailures {
+            remote_timeout: 5,
+            ..Default::default()
+        },
+        WindowFailures {
+            access_failed: 5,
+            ..Default::default()
+        },
+    ] {
+        assert_eq!(evaluate_gate(f), GateDecision::DeclineTor);
+    }
+    assert_eq!(
+        evaluate_gate(WindowFailures::default()),
+        GateDecision::Allow
+    );
+}
+
+/// A few non-channel failures must not keep a Tor-side outage from arming
+/// the override, and real build timeouts still have to outnumber them.
+#[test]
+fn evaluate_gate_weighs_non_channel_failures_against_the_rest() {
+    let mostly_tor = WindowFailures {
+        remote_timeout: 10,
+        post_proxy: 1,
+        ..Default::default()
+    };
+    assert_eq!(evaluate_gate(mostly_tor), GateDecision::DeclineTor);
+    let mostly_proxy = WindowFailures {
+        net_timeout: 2,
+        post_proxy: 5,
+        ..Default::default()
+    };
+    assert_eq!(evaluate_gate(mostly_proxy), GateDecision::DeclineNonTor);
+}
+
+#[test]
+fn settle_unverified_heal_counts_failure_only_when_no_success_arrived() {
+    let mut pending = None;
+    let mut failures = 0;
+    assert!(!settle_unverified_heal(&mut pending, 7, &mut failures));
+    assert_eq!(failures, 0);
+    assert!(pending.is_none());
+
+    let mut pending = Some(7);
+    let mut failures = 0;
+    assert!(settle_unverified_heal(&mut pending, 7, &mut failures));
+    assert_eq!(failures, 1);
+    assert!(pending.is_none());
+
+    let mut pending = Some(7);
+    let mut failures = 1;
+    assert!(!settle_unverified_heal(&mut pending, 8, &mut failures));
+    assert_eq!(failures, 1);
+    assert!(pending.is_none());
 }
 
 #[test]

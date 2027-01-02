@@ -311,14 +311,16 @@ handshake, идентичностью `AuthState` и опубликованны�
 отклоняется. При допуске задача уступает async runtime, если публикация кратко
 удерживает snapshot lock; она не блокирует runtime на std `RwLock`. После
 публикации устаревшее proof не допускается. Уже допущенный dial держит lease и
-завершается по старой политике; перечитывание реестра возвращается после сброса
-lease, допущенных с прошлого перечитывания (включая TOFU-публикации), не задерживая
-новые входы. Lease освобождается до ответа `Established` и relay. Уже установленные
+завершается по старой политике; явное перечитывание реестра возвращается после сброса
+lease, допущенных с прошлого явного перечитывания (включая TOFU-публикации), не
+задерживая новые входы, а периодическое обновление их не ждёт. Lease освобождается до ответа `Established` и relay. Уже установленные
 туннели не отзываются. При отмене lease допуска освобождается; блокирующая проверка
 или TOFU могут завершиться и сохранить данные после отмены сокета.
 
 While the proxy is running, the authenticated registry polls the users file roughly every
 three seconds under normal conditions and keeps the last valid snapshot on a failed read.
+Each periodic refresh applies the new snapshot immediately and does not wait for connections
+that are still being established; only an explicit reload waits for leases admitted before it.
 Changing `auth.enabled` or the selected path requires restart. Existing established tunnels
 are not revoked by login-policy changes.
 
