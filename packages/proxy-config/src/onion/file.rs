@@ -7,14 +7,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 use ktav::edit::{edit_value_segments, insert_value_segments, remove_value_segments};
 use persist_lock::{PathLock, CLI_LOCK_WAIT};
 
 use crate::onion_services::OnionFile;
-use crate::{Config, OnionServiceEntry, SAVE_SEQ};
+use crate::{Config, OnionServiceEntry};
 
 /// Ktav comments are `##` lines (a single `#` is content).
 pub(crate) const HEADER: &str =
@@ -152,7 +151,8 @@ pub(crate) fn onion_text(services: &[OnionServiceEntry]) -> Result<String> {
 /// only the changed values edited, so the comments in it stay. A file that
 /// still starts with the exact [`OLD_HEADER`] gets [`HEADER`] instead.
 fn updated_text(path: &Path, services: &[OnionServiceEntry]) -> Result<String> {
-    let old = fs::read_to_string(path).ok();
+    let old = persist_lock::read_existing(path)
+        .with_context(|| format!("read onion services file {}", path.display()))?;
     let old = old.map(|text| match text.strip_prefix(OLD_HEADER) {
         Some(rest) => format!("{HEADER}{rest}"),
         None => text,
@@ -393,17 +393,12 @@ fn child<P: AsRef<str>>(path: &[P], key: &str) -> Vec<String> {
     path
 }
 
-/// Atomic write through [`persist_lock::TempFileGuard`] that keeps the key
-/// private: the guard creates the temp file restricted to its owner (Unix
-/// mode 0600) before any byte of the secret is written, so no chmod here.
-/// On Windows there is no chmod; the file inherits the ACL of its directory,
-/// like every other file of the config.
+/// Atomic write through [`persist_lock::write_atomic`]: the guard creates
+/// the temp file restricted to its owner (Unix mode 0600) before any byte
+/// of the secret is written, so no chmod here. On Windows the file inherits
+/// the ACL of its directory, like every other file of the config.
 pub(crate) fn write_private_atomic(path: &Path, body: &str) -> Result<()> {
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut guard = persist_lock::TempFileGuard::create(path, seq)?;
-    guard.write_all(body.as_bytes())?;
-    guard.finish()?;
-    Ok(())
+    persist_lock::write_atomic(path, body).map_err(Into::into)
 }
 
 #[cfg(test)]

@@ -1,11 +1,17 @@
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::{Connection, StatementStatus};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
-use super::{Health, StatisticsPaths, Store, RESTORE_NEXT_PAGE_SQL, SCHEMA};
+use super::{
+    with_shutdown, FutureHighwater, Health, StatisticsPaths, StatisticsWorker, Store,
+    RESTORE_NEXT_PAGE_SQL, SCHEMA,
+};
 
 const NOW: i64 = 1_800_000_000;
 
@@ -188,4 +194,113 @@ fn restore_next_page_keyset_does_not_scale_with_offset() {
     assert!(old_late >= old_early * 4, "{evidence}");
     assert!(new_late <= new_early + 16, "{evidence}");
     assert!(old_late >= new_late * 4, "{evidence}");
+}
+
+/// Future persisted highwater waits on tokio time instead of disabling
+/// statistics until restart; catch-up reopens with history intact.
+#[tokio::test(start_paused = true)]
+async fn future_highwater_retries_when_clock_catches_up() {
+    let fixture = Fixture::new();
+    drop(Store::open(fixture.paths.clone(), NOW).unwrap());
+    let highwater = NOW + 120;
+    let database = Connection::open(&fixture.paths.database).unwrap();
+    database
+        .execute(
+            "UPDATE meta SET highwater=?1,accepted=101,saved=101 WHERE id=1",
+            [highwater],
+        )
+        .unwrap();
+    database
+        .execute(
+            "INSERT INTO query_seconds(domain,rr_type,class,second,count)
+             VALUES('preserved.test.',1,1,?1,101)",
+            [NOW],
+        )
+        .unwrap();
+    drop(database);
+    let blocked = match Store::open(fixture.paths.clone(), NOW) {
+        Ok(_) => panic!("future highwater must fail loud"),
+        Err(error) => {
+            error
+                .downcast_ref::<FutureHighwater>()
+                .expect("typed future highwater error")
+                .highwater
+        }
+    };
+    assert_eq!(blocked, highwater);
+
+    let now = Arc::new(AtomicI64::new(NOW));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (waiting_tx, mut waiting_rx) = oneshot::channel::<()>();
+    let waiting_tx = Mutex::new(Some(waiting_tx));
+    let clock_now = now.clone();
+    let clock = move || {
+        let value = clock_now.load(Ordering::SeqCst);
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            if let Some(tx) = waiting_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+        value
+    };
+    let paths = fixture.paths.clone();
+    let mut open = Box::pin(StatisticsWorker::open_with_clock(paths, clock));
+    tokio::select! {
+        waiting = &mut waiting_rx => waiting.unwrap(),
+        _ = &mut open => panic!("open finished before UTC catch-up"),
+    }
+    now.store(highwater + 1, Ordering::SeqCst);
+    tokio::time::advance(Duration::from_secs(120)).await;
+    let (statistics, worker) = open.await.unwrap();
+    assert_eq!(statistics.status().accepted, 101);
+    assert_eq!(statistics.status().saved, 101);
+    let database = Connection::open(&fixture.paths.database).unwrap();
+    let (count, stored): (i64, i64) = database
+        .query_row(
+            "SELECT (SELECT SUM(count) FROM query_seconds),highwater FROM meta",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((count, stored), (101, highwater + 1));
+    drop(database);
+    worker.shutdown().await.unwrap();
+}
+
+/// Cancelling while waiting for UTC must abort the wait without a timer.
+#[tokio::test(start_paused = true)]
+async fn future_highwater_wait_aborts_on_shutdown() {
+    let fixture = Fixture::new();
+    drop(Store::open(fixture.paths.clone(), NOW).unwrap());
+    let database = Connection::open(&fixture.paths.database).unwrap();
+    database
+        .execute("UPDATE meta SET highwater=?1 WHERE id=1", [NOW + 3600])
+        .unwrap();
+    drop(database);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (waiting_tx, mut waiting_rx) = oneshot::channel::<()>();
+    let waiting_tx = Mutex::new(Some(waiting_tx));
+    let clock = move || {
+        if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+            if let Some(tx) = waiting_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+        NOW
+    };
+    let shutdown = CancellationToken::new();
+    let paths = fixture.paths.clone();
+    let cancel = shutdown.clone();
+    let mut open = Box::pin(with_shutdown(cancel, async move {
+        StatisticsWorker::open_with_clock(paths, clock).await
+    }));
+    tokio::select! {
+        waiting = &mut waiting_rx => waiting.unwrap(),
+        _ = &mut open => panic!("open finished before UTC catch-up"),
+    }
+    shutdown.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(1), open)
+        .await
+        .expect("shutdown must abort the highwater wait");
+    assert!(result.is_err());
 }

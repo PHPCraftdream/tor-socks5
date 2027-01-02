@@ -28,7 +28,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -62,10 +61,6 @@ pub(crate) fn validate_name(name: &str) -> Result<(), NameError> {
     }
     Ok(())
 }
-
-/// Monotonic counter giving every save() call a unique temp-file name, even
-/// when saves run concurrently within one process.
-static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The on-disk users registry: the account list backed by a single
 /// Ktav file. Read with [`load`](Self::load), written back atomically
@@ -146,17 +141,12 @@ impl UsersConfig {
     /// one. Creates the parent directory if missing. An existing file is
     /// edited in place (only the changed values), so its comments stay.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let old = fs::read_to_string(path).ok();
+        let old = persist_lock::read_existing(path)
+            .with_context(|| format!("read {}", path.display()))?;
         let body = persist_lock::render_update(old.as_deref(), self, "")
             .context("serialise users config")?;
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut guard = persist_lock::TempFileGuard::create(path, seq)?;
-        guard
-            .write_all(body.as_bytes())
-            .with_context(|| format!("write {}", guard.temp_path().display()))?;
-        guard
-            .finish()
-            .with_context(|| format!("publish {}", path.display()))?;
+        persist_lock::write_atomic(path, &body)
+            .with_context(|| format!("write {}", path.display()))?;
         Ok(())
     }
 
@@ -686,6 +676,29 @@ users: [
         .unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "users file must be owner-only");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_an_unreadable_file() {
+        let dir = tmp_dir();
+        let path = dir.join("users-unreadable.ktav");
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+
+        let error = format!(
+            "{:#}",
+            UsersConfig {
+                users: vec![user("alice", true)],
+            }
+            .save(&path)
+            .unwrap_err()
+        );
+        assert!(error.contains("users-unreadable.ktav"), "{error}");
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            [0xff, 0xfe],
+            "an unreadable file must not be overwritten"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

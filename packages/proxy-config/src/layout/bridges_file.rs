@@ -6,11 +6,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result};
 
-use crate::{BridgesConfig, Config, SAVE_SEQ};
+use crate::{BridgesConfig, Config};
 use persist_lock::{PathLock, CLI_LOCK_WAIT};
 
 /// Ktav comments are `##` lines (a single `#` is content).
@@ -43,7 +42,8 @@ impl Config {
     /// back. Atomic like [`Config::write`].
     pub fn write_bridges(&self, config_path: &Path) -> Result<()> {
         let path = Self::bridges_path(config_path);
-        let old = fs::read_to_string(&path).ok();
+        let old = persist_lock::read_existing(&path)
+            .with_context(|| format!("read bridges file {}", path.display()))?;
         let old = old.map(|text| match text.strip_prefix(OLD_HEADER) {
             Some(rest) => format!("{HEADER}{rest}"),
             None => text,
@@ -119,11 +119,7 @@ pub(crate) fn load(config_path: &Path) -> Result<BridgesConfig> {
 /// atomic rename, so readers see the old or the new full file, never a torn
 /// one.
 pub(crate) fn write_atomic(path: &Path, body: &str) -> Result<()> {
-    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut guard = persist_lock::TempFileGuard::create(path, seq)?;
-    guard.write_all(body.as_bytes())?;
-    guard.finish()?;
-    Ok(())
+    persist_lock::write_atomic(path, body).map_err(Into::into)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 //! SQL, file publication and persistent ownership run on one dedicated thread.
 //! No locks cross await; the error mutex contains only a bounded diagnostic.
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use anyhow::{anyhow, Result};
 use hickory_proto::op::Query;
 use hickory_proto::rr::Name;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 #[path = "query_statistics_store.rs"]
 mod store;
@@ -33,6 +35,19 @@ const BATCH_CAPACITY: usize = 256;
 const BATCH_DELAY: Duration = Duration::from_secs(4);
 const WINDOW_SECONDS: i64 = 2_592_000;
 const PAGE_SIZE: usize = 128;
+const HIGHWATER_RETRY_WAIT: i64 = 60;
+
+tokio::task_local! {
+    static LIFECYCLE_SHUTDOWN: CancellationToken;
+}
+
+/// Binds a lifecycle shutdown token to statistics open retry waits.
+pub(crate) fn with_shutdown<F: Future>(
+    shutdown: CancellationToken,
+    future: F,
+) -> tokio::task::futures::TaskLocalFuture<CancellationToken, F> {
+    LIFECYCLE_SHUTDOWN.scope(shutdown, future)
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct StatisticsPaths {
@@ -387,12 +402,54 @@ pub(crate) struct StatisticsWorker {
 impl StatisticsWorker {
     /// Cancellation signals stop and leaves the join for the next opener.
     pub(crate) async fn open(paths: StatisticsPaths) -> Result<(QueryStatistics, Self)> {
-        Self::open_with(paths, store::run, |result| {
-            if let Err(error) = result {
-                tracing::warn!(%error, "previous DNS statistics writer failed during recovery");
+        Self::open_with_clock(paths, store::utc_second).await
+    }
+
+    /// Waits for UTC to pass a persisted future highwater, then opens once.
+    pub(crate) async fn open_with_clock<C>(
+        paths: StatisticsPaths,
+        clock: C,
+    ) -> Result<(QueryStatistics, Self)>
+    where
+        C: Fn() -> i64 + Send + Sync + 'static,
+    {
+        let clock = Arc::new(clock);
+        loop {
+            let thread_clock = clock.clone();
+            let opened = Self::open_with(
+                paths.clone(),
+                move |paths, rx, tx, health, ready, done| {
+                    store::run_with_clock(paths, rx, tx, health, ready, done, move || {
+                        (*thread_clock)()
+                    });
+                },
+                |result| {
+                    if let Err(error) = result {
+                        tracing::warn!(
+                            %error,
+                            "previous DNS statistics writer failed during recovery"
+                        );
+                    }
+                },
+            )
+            .await;
+            match opened {
+                Ok(opened) => return Ok(opened),
+                Err(error) => {
+                    let highwater = error
+                        .downcast_ref::<store::FutureHighwater>()
+                        .map(|future| future.highwater);
+                    let Some(highwater) = highwater else {
+                        return Err(error);
+                    };
+                    tracing::warn!(
+                        highwater,
+                        "DNS statistics highwater is in the future; waiting for UTC to catch up"
+                    );
+                    wait_for_utc(highwater, clock.as_ref()).await?;
+                }
             }
-        })
-        .await
+        }
     }
 
     async fn open_with(
@@ -443,6 +500,9 @@ impl StatisticsWorker {
             Ok(()) => Ok((QueryStatistics { tx, health }, worker)),
             Err(error) => {
                 if let Err(final_error) = worker.finish().await {
+                    if error.downcast_ref::<store::FutureHighwater>().is_some() {
+                        return Err(error);
+                    }
                     return Err(anyhow!("{error:#}; statistics shutdown: {final_error:#}"));
                 }
                 Err(error)
@@ -492,5 +552,32 @@ impl Drop for StatisticsWorker {
     fn drop(&mut self) {
         self.signal_stop();
         // Reservation drops after signalling, never before.
+    }
+}
+
+async fn wait_for_utc(highwater: i64, clock: &impl Fn() -> i64) -> Result<()> {
+    let shutdown = LIFECYCLE_SHUTDOWN.try_with(|token| (*token).clone()).ok();
+    loop {
+        let now = clock();
+        if now >= highwater {
+            return Ok(());
+        }
+        let seconds = (highwater - now).clamp(1, HIGHWATER_RETRY_WAIT);
+        let wait = Duration::from_secs(u64::try_from(seconds).unwrap_or(1));
+        let cancelled = async {
+            match &shutdown {
+                Some(token) => token.cancelled().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = cancelled => {
+                return Err(anyhow!(
+                    "DNS statistics open cancelled while waiting for UTC"
+                ));
+            }
+            () = tokio::time::sleep(wait) => {}
+        }
     }
 }

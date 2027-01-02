@@ -2,6 +2,8 @@
 use super::*;
 use crate::query_statistics::{StatisticsPaths, StatisticsWorker};
 use hickory_proto::rr::DNSClass;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Condvar, Mutex};
 
 pub(super) async fn store() -> (
     PathBuf,
@@ -564,6 +566,204 @@ async fn pending_open_serves_then_releases_both_sockets_before_late_cleanup() {
         result.unwrap();
         assert!(published.get().is_none());
         assert_eq!(handle.status().accepted, 0);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A future persisted highwater no longer disables statistics until restart:
+/// listeners serve while open waits, then catch-up publishes the handle.
+#[tokio::test]
+async fn future_highwater_retry_publishes_statistics_without_restart() {
+    timeout(CASE_BUDGET, async {
+        let (dir, worker, handle) = store().await;
+        let seeded = question("lifecycle.example.", RecordType::A);
+        for _ in 0..101 {
+            handle.record(&seeded);
+        }
+        worker.shutdown().await.unwrap();
+        drop(handle);
+        let cache_path = dir.join("cache.bin");
+        let paths = StatisticsPaths::from_cache_path(&cache_path);
+        let (persisted, highwater) = {
+            let database = rusqlite::Connection::open(&paths.database).unwrap();
+            let persisted: i64 = database
+                .query_row("SELECT highwater FROM meta", [], |row| row.get(0))
+                .unwrap();
+            let highwater = persisted + 120;
+            database
+                .execute("UPDATE meta SET highwater=?1 WHERE id=1", [highwater])
+                .unwrap();
+            (persisted, highwater)
+        };
+        let (udp, tcp) = bind_pair("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let context = ctx(vec![], vec![addr]);
+        let published = context.statistics.clone();
+        let shutdown = CancellationToken::new();
+        let now = Arc::new(AtomicI64::new(persisted));
+        let first = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered = Mutex::new(Some(entered_tx));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate = release.clone();
+        let clock_now = now.clone();
+        let clock = move || {
+            let value = clock_now.load(Ordering::SeqCst);
+            if !first.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let (lock, cond) = &*gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cond.wait(released).unwrap();
+                }
+            }
+            value
+        };
+        let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+        let open_paths = paths.clone();
+        let opening = async move {
+            let opened = StatisticsWorker::open_with_clock(open_paths, clock).await;
+            let _ = opened_tx.send(());
+            opened.map(Some)
+        };
+        let service = serve_owned_lifecycle(
+            (vec![Arc::new(udp)], vec![tcp], vec![], None),
+            context,
+            opening,
+            false,
+            shutdown.clone(),
+            move |worker| async move {
+                match worker {
+                    Some(worker) => worker.shutdown().await,
+                    None => Ok(()),
+                }
+            },
+            || {},
+            || std::future::ready(Ok(())),
+        );
+        let driver = async {
+            entered_rx.await.unwrap();
+            assert!(published.get().is_none());
+            let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let reply = udp_exchange(&client, addr, &request("localhost.", RecordType::A, 1)).await;
+            assert_eq!(reply.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(reply.answers.len(), 1);
+            assert!(published.get().is_none());
+            now.store(highwater, Ordering::SeqCst);
+            {
+                let (lock, cond) = &*release;
+                *lock.lock().unwrap() = true;
+                cond.notify_all();
+            }
+            opened_rx.await.unwrap();
+            while published.get().is_none() {
+                tokio::task::yield_now().await;
+            }
+            let statistics = published.get().unwrap().clone();
+            let counted = request("retry.localhost.", RecordType::TXT, 2);
+            assert_eq!(
+                udp_exchange(&client, addr, &counted)
+                    .await
+                    .metadata
+                    .response_code,
+                ResponseCode::NoError
+            );
+            assert_eq!(statistics.status().accepted, 102);
+            shutdown.cancel();
+            statistics
+        };
+        let (result, statistics) = tokio::join!(service, driver);
+        result.unwrap();
+        let status = statistics.status();
+        assert_eq!(
+            (status.accepted, status.saved, status.pending),
+            (102, 102, 0)
+        );
+        let database = rusqlite::Connection::open(&paths.database).unwrap();
+        let total: i64 = database
+            .query_row("SELECT SUM(count) FROM query_seconds", [], |row| row.get(0))
+            .unwrap();
+        let retained: i64 = database
+            .query_row(
+                "SELECT SUM(count) FROM query_seconds
+                 WHERE domain='lifecycle.example.' AND rr_type=1 AND class=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!((total, retained), (102, 101));
+        drop(database);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// Shutdown while open waits on a future highwater cancels the wait promptly.
+#[tokio::test]
+async fn shutdown_during_future_highwater_wait_cancels_open() {
+    timeout(CASE_BUDGET, async {
+        let (dir, worker, handle) = store().await;
+        worker.shutdown().await.unwrap();
+        drop(handle);
+        let cache_path = dir.join("cache.bin");
+        let paths = StatisticsPaths::from_cache_path(&cache_path);
+        let database = rusqlite::Connection::open(&paths.database).unwrap();
+        database
+            .execute("UPDATE meta SET highwater=highwater+600 WHERE id=1", [])
+            .unwrap();
+        drop(database);
+        let (udp, tcp) = bind_pair("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let context = ctx(vec![], vec![addr]);
+        let published = context.statistics.clone();
+        let shutdown = CancellationToken::new();
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel::<()>();
+        let waiting_tx = Mutex::new(Some(waiting_tx));
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let opening = {
+            let paths = paths.clone();
+            async move {
+                let clock = move || {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if let Some(tx) = waiting_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    0
+                };
+                StatisticsWorker::open_with_clock(paths, clock)
+                    .await
+                    .map(Some)
+            }
+        };
+        let service = serve_owned_lifecycle(
+            (vec![Arc::new(udp)], vec![tcp], vec![], None),
+            context,
+            opening,
+            false,
+            shutdown.clone(),
+            move |worker| async move {
+                match worker {
+                    Some(worker) => worker.shutdown().await,
+                    None => Ok(()),
+                }
+            },
+            || {},
+            || std::future::ready(Ok(())),
+        );
+        let driver = async {
+            waiting_rx.await.unwrap();
+            assert!(published.get().is_none());
+            shutdown.cancel();
+        };
+        let (result, ()) = tokio::join!(service, driver);
+        result.unwrap();
+        assert!(published.get().is_none());
         tokio::fs::remove_dir_all(dir).await.unwrap();
     })
     .await

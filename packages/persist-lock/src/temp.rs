@@ -84,6 +84,7 @@ use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::file_lock;
@@ -519,6 +520,29 @@ pub fn temp_path_for(target: &Path, seq: u64) -> io::Result<PathBuf> {
         )
     })?;
     Ok(target.with_file_name(temp_file_name(name, std::process::id(), seq)))
+}
+
+/// Read `path` as UTF-8. `Ok(None)` means only that the file does not
+/// exist (`NotFound`); every other failure — unreadable, a directory,
+/// invalid UTF-8 — is returned as `Err` so a writer never mistakes an
+/// unreadable file for a missing one and overwrites it wholesale.
+pub fn read_existing(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Write `body` to `path` atomically through [`TempFileGuard`]: sibling
+/// temp owned under a companion lock, fsync, rename, parent-dir fsync.
+/// Each call gets a process-unique sequence number for the temp name.
+pub fn write_atomic(path: &Path, body: &str) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut guard = TempFileGuard::create(path, seq)?;
+    guard.write_all(body.as_bytes())?;
+    guard.finish()
 }
 
 /// An owned temp file on the way to `target`, with its ownership proven by

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,7 +10,7 @@ use bridge_line::BridgeLine;
 use bridge_probe::{
     bridge_identity, probe_round_observed, BridgeIdentity, ProbeRound, Report, ResolverPolicy,
 };
-use persist_lock::{PathLock, TempFileGuard, CLI_LOCK_WAIT};
+use persist_lock::{PathLock, PublishReport, TempFileGuard, CLI_LOCK_WAIT};
 
 const HEADER: &str = "downloaded-bridges-v1\n";
 const END: &str = "end\n";
@@ -170,17 +170,40 @@ impl DownloadedBridges {
             origins.0.insert(parse_identity(line)?, line.clone());
         }
         let mut file = TempFileGuard::create(&path, SEQUENCE.fetch_add(1, Ordering::Relaxed))?;
-        file.write_all(HEADER.as_bytes())?;
-        for line in origins.0.values() {
-            file.write_all(line.as_bytes())?;
-            file.write_all(b"\n")?;
-        }
-        file.write_all(END.as_bytes())?;
-        if let Some(error) = file.finish_reported()?.durability_warning {
-            return Err(error).context("syncing downloaded bridge origins before promotion");
-        }
-        Ok(())
+        write_origins(&origins.0, |data| file.write_all(data))?;
+        handle_publish_report(file.finish_reported()?, |error| {
+            // A closed stderr must not turn a published file into a failure.
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: syncing downloaded bridge origins before promotion: {error}"
+            );
+        })
     }
+}
+
+/// Hands the whole companion file to `write` at once, not line by line.
+fn write_origins(
+    origins: &BTreeMap<BridgeIdentity, String>,
+    write: impl FnOnce(&[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let body: usize = origins.values().map(|line| line.len() + 1).sum();
+    let mut out = String::with_capacity(HEADER.len() + body + END.len());
+    out.push_str(HEADER);
+    for line in origins.values() {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(END);
+    write(out.as_bytes())
+}
+
+/// A failed post-rename directory fsync does not invalidate the published
+/// file: report it through `warn` and keep success.
+fn handle_publish_report(report: PublishReport, warn: impl FnOnce(&std::io::Error)) -> Result<()> {
+    if let Some(error) = report.durability_warning {
+        warn(&error);
+    }
+    Ok(())
 }
 
 fn merge(round: &mut ProbeRound, other: ProbeRound) {
@@ -299,6 +322,51 @@ mod tests {
         }
         let loaded = DownloadedBridges::load(&configs[0]).unwrap();
         assert!(marks.iter().all(|mark| loaded.contains(mark)));
+    }
+
+    #[test]
+    fn durability_warning_is_logged_not_returned() {
+        let mut warned = false;
+        let report = persist_lock::PublishReport {
+            persisted: true,
+            durability_warning: Some(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "dir fsync unsupported",
+            )),
+        };
+        let result = handle_publish_report(report, |error| {
+            warned = true;
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        });
+        assert!(result.is_ok());
+        assert!(warned);
+    }
+
+    #[test]
+    fn published_origins_are_written_in_one_call_and_round_trip() {
+        let mut origins = BTreeMap::new();
+        for i in 0..100 {
+            let line = variant(&format!("origin-{i}"), "0.0.3").to_string();
+            origins.insert(parse_identity(&line).unwrap(), line);
+        }
+        let mut written = Vec::new();
+        let mut writes = 0;
+        write_origins(&origins, |data| {
+            writes += 1;
+            written.extend_from_slice(data);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(
+            written.iter().filter(|byte| **byte == b'\n').count(),
+            100 + 2
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("proxy.ktav");
+        fs::write(DownloadedBridges::resolve_path(&path), &written).unwrap();
+        let loaded = DownloadedBridges::load(&path).unwrap();
+        assert_eq!(loaded.0, origins);
     }
 
     #[test]

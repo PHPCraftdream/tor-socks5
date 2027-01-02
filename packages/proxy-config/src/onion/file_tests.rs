@@ -467,6 +467,26 @@ fn a_broken_services_file_is_replaced_by_the_saved_services() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn an_unreadable_services_file_is_not_overwritten() {
+    let dir = tmp_dir("unreadable");
+    let path = dir.join("tor-socks5.ktav");
+    let onion_path = Config::onion_path(&path);
+    fs::write(&onion_path, [0xff, 0xfe]).unwrap();
+
+    let error = format!(
+        "{:#}",
+        Config::write_onion_services(&path, &[entry("web", None, None)]).unwrap_err()
+    );
+    assert!(error.contains("tor-socks5.onion.ktav"), "{error}");
+    assert_eq!(
+        fs::read(&onion_path).unwrap(),
+        [0xff, 0xfe],
+        "an unreadable file must not be overwritten"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A hand-kept file: `alpha` states no `enabled` (the default is true) and
 /// a `##` comment sits between the entries.
 fn hand_kept_file() -> &'static str {
