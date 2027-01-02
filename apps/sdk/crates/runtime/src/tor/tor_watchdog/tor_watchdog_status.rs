@@ -37,11 +37,11 @@ pub struct WatchdogStatus {
     /// Checks this watchdog has started since spawn (one per configured
     /// `check_interval_secs`; `0` until the first interval elapsed).
     pub checks_started: u64,
-    /// Consecutive failed heal attempts; drives the extended cooldown and
-    /// resets only on actual evidence of recovery — either a verified
-    /// reconnect ([`HealOutcome::Healed`]) or a fresh successful connect
-    /// observed on the hot path between ticks. An
-    /// [`HealOutcome::Unverified`] heal leaves it untouched.
+    /// Consecutive failed heal attempts; drives the extended cooldown. An
+    /// [`HealOutcome::Unverified`] heal with no subsequent successful
+    /// connect before the next eligible tick counts as a failure and
+    /// engages the extended cooldown; a fresh successful connect observed
+    /// on the hot path clears the counter.
     pub consecutive_failures: u32,
     /// The most recent performed heal, `None` before the first one.
     pub last_heal: Option<HealOutcome>,
