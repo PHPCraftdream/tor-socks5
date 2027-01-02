@@ -16,7 +16,7 @@ pub(super) async fn needing_circuit_verification_async(
     let path = bridge_store_path(bridge_health.config_path.as_deref());
     let active: HashSet<String> = configured.iter().map(|b| b.to_string()).collect();
     let job = tokio::task::spawn_blocking(move || {
-        BridgeStore::load(path).map(|store| {
+        BridgeStore::load_cached(path).map(|store| {
             store.needing_circuit_verification(
                 OffsetDateTime::now_utc(),
                 CIRCUIT_VERIFY_MAX_AGE,
@@ -64,7 +64,7 @@ pub(super) fn select_topup_batch(
 ) -> Vec<BridgeLine> {
     let excluded_ids = excluded_identities(exclude);
     let store_path = bridge_store_path(bridge_health.config_path.as_deref());
-    let store = BridgeStore::load(store_path).ok();
+    let store = BridgeStore::load_cached(store_path).ok();
     let mut seen: HashSet<bridge_probe::BridgeIdentity> = HashSet::new();
     let mut configured_by_id: HashMap<bridge_probe::BridgeIdentity, BridgeLine> = HashMap::new();
     let mut candidates: Vec<BridgeLine> = Vec::new();
@@ -109,7 +109,7 @@ pub(super) fn select_topup_batch(
 
 /// Run [`select_topup_batch`] without doing bridge-store I/O on a Tokio worker.
 pub(super) async fn select_topup_batch_async(
-    configured: &[BridgeLine],
+    configured: Arc<[BridgeLine]>,
     bridge_health: &BridgeHealthContext,
     exclude: &HashSet<String>,
     batch_size: usize,
@@ -125,7 +125,6 @@ pub(super) async fn select_topup_batch_async(
         .take(batch_size)
         .cloned()
         .collect();
-    let configured = configured.to_vec();
     let exclude = exclude.clone();
     let bridge_health = bridge_health.clone();
     match tokio::task::spawn_blocking(move || {
