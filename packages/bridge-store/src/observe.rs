@@ -98,6 +98,23 @@ impl BridgeStore {
         self.prune(max_fails, max_circuit_fails)
     }
 
+    /// Count bridges that failed after the round that probed them was recorded
+    /// with responders, without recording those responders a second time.
+    /// Rate limit and pruning as in [`Self::note_probe_round`].
+    pub fn note_late_failures(
+        &mut self,
+        failed: &[BridgeLine],
+        now: OffsetDateTime,
+        fail_window: Duration,
+        max_fails: u32,
+        max_circuit_fails: u32,
+    ) -> Vec<BridgeLine> {
+        for bridge in failed {
+            self.note_failure_at(bridge, now, fail_window);
+        }
+        self.prune(max_fails, max_circuit_fails)
+    }
+
     /// Record a circuit-layer failure observed from arti's tracing events.
     /// Rate-limited: at most one bump per `window`. Returns true if the
     /// counter was incremented this call. If the bridge is unknown to the

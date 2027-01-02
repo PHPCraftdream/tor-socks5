@@ -21,6 +21,8 @@ use crate::test_seams::Site;
 use bridge_store::{BridgeStore, DownloadedBridges};
 use persist_lock::{PathLock, CLI_LOCK_WAIT};
 
+#[path = "tor_setup/late_drain.rs"]
+mod late_drain;
 #[path = "tor_setup/origin.rs"]
 mod origin;
 
@@ -36,6 +38,17 @@ pub(crate) const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// latency-sensitive startup path. Mirrors `android-ffi`'s
 /// `MAX_ACTIVE_BRIDGES`.
 pub(crate) const MAX_ACTIVE_BRIDGES: usize = 30;
+
+/// The startup probe finishes early once at least this many bridges are
+/// reachable and [`STARTUP_GATHER_WINDOW`] has passed; the remaining probes
+/// keep running in the background and their outcomes are recorded in the
+/// health store as they arrive.
+pub(crate) const STARTUP_MIN_ALIVE_BRIDGES: usize = 3;
+
+/// Extra window the early-finishing startup probe waits after reaching
+/// [`STARTUP_MIN_ALIVE_BRIDGES`], letting nearly-simultaneous responders
+/// join the ranked pool.
+pub(crate) const STARTUP_GATHER_WINDOW: Duration = Duration::from_millis(500);
 
 const STARTUP_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const STARTUP_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
@@ -142,7 +155,11 @@ async fn build_tor_settings_inner(
         settings.pre_endpoint = Some(arti_wrapper::Socks5PreEndpoint::from_pool_member(endpoint));
         return Ok((settings, Vec::new()));
     }
-    let (mut probed, mut alive) = if mode == StartupProbeMode::Cold {
+    let StartupProbeOutcome {
+        measured,
+        alive,
+        late,
+    } = if mode == StartupProbeMode::Cold {
         retry_startup_probe(|| probe_round_for_settings(cfg, config_path, true)).await?
     } else {
         // Preserving-live runs exactly one round — even when `live` is empty.
@@ -152,6 +169,7 @@ async fn build_tor_settings_inner(
             .await?
             .ok_or_else(no_reachable_bridge_error)?
     };
+    let (mut probed, mut alive) = (measured, alive);
 
     // Update bridge health (success resets, failure bumps once per window)
     // and request config pruning. Permanent verdicts survive even if the
@@ -179,6 +197,18 @@ async fn build_tor_settings_inner(
         // Full-circuit and channel evidence outrank repeated TCP probes.
         retain_and_rank_alive(&mut alive, &ranked);
     }
+
+    // The bridges the early round did not wait for report their real
+    // outcomes later; record them in the same health store. Best-effort:
+    // a dropped task never fails the bootstrap. The receiver carries only
+    // reports absent from the foreground round and `live` shields bridges
+    // carrying traffic.
+    tokio::spawn(late_drain::record_late_reports(
+        config_path.to_path_buf(),
+        cfg.clone(),
+        live.to_vec(),
+        late,
+    ));
 
     if alive.is_empty() {
         bail!("no reachable bridge remained after health ranking");
@@ -259,18 +289,35 @@ pub(crate) fn preferred_transport_bridges(
         .cloned()
         .collect();
     if matching.is_empty() {
-        warn!(
-            preferred,
-            configured = configured.len(),
-            "no bridge uses the preferred transport; using the full pool"
-        );
-        return configured
-            .iter()
-            .filter(|bridge| {
-                preferred != "webtunnel" || bridge.transport.as_deref() == Some("obfs4")
-            })
-            .cloned()
-            .collect();
+        if preferred == "webtunnel" {
+            let obfs4: Vec<BridgeLine> = configured
+                .iter()
+                .filter(|bridge| bridge.transport.as_deref() == Some("obfs4"))
+                .cloned()
+                .collect();
+            if !obfs4.is_empty() {
+                warn!(
+                    preferred,
+                    obfs4 = obfs4.len(),
+                    "no bridge uses the preferred transport; using obfs4 fallback"
+                );
+                return obfs4;
+            }
+        }
+        if preferred == "webtunnel" {
+            warn!(
+                preferred,
+                configured = configured.len(),
+                "no bridge uses the preferred transport or obfs4; using the full pool"
+            );
+        } else {
+            warn!(
+                preferred,
+                configured = configured.len(),
+                "no bridge uses the preferred transport; using the full pool"
+            );
+        }
+        return configured.to_vec();
     }
     info!(
         preferred,
@@ -330,7 +377,7 @@ pub(crate) async fn with_startup_probe_script_and_input_log<T>(
 fn scripted_probe_round(
     bridges: Vec<BridgeLine>,
     round: bridge_probe::ProbeRound,
-) -> (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>) {
+) -> StartupProbeOutcome {
     let alive_keys: HashSet<BridgeIdentity> = round
         .alive
         .iter()
@@ -342,7 +389,11 @@ fn scripted_probe_round(
         .cloned()
         .map(|bridge| (bridge, Duration::from_millis(1)))
         .collect();
-    (filter_measured(bridges, &round.unmeasured), alive)
+    StartupProbeOutcome {
+        measured: filter_measured(bridges, &round.unmeasured),
+        alive,
+        late: closed_report_receiver(),
+    }
 }
 
 /// Runs inside the startup/shutdown `select!`; dropping this future is the
@@ -402,8 +453,25 @@ fn no_reachable_bridge_error() -> anyhow::Error {
 }
 
 /// One probe round's measured outcome: every attempted bridge with its
-/// result, plus the alive subset with latencies.
-type MeasuredRound = (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>);
+/// result, plus the alive subset with latencies, plus the receiver carrying
+/// the late outcomes of bridges the early-finishing round did not wait for.
+pub(crate) struct StartupProbeOutcome {
+    /// Every bridge this round reached a verdict on (never the `unmeasured`
+    /// ones — those report later via [`StartupProbeOutcome::late`]).
+    pub(crate) measured: Vec<BridgeLine>,
+    /// The reachable subset with latencies, fastest first.
+    pub(crate) alive: Vec<(BridgeLine, Duration)>,
+    /// Real outcomes for exactly the bridges this round left `unmeasured`;
+    /// closes once every probe finished.
+    pub(crate) late: tokio::sync::mpsc::Receiver<bridge_probe::Report>,
+}
+
+/// Receiver with no late reports (seams that never probe in the background).
+fn closed_report_receiver() -> tokio::sync::mpsc::Receiver<bridge_probe::Report> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    drop(tx);
+    rx
+}
 
 /// Candidate sources shared by `probe_startup_round`'s fallback probes.
 struct RoundSources<'a> {
@@ -419,13 +487,13 @@ async fn probe_round_for_settings(
     cfg: &Config,
     config_path: &Path,
     allow_transport_and_seed_fallback: bool,
-) -> Result<Option<MeasuredRound>> {
+) -> Result<Option<StartupProbeOutcome>> {
     let (parsed_bridges, store) = fresh_parsed_bridges(cfg, config_path).await?;
     let origins = origin::load(config_path).await?;
     let preferred_bridges = preferred_transport_bridges(&parsed_bridges, cfg);
     let active_probe_bridges = select_active_probe_bridges(&preferred_bridges, config_path).await;
     let probing_all_preferred = active_probe_bridges.len() == preferred_bridges.len();
-    let Some((probed, alive)) = probe_startup_round(
+    let Some(outcome) = probe_startup_round(
         &parsed_bridges,
         &preferred_bridges,
         &active_probe_bridges,
@@ -445,7 +513,7 @@ async fn probe_round_for_settings(
         }
         bail!("no eligible bridges to probe; add bridges to the config");
     };
-    Ok((!alive.is_empty()).then_some((probed, alive)))
+    Ok((!outcome.alive.is_empty()).then_some(outcome))
 }
 
 pub(crate) fn eligible(store: &BridgeStore, bridge: &BridgeLine, limit: u32) -> bool {
@@ -494,9 +562,13 @@ async fn probe_startup_round(
     probing_all_preferred: bool,
     allow_transport_and_seed_fallback: bool,
     sources: &RoundSources<'_>,
-) -> Option<MeasuredRound> {
+) -> Option<StartupProbeOutcome> {
     let mut probed = Vec::new();
     let mut attempted = false;
+    // Fallback rounds only run after a zero-alive round, and an early
+    // variant with no alive bridge always waits for everything — so any
+    // receiver replaced here is already drained and closed.
+    let mut late = closed_report_receiver();
     let mut alive = if active_probe_bridges.is_empty() {
         Vec::new()
     } else {
@@ -507,14 +579,15 @@ async fn probe_startup_round(
             timeout_ms = BRIDGE_PROBE_TIMEOUT.as_millis() as u64,
             "probing active bridge pool for reachability"
         );
-        let (measured, alive) = probe_measured(
+        let outcome = probe_measured(
             active_probe_bridges.to_vec(),
             sources.cfg,
             Some(sources.origins),
         )
         .await;
-        probed.extend(measured);
-        alive
+        probed.extend(outcome.measured);
+        late = outcome.late;
+        outcome.alive
     };
 
     if let Some(pool) =
@@ -525,10 +598,10 @@ async fn probe_startup_round(
             count = pool.len(),
             "active bridge pool was unreachable; probing full preferred pool as fallback"
         );
-        let (measured, fallback_alive) =
-            probe_measured(pool, sources.cfg, Some(sources.origins)).await;
-        probed.extend(measured);
-        alive = fallback_alive;
+        let outcome = probe_measured(pool, sources.cfg, Some(sources.origins)).await;
+        probed.extend(outcome.measured);
+        late = outcome.late;
+        alive = outcome.alive;
     }
 
     if alive.is_empty()
@@ -547,10 +620,10 @@ async fn probe_startup_round(
         if !fallback.is_empty() {
             attempted = true;
             warn!("no reachable WebTunnel bridges; probing obfs4 fallback");
-            let (measured, fallback_alive) =
-                probe_measured(fallback, sources.cfg, Some(sources.origins)).await;
-            probed.extend(measured);
-            alive = fallback_alive;
+            let outcome = probe_measured(fallback, sources.cfg, Some(sources.origins)).await;
+            probed.extend(outcome.measured);
+            late = outcome.late;
+            alive = outcome.alive;
         }
     }
 
@@ -576,20 +649,25 @@ async fn probe_startup_round(
                 count = seeds.len(),
                 "no configured bridge is reachable — falling back to seed bridges (*.seeds)"
             );
-            let (measured, seed_alive) = probe_measured(seeds, sources.cfg, None).await;
-            probed.extend(measured);
-            alive = seed_alive;
+            let outcome = probe_measured(seeds, sources.cfg, None).await;
+            probed.extend(outcome.measured);
+            late = outcome.late;
+            alive = outcome.alive;
         }
     }
 
-    attempted.then_some((probed, alive))
+    attempted.then_some(StartupProbeOutcome {
+        measured: probed,
+        alive,
+        late,
+    })
 }
 
 pub(crate) async fn probe_measured(
     bridges: Vec<BridgeLine>,
     cfg: &Config,
     origins: Option<&DownloadedBridges>,
-) -> (Vec<BridgeLine>, Vec<(BridgeLine, Duration)>) {
+) -> StartupProbeOutcome {
     #[cfg(test)]
     {
         // Fail-closed: inside a scripted context, an exhausted script must
@@ -615,16 +693,24 @@ pub(crate) async fn probe_measured(
             .cloned()
             .map(|b| (b, Duration::from_millis(1)))
             .collect();
-        return (bridges, alive);
+        return StartupProbeOutcome {
+            measured: bridges,
+            alive,
+            late: closed_report_receiver(),
+        };
     }
     #[cfg(test)]
     assert!(
         FORBID_STARTUP_PROBE.try_with(|_| ()).is_err(),
         "unexpected app-owned bridge probe"
     );
-    let round = origin::probe(&bridges, origins, cfg).await;
+    let (round, late) = origin::probe_early(&bridges, origins, cfg).await;
     let measured = filter_measured(bridges, &round.unmeasured);
-    (measured, round.alive)
+    StartupProbeOutcome {
+        measured,
+        alive: round.alive,
+        late,
+    }
 }
 
 fn filter_measured(bridges: Vec<BridgeLine>, unmeasured: &[BridgeLine]) -> Vec<BridgeLine> {
@@ -891,3 +977,7 @@ fn prune_bridges_from_config(path: &Path, dead: &[BridgeLine]) -> Result<usize> 
 #[cfg(test)]
 #[path = "tor_setup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "tor_setup/transport_tests.rs"]
+mod transport_tests;

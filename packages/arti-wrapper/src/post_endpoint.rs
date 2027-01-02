@@ -148,7 +148,7 @@ where
     if tokio::time::Instant::now() >= deadline {
         return Err(timed_out(proxy.protocol));
     }
-    tracing::info!(
+    tracing::debug!(
         post_protocol = protocol,
         post_stage = "dial",
         "post proxy setup"
@@ -167,7 +167,7 @@ where
     let options = DialOptions::new()
         .with_handshake_timeout(remaining)
         .with_total_timeout(remaining);
-    tracing::info!(
+    tracing::debug!(
         post_protocol = protocol,
         post_stage = "handshake",
         "post proxy setup"
@@ -204,7 +204,7 @@ where
         };
         PostFailure::new(error, blame)
     })?;
-    tracing::info!(
+    tracing::debug!(
         post_protocol = protocol,
         post_stage = "established",
         "post proxy setup"
@@ -255,7 +255,7 @@ where
     S: futures::AsyncRead + futures::AsyncWrite + Send + Unpin + 'static,
     F: std::future::Future<Output = Result<S, TorError>>,
 {
-    tracing::info!(
+    tracing::debug!(
         post_protocol = "socks5",
         post_stage = "dial",
         "post proxy setup"
@@ -263,7 +263,7 @@ where
     let stream = tokio::time::timeout_at(deadline.into(), dial)
         .await
         .map_err(|_| TorError::PostSocksTimeout)??;
-    tracing::info!(
+    tracing::debug!(
         post_protocol = "socks5",
         post_stage = "handshake",
         "post proxy setup"
@@ -293,7 +293,7 @@ where
         client::Error::Timeout => TorError::PostSocksTimeout,
         error => TorError::PostSocks(error),
     })?;
-    tracing::info!(
+    tracing::debug!(
         post_protocol = "socks5",
         post_stage = "established",
         "post proxy setup"

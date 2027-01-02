@@ -21,8 +21,8 @@ mod webtunnel_upgrade;
 pub use batch::{
     probe_all, probe_all_with_policy, probe_and_sort, probe_and_sort_with_policy, probe_one,
     probe_one_with_policy, probe_public_all_with_policy, probe_public_round_with_policy,
-    probe_round_observed, probe_round_with_policy, probe_until, probe_until_with_policy,
-    ProbeRound,
+    probe_round_early_split_with_policy, probe_round_early_with_policy, probe_round_observed,
+    probe_round_with_policy, probe_until, probe_until_with_policy, ProbeRound,
 };
 pub use dns_resolution::resolve_addrs;
 
@@ -521,7 +521,7 @@ enum Source {
 /// can even ask the question. Sharing the TCP budget made every hostname-based
 /// bridge — i.e. every webtunnel bridge — time out on a mobile link. The TCP
 /// probe still gets the caller's budget in full.
-pub(super) const MIN_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MIN_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Resolve the probe target for `bridge`, then perform a TCP handshake.
 /// DNS resolution (when needed) gets its own budget — at least

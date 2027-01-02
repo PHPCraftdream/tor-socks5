@@ -1,10 +1,15 @@
 //! Адаптер подтверждений для входящих запросов SDK.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use resocks5_net::server::{IncomingRequest, ServerError};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::Instant;
+
+/// Boxed future returned by [`ProofVerifier::admit`].
+pub type AdmitFuture<'a> = Pin<Box<dyn Future<Output = Option<Box<dyn ProofPermit>>> + Send + 'a>>;
 
 /// Проверка учётных данных и получение непрозрачного подтверждения.
 pub trait ProofVerifier: Send + Sync {
@@ -16,6 +21,37 @@ pub trait ProofVerifier: Send + Sync {
 
     /// Имя, привязанное к подтверждению.
     fn username<'a>(&self, proof: &'a Self::Proof) -> &'a str;
+
+    /// Wait until this attempt may verify credentials; `None` refuses it as an
+    /// authentication failure. Awaited in the handshake future before any
+    /// blocking verification slot is taken, and cancelled with the handshake
+    /// deadline or the connection. The default admits at once.
+    fn admit<'a>(&'a self, username: &'a str) -> AdmitFuture<'a> {
+        let _ = username;
+        Box::pin(std::future::ready(Some(
+            Box::new(ImmediatePermit) as Box<dyn ProofPermit>
+        )))
+    }
+}
+
+/// Admission of one credential verification attempt.
+///
+/// [`accept_verified`] awaits [`ProofVerifier::admit`] in the handshake future
+/// and moves the returned permit into the blocking verification, so a verifier
+/// that serializes or throttles attempts per client waits without holding a
+/// blocking thread or a global verification slot. [`ProofPermit::finish`] runs
+/// on the blocking worker with the outcome, so a cancelled or timed-out
+/// handshake cannot skip failure accounting; dropping the permit without
+/// `finish` only releases what admission reserved.
+pub trait ProofPermit: Send + 'static {
+    /// Report whether the credentials verified and release the admission.
+    fn finish(self: Box<Self>, verified: bool);
+}
+
+struct ImmediatePermit;
+
+impl ProofPermit for ImmediatePermit {
+    fn finish(self: Box<Self>, _verified: bool) {}
 }
 
 /// Результат успешного рукопожатия; создать его извне нельзя.
@@ -98,20 +134,38 @@ where
     let capture = Arc::new(Mutex::new(None));
     let callback_capture = Arc::clone(&capture);
     let slots = super::verification_slots();
+    let admission = super::verification_admission();
     let request =
         super::backend::accept_checked(stream, deadline, true, move |username, password| {
             let verifier = Arc::clone(&auth);
             let slots = Arc::clone(&slots);
+            let admission = Arc::clone(&admission);
             let callback_capture = Arc::clone(&callback_capture);
             async move {
-                let Ok(permit) = slots.try_acquire_owned() else {
+                // Host-side admission (per-source turn and failure cooldown)
+                // waits here, in the handshake future: no blocking thread and
+                // no verification slot is held while queued.
+                let Some(turn) = verifier.admit(&username).await else {
+                    return false;
+                };
+                // Bounded wait list: running plus waiting attempts are capped
+                // process-wide; beyond it the attempt fails closed.
+                let Ok(waiting) = admission.try_acquire_owned() else {
+                    return false;
+                };
+                // Wait for a blocking slot without holding a thread; the
+                // handshake deadline cancels this await.
+                let Ok(slot) = slots.clone().acquire_owned().await else {
                     return false;
                 };
                 // fire-and-forget: detached by design only on cancellation;
-                // the blocking verifier retains its permit until it finishes.
+                // the blocking verifier retains its permits until it finishes.
                 let result = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    let proof = verifier.verify_proof(&username, &password)?;
+                    let _slot = slot;
+                    let _waiting = waiting;
+                    let proof = verifier.verify_proof(&username, &password);
+                    turn.finish(proof.is_some());
+                    let proof = proof?;
                     if verifier.username(&proof) != username {
                         return None;
                     }

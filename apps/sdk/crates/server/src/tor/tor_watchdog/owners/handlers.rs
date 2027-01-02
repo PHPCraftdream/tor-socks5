@@ -67,6 +67,50 @@ fn log_connection_error(
     }
 }
 
+/// A handshake failure raised before any login: any non-authentication
+/// `resocks5_net::server::ServerError` in the chain. These are the
+/// scanner/probe noise this file throttles; authentication failures have
+/// their own gate, and post-login failures keep the plain warning.
+fn is_pre_login_handshake_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<resocks5_net::server::ServerError>(),
+            Some(err) if !matches!(err, resocks5_net::server::ServerError::Authentication(_))
+        )
+    })
+}
+
+/// Pre-login handshake failures are expected client noise (port scanners,
+/// TLS probes): they share a global rate-limited gate with a suppression counter.
+pub(super) const HANDSHAKE_WARN_INTERVAL: Duration = Duration::from_secs(30);
+
+pub(super) struct HandshakeWarningGate {
+    state: Mutex<(Option<tokio::time::Instant>, u64)>,
+}
+
+impl HandshakeWarningGate {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new((None, 0)),
+        }
+    }
+
+    /// `None` when suppressed (counter incremented); `Some(n)` when a warning
+    /// is due, `n` being the number of records suppressed since the last one.
+    pub(super) fn record(&self, now: tokio::time::Instant) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .0
+            .is_some_and(|t| now.saturating_duration_since(t) < HANDSHAKE_WARN_INTERVAL)
+        {
+            state.1 += 1;
+            return None;
+        }
+        state.0 = Some(now);
+        Some(std::mem::replace(&mut state.1, 0))
+    }
+}
+
 const HANDLER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -100,6 +144,17 @@ fn configure_client(client: &TcpStream) {
     }
 }
 
+fn peer_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+    }
+}
+
 // No reference back to HandlerTasks: its JoinSet owns the guard. Only live
 // handlers and at most one waiting socket per listener can hold entries.
 type PeerCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
@@ -126,6 +181,7 @@ pub(super) struct HandlerTasks {
     max_per_ip: usize,
     security: Arc<LoginSecurity>,
     last_warning: Mutex<Option<tokio::time::Instant>>,
+    handshake_gate: Arc<HandshakeWarningGate>,
     #[cfg(test)]
     waiting: tokio::sync::Notify,
     closed: AtomicBool,
@@ -143,6 +199,7 @@ impl HandlerTasks {
             max_per_ip: per_ip_limit(256),
             security,
             last_warning: Mutex::new(None),
+            handshake_gate: Arc::new(HandshakeWarningGate::new()),
             #[cfg(test)]
             waiting: tokio::sync::Notify::new(),
             closed: AtomicBool::new(false),
@@ -157,10 +214,11 @@ impl HandlerTasks {
     }
 
     fn reserve_peer(&self, ip: IpAddr) -> std::result::Result<Option<PeerSlot>, ()> {
-        let ip = ip.to_canonical();
-        if ip.is_loopback() {
+        let canonical = ip.to_canonical();
+        if canonical.is_loopback() {
             return Ok(None);
         }
+        let ip = peer_limit_key(canonical);
         let mut counts = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let count = counts.entry(ip).or_default();
         if *count >= self.max_per_ip {
@@ -356,6 +414,7 @@ impl HandlerTasks {
                 let egress = egress.clone();
                 let auth = auth.clone();
                 let login_security = Arc::clone(&self.security);
+                let handshake_gate = Arc::clone(&self.handshake_gate);
                 // Clone before the Arc is moved into `handle_client_with_security`, so
                 // the failure path can emit the throttled auth warning.
                 let login_security_warn = Arc::clone(&login_security);
@@ -392,6 +451,25 @@ impl HandlerTasks {
                             login_security_warn
                                 .warn(peer.ip(), WarningReason::ProtocolAuthentication);
                             debug!(conn_id, %peer, "authentication failed");
+                        } else if is_pre_login_handshake_failure(&e) {
+                            // Full sanitized record at DEBUG; the bounded WARN surfaces the peer.
+                            debug!(
+                                conn_id,
+                                stage = ?stage,
+                                kind = ?kind,
+                                elapsed = ?accepted_at.elapsed(),
+                                "connection handshake rejected"
+                            );
+                            let due = handshake_gate.record(tokio::time::Instant::now());
+                            if let Some(suppressed) = due {
+                                warn!(
+                                    conn_id,
+                                    peer = %peer,
+                                    reason = "prelogin_handshake",
+                                    suppressed,
+                                    "connection handshake rejected"
+                                );
+                            }
                         } else {
                             log_connection_error(conn_id, peer, accepted_at, &e, stage, kind);
                         }
@@ -655,6 +733,29 @@ mod tests {
             .is_ok_and(|slot| slot.is_some()));
         drop(slots);
         assert_eq!(per_ip_limit(256), 192);
+    }
+
+    #[test]
+    fn ipv6_peers_share_per_ip_limit_by_slash_64_prefix() {
+        let handlers = HandlerTasks::new().with_connection_limit(16);
+        let a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let same_prefix: IpAddr = "2001:db8:abcd:1:ffff:ffff:ffff:ffff".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+        let slots: Vec<_> = (0..12)
+            .map(|_| handlers.reserve_peer(a).unwrap().unwrap())
+            .collect();
+        assert!(
+            handlers.reserve_peer(same_prefix).is_err(),
+            "two addresses in one /64 must share the per-IP limit"
+        );
+        assert!(
+            handlers
+                .reserve_peer(other_prefix)
+                .is_ok_and(|slot| slot.is_some()),
+            "an address in another /64 must have its own limit"
+        );
+        drop(slots);
+        assert!(handlers.peers.lock().unwrap().is_empty());
     }
 
     /// A permit released while its handler task still sits in the JoinSet must
