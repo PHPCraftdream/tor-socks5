@@ -41,8 +41,12 @@ impl BridgeStore {
     /// succeeded — those answer different questions, and only the first one
     /// matters. A collector that has stopped regenerating keeps returning HTTP
     /// 200 with hundreds of lines indefinitely.
+    ///
+    /// `offered` is the persisted lifetime offer count (survives entry
+    /// eviction and restarts); the other counts cover surviving entries only.
     pub fn source_summary(&self) -> Vec<SourceStats> {
         let mut by_source: BTreeMap<String, SourceStats> = BTreeMap::new();
+        let mut on_entries: BTreeMap<String, usize> = BTreeMap::new();
         for entry in self.entries.values() {
             for label in &entry.sources {
                 let stats = by_source
@@ -51,7 +55,7 @@ impl BridgeStore {
                         label: label.clone(),
                         ..SourceStats::default()
                     });
-                stats.offered += 1;
+                *on_entries.entry(label.clone()).or_insert(0) += 1;
                 if entry.is_retired() {
                     stats.retired += 1;
                     continue;
@@ -62,6 +66,22 @@ impl BridgeStore {
                 if entry.channel_ok_count > 0 {
                     stats.channel_proven += 1;
                 }
+            }
+        }
+        // Lifetime offers survive eviction of unprobed entries; labels only
+        // known from loaded entries fall back to their on-entry counts.
+        for (label, &offered) in &self.source_offered {
+            let stats = by_source
+                .entry(label.clone())
+                .or_insert_with(|| SourceStats {
+                    label: label.clone(),
+                    ..SourceStats::default()
+                });
+            stats.offered = offered as usize;
+        }
+        for (label, stats) in &mut by_source {
+            if !self.source_offered.contains_key(label) {
+                stats.offered = on_entries.get(label).copied().unwrap_or(0);
             }
         }
         by_source.into_values().collect()
@@ -236,7 +256,7 @@ impl BridgeStore {
             .filter(|e| e.channel_ok_count > 0 && !e.is_retired())
             .filter(|e| match e.last_verified {
                 None => true,
-                Some(t) => now - t >= max_age,
+                Some(t) => observation_elapsed(t, now, max_age),
             })
             .filter(|e| filter(&e.bridge))
             .enumerate()

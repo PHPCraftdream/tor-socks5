@@ -50,10 +50,12 @@ dns_server.client_access.allowed_clients: *
 
 По умолчанию — `*` (разрешить всем); явно пустая строка — ошибка загрузки.
 **Restrict exposure.** The DNS listener answers any client an IP allow-list admits,
-with no DNS-layer authentication. Keep `dns_server.listen` on loopback addresses
-unless the service is deliberately meant for other hosts; when binding a LAN or
-wildcard address, narrow `dns_server.client_access.allowed_clients` to the specific
-client IPs that need it (the default `*` admits everyone who can reach the port).
+with no DNS-layer authentication. Loopback `dns_server.listen` addresses work with the
+default `*`. Binding `dns_server.listen` to a non-loopback (LAN or wildcard) address
+requires a restricted `dns_server.client_access.allowed_clients` list (not `*`);
+otherwise startup and config validation are refused with an error telling the operator
+to bind to loopback or narrow `dns_server.client_access.allowed_clients`. This applies
+to startup, `config check`, restart validation, and config writes.
 Отклонённые UDP-запросы тихо отбрасываются до разбора, статистики, кэша,
 probe или backend — ответа REFUSED клиент не получает. Отклонённые
 TCP-соединения закрываются до чтения первого кадра. IP-allow-список — НЕ
@@ -420,6 +422,9 @@ public-looking name, and the server passes them to the client unchanged. If a
 client behind this resolver must be protected from rebinding-style attacks,
 enforce that on the client or network side.
 
+A failed resolution is logged as a warning at most once per 30 seconds, with the
+number of suppressed ones; every failure is logged at debug level.
+
 Foreground UDP and TCP misses for the same normalized name/type/class share
 one in-flight lookup. Up to **16 additional requests** can join the first;
 further requests for that lookup receive SERVFAIL.
@@ -432,8 +437,11 @@ shared connection.
 Misses share **64 backend resolution slots** across UDP and TCP. UDP never waits
 for a slot: local/cache replies remain inline while overload receives bounded,
 best-effort SERVFAIL without a queued task or extra upstream work. TCP has a
-separate 64-connection admission cap; excess connections are closed. Each TCP
-frame has one 30-second prefix-and-body deadline, writes have a 30-second cap,
+separate 64-connection admission cap; excess connections are closed. One
+non-loopback client address (an IPv6 /64 counts as one) holds at most three
+quarters of the connections and of the resolution slots, so the rest stays for
+others. The first frame of a TCP connection has one 5-second prefix-and-body
+deadline, later frames 30 seconds, writes have a 30-second cap,
 and a connection has a finite five-minute lifetime. Malformed/partial frames and
 expired framing/write deadlines close the connection, never restart a partial
 frame.

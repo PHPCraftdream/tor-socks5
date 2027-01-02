@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_line::BridgeLine;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, SignedDuration};
 
 mod downloaded;
 pub use downloaded::DownloadedBridges;
@@ -103,6 +103,47 @@ struct Entry {
 /// merely failing often. Written by
 /// [`BridgeStore::note_permanent_failure_at`].
 const RETIRED_CIRCUIT_FAILS: u32 = u32::MAX;
+
+/// How far into the future a stored timestamp may sit and still be believed.
+///
+/// Covers real clock skew (NTP convergence after a cold boot, a sender a
+/// minute or two ahead). Anything further is a mis-set clock, and left
+/// unclamped it would freeze failure counters and verification schedules.
+pub(crate) const TIMESTAMP_FUTURE_TOLERANCE: Duration = Duration::from_secs(5 * 60);
+
+/// Clamp a timestamp further ahead than [`TIMESTAMP_FUTURE_TOLERANCE`] to
+/// `now`; anything within tolerance (or in the past) is returned unchanged.
+/// Used only for unprobed-entry age/ordering, never for window checks.
+pub(crate) fn clamp_future(ts: OffsetDateTime, now: OffsetDateTime) -> OffsetDateTime {
+    if ts - now > TIMESTAMP_FUTURE_TOLERANCE {
+        now
+    } else {
+        ts
+    }
+}
+
+/// Whether `window` has elapsed between `stamp` and `now`.
+///
+/// A stamp more than [`TIMESTAMP_FUTURE_TOLERANCE`] in the future means the
+/// observation time is unknown (a mis-set writer clock), so every window
+/// counts as elapsed: failure counters and verification schedules must not
+/// freeze until that date.
+pub(crate) fn observation_elapsed(
+    stamp: OffsetDateTime,
+    now: OffsetDateTime,
+    window: Duration,
+) -> bool {
+    let delta = now - stamp;
+    let future_tolerance = SignedDuration::seconds(TIMESTAMP_FUTURE_TOLERANCE.as_secs() as i64);
+    delta >= window || delta < -future_tolerance
+}
+
+/// Cap on records that have never been probed. Bridges written off
+/// permanently are kept without limit.
+pub const MAX_UNPROBED_ENTRIES: usize = 10_000;
+
+/// Age after which an unprobed, never-confirmed record is dropped.
+pub(crate) const UNPROBED_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// One transport's slice of the health store, for a status display.
 ///
@@ -257,6 +298,9 @@ pub struct BridgeStore {
     entries: BTreeMap<Key, Entry>,
     // Evicted confirmations are not health entries, even after re-probing.
     confirmation_history: BTreeMap<Key, BridgeLine>,
+    // Lifetime offers per source, kept apart from the entry cap so evicting
+    // unprobed entries does not erase "source X offered N bridges".
+    source_offered: BTreeMap<String, u64>,
 }
 
 impl BridgeStore {

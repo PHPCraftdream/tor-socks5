@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::source_filter::filter_fetch_sources;
 use super::*;
 
@@ -19,12 +21,12 @@ const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 /// bridges all turn out to be dead is deliberately *not* rescued — which
 /// transport a network actually permits is what the setting exists to reveal,
 /// so that failure is reported rather than papered over.
-pub(super) fn preferred_transport_bridges(
-    configured: &[BridgeLine],
+pub(super) fn preferred_transport_bridges<'a>(
+    configured: &'a [BridgeLine],
     bridge_health: &BridgeHealthContext,
-) -> Vec<BridgeLine> {
+) -> Cow<'a, [BridgeLine]> {
     let Some(preferred) = bridge_health.bridges_cfg.preferred_transport() else {
-        return configured.to_vec();
+        return Cow::Borrowed(configured);
     };
     let matching: Vec<BridgeLine> = configured
         .iter()
@@ -37,7 +39,7 @@ pub(super) fn preferred_transport_bridges(
             configured = configured.len(),
             "no bridge uses the preferred transport; using the full pool"
         );
-        return configured.to_vec();
+        return Cow::Borrowed(configured);
     }
     info!(
         preferred,
@@ -45,7 +47,19 @@ pub(super) fn preferred_transport_bridges(
         configured = configured.len(),
         "restricted startup pool to the preferred transport"
     );
-    matching
+    Cow::Owned(matching)
+}
+
+/// Convert a transport-preferred selection into a shared list, reusing
+/// `configured` when the preference did not narrow it.
+pub(super) fn preferred_transport_bridges_shared(
+    configured: &Arc<[BridgeLine]>,
+    bridge_health: &BridgeHealthContext,
+) -> Arc<[BridgeLine]> {
+    match preferred_transport_bridges(configured, bridge_health) {
+        Cow::Borrowed(_) => Arc::clone(configured),
+        Cow::Owned(matching) => Arc::from(matching),
+    }
 }
 
 /// Choose the small, latency-sensitive startup pool from the persisted bridge ranking.
@@ -59,7 +73,7 @@ pub(super) fn select_active_probe_bridges(
     bridge_health: &BridgeHealthContext,
 ) -> Vec<BridgeLine> {
     let store_path = bridge_store_path(bridge_health.config_path.as_deref());
-    let store = BridgeStore::load(store_path).ok();
+    let store = BridgeStore::load_cached(store_path).ok();
 
     // Drop retired bridges before anything else looks at the list. They are
     // reachable by construction -- a retirement means the endpoint answers but
@@ -114,11 +128,10 @@ pub(super) fn select_active_probe_bridges(
 
 /// Run [`select_active_probe_bridges`] without doing bridge-store I/O on a Tokio worker.
 pub(super) async fn select_active_probe_bridges_async(
-    configured: &[BridgeLine],
+    configured: Arc<[BridgeLine]>,
     bridge_health: &BridgeHealthContext,
 ) -> Vec<BridgeLine> {
-    let configured = configured.to_vec();
-    let fallback = configured.clone();
+    let fallback = Arc::clone(&configured);
     let bridge_health = bridge_health.clone();
     match tokio::task::spawn_blocking(move || {
         select_active_probe_bridges(&configured, &bridge_health)
@@ -128,7 +141,7 @@ pub(super) async fn select_active_probe_bridges_async(
         Ok(selected) => selected,
         Err(error) => {
             warn!(error = %error, "bridge-store ranking task failed; using configured pool");
-            fallback.into_iter().take(MAX_ACTIVE_BRIDGES).collect()
+            fallback.iter().take(MAX_ACTIVE_BRIDGES).cloned().collect()
         }
     }
 }
@@ -159,15 +172,17 @@ pub(super) fn persist_and_rank_probe_impl(
     // recording a failure would be recording our own resolver's trouble
     // against the bridge -- and, through the source tally, against whoever
     // supplied it.
-    let measured: Vec<BridgeLine> = if round.unmeasured.is_empty() {
-        all_bridges.to_vec()
+    let measured: Cow<'_, [BridgeLine]> = if round.unmeasured.is_empty() {
+        Cow::Borrowed(all_bridges)
     } else {
         let skip: HashSet<String> = round.unmeasured.iter().map(|b| b.to_string()).collect();
-        all_bridges
-            .iter()
-            .filter(|b| !skip.contains(&b.to_string()))
-            .cloned()
-            .collect()
+        Cow::Owned(
+            all_bridges
+                .iter()
+                .filter(|b| !skip.contains(&b.to_string()))
+                .cloned()
+                .collect(),
+        )
     };
     if !round.unmeasured.is_empty() {
         info!(
@@ -248,11 +263,10 @@ pub(super) fn persist_and_rank_probe_impl(
 
 /// Persist a probe round on Tokio's blocking pool and join the job before returning.
 pub(crate) async fn persist_and_rank_probe_async(
-    all_bridges: &[BridgeLine],
+    all_bridges: Arc<[BridgeLine]>,
     round: &mut bridge_probe::ProbeRound,
     bridge_health: &BridgeHealthContext,
 ) {
-    let all_bridges = all_bridges.to_vec();
     let bridge_health = bridge_health.clone();
     let original = round.clone();
     let job = tokio::task::spawn_blocking(move || {
@@ -310,7 +324,7 @@ pub(super) fn barren_sources(bridge_health: &BridgeHealthContext, round: u32) ->
         return HashSet::new();
     }
     let path = bridge_store_path(bridge_health.config_path.as_deref());
-    let Ok(store) = BridgeStore::load(path) else {
+    let Ok(store) = BridgeStore::load_cached(path) else {
         return HashSet::new();
     };
     let barren: HashSet<String> = store
@@ -487,7 +501,7 @@ pub(super) async fn cold_start_rescue_fetch(
     };
     if crate::jni_verify::cancel::cancellable(
         stop_rx.clone(),
-        persist_and_rank_probe_async(&unique, &mut round, bridge_health),
+        persist_and_rank_probe_async(Arc::from(unique), &mut round, bridge_health),
     )
     .await
     .is_err()
@@ -963,3 +977,7 @@ mod tests;
 #[cfg(test)]
 #[path = "tests/engine_acl_tests.rs"]
 mod acl_tests;
+
+#[cfg(test)]
+#[path = "tests/bridges/mod.rs"]
+mod bridge_tests;

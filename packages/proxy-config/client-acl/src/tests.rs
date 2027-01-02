@@ -382,6 +382,44 @@ fn dotted_tail_with_non_mapped_prefix_is_rejected() {
 }
 
 #[test]
+fn unrestricted_lists_report_unrestricted() {
+    assert!(AllowedClients::default().is_unrestricted());
+    assert!("*".parse::<AllowedClients>().unwrap().is_unrestricted());
+    assert!("127.0.0.1, *"
+        .parse::<AllowedClients>()
+        .unwrap()
+        .is_unrestricted());
+    assert!("*.*.*.*"
+        .parse::<AllowedClients>()
+        .unwrap()
+        .is_unrestricted());
+    assert!("::ffff:*.*.*.*"
+        .parse::<AllowedClients>()
+        .unwrap()
+        .is_unrestricted());
+}
+
+#[test]
+fn restricted_lists_do_not_report_unrestricted() {
+    assert!(!"loopback"
+        .parse::<AllowedClients>()
+        .unwrap()
+        .is_unrestricted());
+    assert!(!"192.168.1.10"
+        .parse::<AllowedClients>()
+        .unwrap()
+        .is_unrestricted());
+    assert!(!"192.168.*"
+        .parse::<AllowedClients>()
+        .unwrap()
+        .is_unrestricted());
+    assert!(!"127.0.0.1, ::1"
+        .parse::<AllowedClients>()
+        .unwrap()
+        .is_unrestricted());
+}
+
+#[test]
 fn serde_serializes_the_source_string() {
     use super::ClientAccessConfig;
     let holder = ClientAccessConfig {
