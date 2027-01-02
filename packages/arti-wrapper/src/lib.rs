@@ -257,7 +257,7 @@ mod bootstrap_event;
 mod isolation;
 use bootstrap_event::emit_bootstrap_event;
 use isolation::stream_prefs;
-pub use isolation::AccountIsolation;
+pub use isolation::{AccountIsolation, StreamRoute};
 
 /// Render an error plus its whole `source()` chain into one line
 /// ("msg: cause: cause") — thiserror's `Display` stops at the top layer,

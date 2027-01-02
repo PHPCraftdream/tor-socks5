@@ -269,13 +269,18 @@ supports custom ports — e.g. systemd-resolved (`DNS=127.0.0.1:15353`), or ad-h
 ## Providers
 
 The pool ships with 36 built-in public DoH providers (Cloudflare, Google, Quad9, AdGuard,
-Mullvad, ControlD, NextDNS, …). They are tried in a fixed order, falling through to the
-next entry on error or timeout — no scoring or racing. Custom entries are appended after
-the built-ins, so they win only if every earlier entry fails; duplicates by `(ip, hostname)`
-are dropped, keeping the first. The full list lives in
+Mullvad, ControlD, NextDNS, …). Healthy providers are tried in a fixed order, falling through
+to the next entry on error, timeout, or temporary SERVFAIL — no scoring or racing. A provider
+that fails is temporarily demoted after healthy ones for 60 seconds; once the cooldown
+expires, its original priority is restored and it is probed again. Non-last providers in the
+current order get a short 5-second attempt budget so a silent endpoint does not stall the
+pool, while the last provider gets up to 20 seconds inside the absolute 30-second deadline.
+Custom entries are appended after the built-ins, so they win only if every earlier entry
+fails; duplicates by `(ip, hostname)` are dropped, keeping the first. The full list lives in
 `packages/dns-server/src/doh/providers.rs`. Honest caveat: a few of the base-20 entries
 inherited from the bridge-probe list have since become HTTP/2-only frontends — such entries
-simply never win and cost one timed-out attempt each (details in the providers.rs module docs).
+are demoted on failure and cost one timed-out attempt when probed (details in the
+providers.rs module docs).
 
 ## Exceptions (per-mask overrides)
 
@@ -419,8 +424,9 @@ Foreground UDP and TCP misses for the same normalized name/type/class share
 one in-flight lookup. Up to **16 additional requests** can join the first;
 further requests for that lookup receive SERVFAIL.
 
-DoH uses bounded HTTP/1.1 connection reuse only for the same live Tor client
-identity and the same provider. The provider can link queries sent over a
+DoH keeps at most one idle HTTP/1.1 connection per provider, only for the same live Tor
+client identity and the same provider; trying another provider does not discard a healthy
+idle connection of a different provider. The provider can link queries sent over a
 shared connection.
 
 Misses share **64 backend resolution slots** across UDP and TCP. UDP never waits
@@ -472,8 +478,10 @@ supported routing scheme.
 
 Queries for hosts matching no `dns_server.overrides` mask leave the machine only
 inside the Tor tunnel; the per-mask overrides (Exceptions section above) are the one
-deliberate, operator-opted exception. The DoH provider still sees the queried names
-(it terminates TLS), but only at a Tor exit's IP address — not yours.
+deliberate, operator-opted exception. DoH DNS traffic uses the client-traffic Tor path,
+so `tor.exit_country` applies to DNS too; with no usable exit in that country, DNS
+resolution fails rather than leaving from another country. The DoH provider still sees
+the queried names (it terminates TLS), but only at a Tor exit's IP address — not yours.
 `custom_doh_providers` (with `disable_builtin_providers`) shifts that trust to whichever
 operators you configure.
 

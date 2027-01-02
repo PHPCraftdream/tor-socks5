@@ -281,8 +281,8 @@ async fn two_distinct_posts_use_one_stream_and_respect_identity() {
     h.run(&key.clone(), &p, &b, &[]).await.unwrap();
     assert_eq!(h.dials.get(), 1);
     {
-        let idle = h.idle.slot.lock().await;
-        let writes = &idle.as_ref().unwrap().io.writes;
+        let idle = h.idle.slots.lock().await;
+        let writes = &idle[0].io.writes;
         assert_eq!(
             writes,
             &vec![
@@ -320,8 +320,8 @@ async fn check_active_expiry(refresh_count: u64, lifetime: Duration) {
             let start = Instant::now();
             h.run(&key, &p, &q, &chunks).await.unwrap();
             let stream = {
-                let slot = h.idle.slot.lock().await;
-                Arc::downgrade(&slot.as_ref().unwrap().io._stream_guard)
+                let slots = h.idle.slots.lock().await;
+                Arc::downgrade(&slots[0].io._stream_guard)
             };
             for _ in 0..refresh_count {
                 tokio::time::sleep(Duration::from_secs(4)).await;
@@ -386,7 +386,7 @@ async fn close_and_http_10_return_answers_without_pooling() {
         let h = Harness::default();
         let wire = reply(&q, version, fields, framed);
         h.run(&key, &p, &q, &[&wire]).await.unwrap();
-        assert!(h.idle.slot.lock().await.is_none());
+        assert!(h.idle.slots.lock().await.is_empty());
     }
 }
 
@@ -402,7 +402,7 @@ async fn stale_retries_once_but_bad_framing_and_wrong_dns_do_not_retry() {
     assert_eq!(h.dials.get(), 2);
     assert!(h.run(&key, &p, &q, &[]).await.is_err());
     assert_eq!(h.dials.get(), 3);
-    assert!(h.idle.slot.lock().await.is_none());
+    assert!(h.idle.slots.lock().await.is_empty());
     for bad in [
         b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nxy".to_vec(),
         reply(&lookup("wrong.test."), "1.1", "", true),
@@ -411,6 +411,178 @@ async fn stale_retries_once_but_bad_framing_and_wrong_dns_do_not_retry() {
         h.run(&key, &p, &q, &[&wire, &bad]).await.unwrap();
         assert!(h.run(&key, &p, &q, &[&wire]).await.is_err());
         assert_eq!(h.dials.get(), 1);
-        assert!(h.idle.slot.lock().await.is_none());
+        assert!(h.idle.slots.lock().await.is_empty());
     }
+}
+
+struct RecordingDialer {
+    tunnel: TorTunnel,
+    dialed: std::sync::Mutex<Vec<(String, u16, StreamRoute)>>,
+}
+
+impl DohDialer for RecordingDialer {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        route: StreamRoute,
+    ) -> Pin<Box<dyn Future<Output = Result<DataStream, DnsServerError>> + Send + 'a>> {
+        self.dialed
+            .lock()
+            .unwrap()
+            .push((host.to_owned(), port, route));
+        let host = host.to_owned();
+        Box::pin(async move {
+            self.tunnel
+                .connect_with_route(&host, port, route)
+                .await
+                .map_err(|error| DnsServerError::TorConnect(error.to_string()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn connect_through_tor_uses_client_route_with_exit_country_and_fails_closed() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let state_dir = std::env::temp_dir().join(format!("doh-route-{}", std::process::id()));
+    let settings = arti_wrapper::Settings {
+        exit_country: Some("DE".to_owned()),
+        state_dir: Some(state_dir.clone()),
+        ..Default::default()
+    };
+    let tunnel = TorTunnel::create_manual_with(settings).expect("manual tunnel");
+    let dialer = RecordingDialer {
+        tunnel: tunnel.clone(),
+        dialed: std::sync::Mutex::new(Vec::new()),
+    };
+    let provider = DohProvider {
+        ip: IpAddr::from([192, 0, 2, 7]),
+        hostname: "dns.example".into(),
+        path: "/dns-query".into(),
+    };
+    let err = match connect_through_tor(&dialer, &provider).await {
+        Err(err) => err,
+        Ok(_) => panic!("unbootstrapped tunnel cannot connect"),
+    };
+    assert!(matches!(err, DnsServerError::TorConnect(_)));
+    let calls = dialer.dialed.lock().unwrap().clone();
+    assert_eq!(
+        *calls,
+        vec![("192.0.2.7".to_owned(), 443, StreamRoute::Client)]
+    );
+    let client_prefs = format!("{:?}", tunnel.stream_prefs_for_route(calls[0].2));
+    assert!(
+        client_prefs.contains("country_code: Some(")
+            && !client_prefs.contains("country_code: None"),
+        "DoH client route must carry exit_country: {client_prefs}"
+    );
+    let internal_prefs = format!("{:?}", tunnel.stream_prefs_for_route(StreamRoute::Internal));
+    assert!(
+        internal_prefs.contains("country_code: None"),
+        "internal route must allow any country: {internal_prefs}"
+    );
+    drop((dialer, tunnel));
+    let _ = std::fs::remove_dir_all(state_dir);
+}
+
+#[derive(Default)]
+struct PoolHarness {
+    idle: Idle<Script, Arc<u8>>,
+    dials: [std::cell::Cell<usize>; 2],
+}
+
+impl PoolHarness {
+    async fn attempt(
+        &self,
+        index: usize,
+        providers: &[DohProvider],
+        key: &Arc<u8>,
+        query: &DnsQuery,
+        chunks: &[&[u8]],
+    ) -> Result<ResolvedAnswer, DnsServerError> {
+        pooled_exchange(
+            &self.idle,
+            key,
+            &providers[index],
+            query,
+            Arc::ptr_eq,
+            || {
+                self.dials[index].set(self.dials[index].get() + 1);
+                std::future::ready(if index == 0 {
+                    Err(DnsServerError::TorConnect("fast failure".into()))
+                } else {
+                    Ok(Script {
+                        _stream_guard: Arc::new(()),
+                        reader: ChunkReader::new(chunks),
+                        writes: Vec::new(),
+                        pending: Vec::new(),
+                    })
+                })
+            },
+        )
+        .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_provider_is_skipped_and_healthy_provider_connection_is_reused() {
+    let providers = [
+        DohProvider {
+            ip: IpAddr::from([192, 0, 2, 10]),
+            hostname: "dns0.example".into(),
+            path: "/dns-query".into(),
+        },
+        DohProvider {
+            ip: IpAddr::from([192, 0, 2, 11]),
+            hostname: "dns1.example".into(),
+            path: "/dns-query".into(),
+        },
+    ];
+    let harness = PoolHarness::default();
+    let health = ProviderHealth::default();
+    let key = Arc::new(1);
+    let query = lookup("reuse.test.");
+    let wire = reply(&query, "1.1", "", true);
+    // One reply for each of the four queries the second provider serves.
+    let chunks = [wire.as_slice(); 4];
+
+    let start = Instant::now();
+    ordered_pool(&providers, &health, |index| {
+        harness.attempt(index, &providers, &key, &query, &chunks)
+    })
+    .await
+    .unwrap();
+    assert_eq!(harness.dials[0].get(), 1);
+    assert_eq!(harness.dials[1].get(), 1);
+    assert_eq!(Instant::now() - start, Duration::ZERO);
+
+    ordered_pool(&providers, &health, |index| {
+        harness.attempt(index, &providers, &key, &query, &chunks)
+    })
+    .await
+    .unwrap();
+    assert_eq!(harness.dials[0].get(), 1);
+    assert_eq!(harness.dials[1].get(), 1);
+    assert_eq!(Instant::now() - start, Duration::ZERO);
+
+    health.record_success(&providers[0]).await;
+    ordered_pool(&providers, &health, |index| {
+        harness.attempt(index, &providers, &key, &query, &chunks)
+    })
+    .await
+    .unwrap();
+    assert_eq!(harness.dials[0].get(), 2);
+    assert_eq!(harness.dials[1].get(), 1);
+    assert_eq!(Instant::now() - start, Duration::ZERO);
+
+    // Provider 0's attempt against the shared pool must leave provider 1's
+    // idle connection untouched: forcing provider 1 next reuses it.
+    health.record_failure(&providers[0], Instant::now()).await;
+    ordered_pool(&providers, &health, |index| {
+        harness.attempt(index, &providers, &key, &query, &chunks)
+    })
+    .await
+    .unwrap();
+    assert_eq!(harness.dials[0].get(), 2);
+    assert_eq!(harness.dials[1].get(), 1);
 }
