@@ -21,7 +21,14 @@ static MANAGEMENT_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new((
 
 fn fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
     let (signed, signer) = signed_fixture(admin);
-    (routed(signed, HOST.parse().unwrap()), signer)
+    (
+        routed(
+            signed,
+            HOST.parse().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        signer,
+    )
 }
 
 fn signed_fixture(admin: bool) -> (Service<Body>, InMemorySigner) {
@@ -75,7 +82,15 @@ fn signed_fixture_with_config(
     .encryption(encryption)
     .build();
     let (_, status) = watch::channel(ServerStatus::Starting);
-    let tools = tools::Tools::new(cfg, status, watch::channel(None).1, config_path, audit);
+    let active_log = cfg.log.clone();
+    let tools = tools::Tools::new(
+        cfg,
+        active_log,
+        status,
+        watch::channel(None).1,
+        config_path,
+        audit,
+    );
     (signed_service(layer, tools), signer)
 }
 
@@ -288,6 +303,36 @@ async fn the_saved_configuration_is_applied_only_when_it_is_valid() {
     );
 }
 
+// Audit #7: an accepted config_apply must flip server_status to `applying`
+// immediately — before the delayed apply fires — so a second apply can never
+// be reported with the previous apply's stale outcome.
+#[tokio::test(start_paused = true)]
+async fn server_status_reports_applying_immediately_after_config_apply() {
+    let _serial = MANAGEMENT_TEST.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.ktav");
+    let audit = Arc::new(manage::Audit::new(tempfile::tempfile().unwrap()));
+    let (service, signer) = signed_fixture_with(true, path.clone(), audit);
+    std::fs::write(&path, "log.default: warn\n").unwrap();
+
+    let apply = request(call("config_apply"), &signer, 1);
+    let accepted = send(&service, apply, StatusCode::OK).await;
+    assert_eq!(accepted["result"]["isError"], false, "{accepted}");
+
+    // Paused clock: the APPLY_DELAY task has not fired, yet status already
+    // reports `applying`.
+    let status = send(
+        &service,
+        request(call("server_status"), &signer, 2),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(
+        status["result"]["structuredContent"]["config_apply"],
+        "applying"
+    );
+}
+
 /// Every non-encrypted mutation tool must refuse a benign invalid request
 /// through the fully signed offline path and leave all four sibling storage
 /// files (main config, users registry, bridges, onion services) byte-for-byte
@@ -388,7 +433,7 @@ async fn signed_offline_refusals_leave_configuration_byte_identical() {
         (
             "config_set",
             json!({"key": "no.such.key", "value": "trace"}),
-            "Not changed: unknown setting or value, or the server would not start with it",
+            "Transport must be encrypted for credential changes",
         ),
         (
             "config_get",
@@ -480,8 +525,12 @@ async fn unencrypted_transport_rejects_credential_tools_without_touching_files()
         ]
     };
 
-    let attempts: [(&str, Value); 8] = [
+    let attempts: [(&str, Value); 9] = [
         ("config_get", json!({})),
+        (
+            "config_set",
+            json!({"key": "upstream.password", "value": "secret-value"}),
+        ),
         ("config_file_read", json!({"file": "main"})),
         (
             "config_file_write",
@@ -755,7 +804,11 @@ async fn accepted_destinations_share_replay_state_and_only_http_allows_omitted_p
             StatusCode::UNAUTHORIZED,
         ),
     ] {
-        let service = routed(signed.clone(), local.parse().unwrap());
+        let service = routed(
+            signed.clone(),
+            local.parse().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
         let mut req = original.clone();
         req.headers_mut()
             .insert(header::HOST, host.parse().unwrap());
@@ -804,7 +857,11 @@ async fn an_onion_name_is_a_destination() {
         ),
     ];
     for (nonce, (local, host, expected)) in cases.into_iter().enumerate() {
-        let service = routed(signed.clone(), local.parse().unwrap());
+        let service = routed(
+            signed.clone(),
+            local.parse().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
         let mut req = request(ping.clone(), &signer, (nonce + 1) as u8);
         req.headers_mut()
             .insert(header::HOST, host.parse().unwrap());
@@ -828,7 +885,11 @@ async fn any_name_is_a_destination_except_on_loopback() {
     .into_iter()
     .enumerate()
     {
-        let service = routed(signed.clone(), local.parse().unwrap());
+        let service = routed(
+            signed.clone(),
+            local.parse().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
         let mut req = request(ping.clone(), &signer, (nonce + 1) as u8);
         req.headers_mut()
             .insert(header::HOST, host.parse().unwrap());

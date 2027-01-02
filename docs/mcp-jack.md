@@ -136,7 +136,7 @@ User tools use the registry selected by `auth.users_file` at launch (the sibling
 | Tool | Effect |
 |---|---|
 | `config_get` | Every setting of the saved main config with its value, defaults and secrets included (encrypted connection required). Changes nothing |
-| `config_set` | Set any value of the main config (persisted) |
+| `config_set` | Set any value of the main config (persisted; encrypted connection required) |
 | `config_file_read` | Read the file `main`, `bridges` or `onion` as it is, secrets included (encrypted connection required) |
 | `config_file_write` | Replace the file `main`, `bridges` or `onion` (encrypted connection required) |
 | `dns_overrides_set` | Replace DNS override masks (persisted; no DNS history is touched) |
@@ -188,7 +188,7 @@ Remote password workflows, when used, require `mcp-jack.encryption: true` to be 
 
 ## Listener limits
 
-The listener handles up to 32 concurrent connections. Tokio’s 15-second per-connection deadline cannot preempt synchronous nonce storage, registry or audit work, or guarantee rollback. Check state before retrying. Jack caps request bodies at 1 MiB (413 on overflow). Its separate 1 MiB response cap applies only to forwarded inner response bodies (signed 502 on overflow), not native management responses or total wire bytes.
+The listener handles up to 32 concurrent connections. Unverified connections have a 5-second deadline to send request headers; when all 32 slots are full, a new connection evicts the oldest unverified connection so silent peers cannot lock out administrators. Authenticated requests have a 5-second deadline to receive the request body and a 15-second total per-connection deadline. Tokio’s deadlines cannot preempt synchronous nonce storage, registry or audit work, or guarantee rollback. Check state before retrying. Jack caps request bodies at 1 MiB (413 on overflow). Its separate 1 MiB response cap applies only to forwarded inner response bodies (signed 502 on overflow), not native management responses or total wire bytes.
 
 ## Restart safely
 

@@ -323,16 +323,19 @@ mod tests {
             Err(REFUSED)
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        assert!(
-            super::super::launch::check_saved(&path, &Config::default(), json!({}), &broken,)
-                .is_err()
-        );
+        assert!(super::super::launch::check_saved(
+            &path,
+            &crate::config::LogConfig::default(),
+            json!({}),
+            &broken,
+        )
+        .is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
         set(&path, "log.default", json!("debug")).expect("default config passes");
         super::super::launch::check_saved(
             &path,
-            &Config::default(),
+            &crate::config::LogConfig::default(),
             json!({}),
             &LaunchOverrides::default(),
         )
@@ -360,7 +363,7 @@ mod tests {
             assert_eq!(
                 super::super::launch::check_saved(
                     &path,
-                    &Config::default(),
+                    &crate::config::LogConfig::default(),
                     json!({}),
                     &LaunchOverrides::default(),
                 ),
@@ -375,7 +378,12 @@ mod tests {
         let before = std::fs::read(&good).unwrap();
         let broken = LaunchOverrides::new(Some("not-a-host-port".into()), None, None, false);
         assert_eq!(
-            super::super::launch::check_saved(&good, &Config::default(), json!({}), &broken),
+            super::super::launch::check_saved(
+                &good,
+                &crate::config::LogConfig::default(),
+                json!({}),
+                &broken,
+            ),
             Err(NOT_VALID)
         );
         assert_eq!(std::fs::read(&good).unwrap(), before);

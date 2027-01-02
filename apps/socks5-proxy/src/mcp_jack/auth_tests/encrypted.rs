@@ -343,3 +343,39 @@ async fn encrypted_transport_credential_mutations_persist_audit_and_reject_empty
         );
     }
 }
+
+#[tokio::test]
+async fn encrypted_config_set_rejects_unknown_setting_without_touching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.ktav");
+    std::fs::write(&config_path, "mcp-jack.enabled: true\n").unwrap();
+    let before = std::fs::read(&config_path).unwrap();
+    let audit = Arc::new(manage::Audit::new(tempfile::tempfile().unwrap()));
+    let (service, signer) =
+        signed_fixture_with_encryption(true, config_path.clone(), audit, Encryption::Required);
+    let server_key = mcp_jack::user_key::ServerSigningKey::from_seed(&[2; 32])
+        .unwrap()
+        .verifying_key()
+        .to_bytes();
+    let mut signing = SigningTransport::new(
+        Loopback::new(service),
+        AUD,
+        std::sync::Arc::new(signer),
+        server_key,
+    );
+    signing.now = std::sync::Arc::new(|| NOW);
+    let encrypted = std::sync::Arc::new(EncryptingTransport::new(signing, Encryption::Required));
+
+    expect_refusal(
+        &encrypted,
+        "config_set",
+        json!({"key": "no.such.key", "value": "trace"}),
+        "Not changed: unknown setting or value, or the server would not start with it",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        before,
+        "unknown setting must not touch the configuration file"
+    );
+}

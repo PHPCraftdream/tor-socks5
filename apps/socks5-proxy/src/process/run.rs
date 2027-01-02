@@ -25,6 +25,9 @@ pub(crate) struct ServerProcess {
     /// Captures per-guard usability events from arti's tracing layer for
     /// the bridge maintenance loop to drain into the health store.
     pub(crate) obs_sink: tor_socks5::runtime::ObservationSink,
+    /// The `log` config `init_tracing` was started with. Logging is configured
+    /// once per process, so `config_apply` cannot change it without a restart.
+    pub(crate) active_log: crate::config::LogConfig,
 }
 
 /// Initialise the process for serving: tracing, rustls provider, Job
@@ -45,6 +48,7 @@ pub(crate) fn init_server_process(cfg: &Config) -> ServerProcess {
     ServerProcess {
         _log_guard,
         obs_sink,
+        active_log: cfg.log.clone(),
     }
 }
 
@@ -236,7 +240,12 @@ pub(super) async fn retry(
             };
         }
 
-        let retryable = matches!(last_error, ServerError::Bind(_) | ServerError::Startup(_));
+        // `Recovery` describes the previous run's leftover worker group, not
+        // the new configuration, so it is retried like `Bind`/`Startup`.
+        let retryable = matches!(
+            last_error,
+            ServerError::Bind(_) | ServerError::Startup(_) | ServerError::Recovery(_)
+        );
         if !retryable || shutdown_consumed || attempt_index >= RETRY_DELAYS_SECS.len() {
             return Err(last_error);
         }
@@ -264,7 +273,12 @@ pub(super) async fn retry(
 #[cfg(not(target_os = "android"))]
 fn mcp_jack_bind_error(error: anyhow::Error) -> ServerError {
     // bind also validates configuration and loads credentials.
-    if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+    if error
+        .downcast_ref::<crate::mcp_jack::credentials::DeploymentLockBusy>()
+        .is_some()
+    {
+        ServerError::Startup(error.context("waiting for mcp-jack deployment lock"))
+    } else if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
         matches!(
             io.kind(),
             std::io::ErrorKind::AddrInUse | std::io::ErrorKind::AddrNotAvailable
@@ -464,8 +478,9 @@ pub(crate) async fn run_server_process(
         #[cfg(not(target_os = "android"))]
         if config.mcp_jack.enabled {
             // Each attempt owns a new listener and the matching SDK watches.
-            let endpoint = match crate::mcp_jack::bind(
+            let mut endpoint = match crate::mcp_jack::bind(
                 config.clone(),
+                process.active_log.clone(),
                 config_path.clone(),
                 builder.subscribe(),
                 builder.subscribe_metrics(),
@@ -494,6 +509,8 @@ pub(crate) async fn run_server_process(
                 }
             };
             let result = builder.run_until(shutdown).await;
+            // Drain every in-flight mcp-jack connection task before the next attempt starts.
+            endpoint.shutdown().await;
             return finish_mcp_jack_attempt(result, failure);
         }
 
@@ -561,6 +578,15 @@ mod tests {
         assert!(matches!(
             mcp_jack_bind_error(busy.into()),
             ServerError::Bind(_)
+        ));
+        let lock_busy: anyhow::Error = crate::mcp_jack::credentials::DeploymentLockBusy::new(
+            PathBuf::from("deployment.lock"),
+            "locked",
+        )
+        .into();
+        assert!(matches!(
+            mcp_jack_bind_error(lock_busy),
+            ServerError::Startup(_)
         ));
         let invalid = mcp_jack_bind_error(anyhow!("private credential detail"));
         assert!(matches!(invalid, ServerError::Config(_)));
@@ -703,6 +729,32 @@ mod tests {
 
         assert!(result.is_ok());
         assert_eq!(attempts, 1);
+    }
+
+    // Audit #8: a `Recovery` error describes the previous run's leftover
+    // worker group, not the new configuration, so it must be retried with
+    // backoff instead of rolling the apply back.
+    #[tokio::test(start_paused = true)]
+    async fn recovery_error_is_retried_then_succeeds() {
+        let mut attempts = 0u32;
+        let start = tokio::time::Instant::now();
+        let result = retry(pending(), async |_stop| {
+            attempts += 1;
+            match attempts {
+                1 => Err(ServerError::Recovery(anyhow!(
+                    "previous server run still retains its blocking-worker group"
+                ))),
+                _ => Ok(()),
+            }
+        })
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(result.is_ok());
+        assert_eq!(attempts, 2);
+        // One retry delay: 5 seconds plus jitter.
+        assert!(elapsed >= Duration::from_secs(5));
+        assert!(elapsed < Duration::from_secs(6));
     }
 
     // Two different underlying causes under the same bootstrap wrapper must

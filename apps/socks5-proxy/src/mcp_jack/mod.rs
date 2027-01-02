@@ -10,9 +10,11 @@ mod tools;
 
 pub(crate) use manage::LaunchOverrides;
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -31,26 +33,124 @@ use tor_socks5_server::{ServerMetrics, ServerStatus};
 use tower::util::BoxCloneService;
 use tower::{service_fn, Layer, ServiceExt};
 
-use crate::config::Config;
+use crate::config::{Config, LogConfig};
 use crate::process::Apply;
 
 // Jack operations guide: at most 32 concurrent calls with durable nonces.
 const MAX_CONNECTIONS: usize = 32;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 const DEADLINE: Duration = Duration::from_secs(15);
+const HEADER_DEADLINE: Duration = Duration::from_secs(5);
+const BODY_DEADLINE: Duration = Duration::from_secs(5);
 const PROTOCOL: &str = "2025-11-25";
 type Body = Full<Bytes>;
 type Service<B> = BoxCloneService<Request<B>, Response<Body>, Infallible>;
+
+struct ConnSlot {
+    abort: tokio::task::AbortHandle,
+    verified: Arc<AtomicBool>,
+}
+
+/// Tracks active connections so unauthenticated peers cannot hold every slot.
+struct ConnectionSlots {
+    inner: Mutex<(u64, BTreeMap<u64, ConnSlot>)>,
+}
+
+impl ConnectionSlots {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new((0, BTreeMap::new())),
+        }
+    }
+
+    /// Prunes finished tasks and returns whether another connection can be
+    /// admitted (either below `max` or by evicting the oldest unverified slot).
+    fn can_accept(&self, max: usize) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.1.retain(|_, slot| !slot.abort.is_finished());
+        guard.1.len() < max
+            || guard
+                .1
+                .values()
+                .any(|slot| !slot.verified.load(Ordering::Acquire))
+    }
+
+    fn admit(&self, abort: tokio::task::AbortHandle, max: usize) -> (u64, Arc<AtomicBool>) {
+        let verified = Arc::new(AtomicBool::new(false));
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.1.retain(|_, slot| !slot.abort.is_finished());
+        if guard.1.len() >= max {
+            if let Some(oldest_id) = guard
+                .1
+                .iter()
+                .find(|(_, slot)| !slot.verified.load(Ordering::Acquire))
+                .map(|(&id, _)| id)
+            {
+                if let Some(evicted) = guard.1.remove(&oldest_id) {
+                    evicted.abort.abort();
+                }
+            }
+        }
+        let id = guard.0;
+        guard.0 = guard.0.wrapping_add(1);
+        guard.1.insert(
+            id,
+            ConnSlot {
+                abort,
+                verified: Arc::clone(&verified),
+            },
+        );
+        (id, verified)
+    }
+
+    fn remove(&self, id: u64) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.1.remove(&id);
+    }
+}
 
 pub(crate) struct Endpoint {
     listener: TcpListener,
     service: Service<hyper::body::Incoming>,
     /// After a crash: no call is answered until those before it have expired.
     quiet: Duration,
+    /// Persisted crash pause marker; removed once the quiet pause has been served.
+    crashed_marker: Option<std::path::PathBuf>,
+    connections: JoinSet<()>,
+    slots: Arc<ConnectionSlots>,
+}
+
+impl Endpoint {
+    pub(crate) fn new(listener: TcpListener, service: Service<hyper::body::Incoming>) -> Self {
+        Self {
+            listener,
+            service,
+            quiet: Duration::ZERO,
+            crashed_marker: None,
+            connections: JoinSet::new(),
+            slots: Arc::new(ConnectionSlots::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_service(
+        listener: TcpListener,
+        service: Service<hyper::body::Incoming>,
+    ) -> Self {
+        Self::new(listener, service)
+    }
+
+    /// Aborts all active connection tasks and waits for every one to exit,
+    /// releasing any deployment lock or nonce store they hold.
+    pub(crate) async fn shutdown(mut self) {
+        self.connections.abort_all();
+        while self.connections.join_next().await.is_some() {}
+    }
 }
 
 pub(crate) async fn bind(
     cfg: Config,
+    active_log: LogConfig,
     config_path: std::path::PathBuf,
     status: watch::Receiver<ServerStatus>,
     metrics: watch::Receiver<Option<ServerMetrics>>,
@@ -59,27 +159,30 @@ pub(crate) async fn bind(
 ) -> anyhow::Result<Endpoint> {
     anyhow::ensure!(cfg.mcp_jack.enabled, "mcp-jack listener is disabled");
     cfg.mcp_jack.validate()?;
-    let quiet = credentials::recover(&cfg)?;
-    let (layer, audit) = credentials::layer(&cfg)?;
+    let (quiet, crashed_marker) = credentials::recover(&cfg)?;
+    let (layer, audit) = credentials::layer(&cfg).await?;
     let listener = TcpListener::bind(cfg.mcp_jack.listen).await?;
     let config_path = std::path::absolute(config_path)?;
     let service = signed_service(
         layer,
-        tools::Tools::new(cfg, status, metrics, config_path, audit)
+        tools::Tools::new(cfg, active_log, status, metrics, config_path, audit)
             .with_launch_overrides(launch)
             .with_apply(apply),
     );
-    Ok(Endpoint {
-        listener,
-        service,
-        quiet,
-    })
+    let mut endpoint = Endpoint::new(listener, service);
+    endpoint.quiet = quiet;
+    endpoint.crashed_marker = if quiet.is_zero() {
+        None
+    } else {
+        crashed_marker
+    };
+    Ok(endpoint)
 }
 
 impl Endpoint {
-    /// Cancel-safe: dropping the future closes the listener and aborts the
-    /// owned connection set. Already running blocking reads retain their slot.
-    pub(crate) async fn serve(self) -> anyhow::Result<()> {
+    /// Runs the accept loop until cancelled. Call [`Endpoint::shutdown`] after
+    /// cancelling so every connection task finishes before the attempt ends.
+    pub(crate) async fn serve(&mut self) -> anyhow::Result<()> {
         if !self.quiet.is_zero() {
             tracing::warn!(
                 seconds = self.quiet.as_secs(),
@@ -87,16 +190,18 @@ impl Endpoint {
             );
             tokio::time::sleep(self.quiet).await;
         }
-        let mut connections = JoinSet::new();
+        if let Some(marker) = self.crashed_marker.take() {
+            let _ = std::fs::remove_file(&marker);
+        }
         loop {
             tokio::select! {
                 biased;
-                done = connections.join_next(), if !connections.is_empty() => {
+                done = self.connections.join_next(), if !self.connections.is_empty() => {
                     if let Some(Err(_)) = done {
                         tracing::warn!("mcp-jack connection task failed");
                     }
                 }
-                accepted = self.listener.accept(), if connections.len() < MAX_CONNECTIONS => {
+                accepted = self.listener.accept(), if self.slots.can_accept(MAX_CONNECTIONS) => {
                     let (stream, _) = match accepted {
                         Ok(pair) => pair,
                         Err(error) => {
@@ -110,21 +215,40 @@ impl Endpoint {
                     let Ok(local) = stream.local_addr() else {
                         continue;
                     };
-                    let service = TowerToHyperService::new(routed(self.service.clone(), local));
-                    connections.spawn(async move {
-                        let mut http = http1::Builder::new();
-                        http.timer(TokioTimer::new())
-                            .keep_alive(false)
-                            .max_headers(64)
-                            .max_buf_size(32 * 1024);
-                        let connection = http.serve_connection(TokioIo::new(stream), service);
-                        // A malformed, stalled or disconnected peer affects only this socket.
-                        let _ = tokio::time::timeout(DEADLINE, connection).await;
+                    let (slot_tx, slot_rx) = tokio::sync::oneshot::channel();
+                    let service = self.service.clone();
+                    let task_slots = Arc::clone(&self.slots);
+                    let abort = self.connections.spawn(async move {
+                        let Ok((slot_id, verified)) = slot_rx.await else {
+                            return;
+                        };
+                        serve_connection(stream, service, local, verified).await;
+                        task_slots.remove(slot_id);
                     });
+                    let admitted = self.slots.admit(abort, MAX_CONNECTIONS);
+                    let _ = slot_tx.send(admitted);
                 }
             }
         }
     }
+}
+
+async fn serve_connection(
+    stream: tokio::net::TcpStream,
+    service: Service<hyper::body::Incoming>,
+    local: SocketAddr,
+    verified: Arc<AtomicBool>,
+) {
+    let service = TowerToHyperService::new(routed(service, local, verified));
+    let mut http = http1::Builder::new();
+    http.timer(TokioTimer::new())
+        .keep_alive(false)
+        .max_headers(64)
+        .max_buf_size(32 * 1024)
+        .header_read_timeout(HEADER_DEADLINE);
+    let connection = http.serve_connection(TokioIo::new(stream), service);
+    // A malformed, stalled or disconnected peer affects only this socket.
+    let _ = tokio::time::timeout(DEADLINE, connection).await;
 }
 
 // Construct once: all connections share the verifier, nonce store and sessions.
@@ -135,15 +259,22 @@ where
     B::Error: Into<tower::BoxError>,
 {
     let tools = Arc::new(tools);
-    let signed = layer.layer(service_fn(move |req| rpc(req, Arc::clone(&tools))));
+    let signed = layer.layer(service_fn(move |req| {
+        rpc(req, Arc::clone(&tools), Arc::new(AtomicBool::new(false)))
+    }));
     BoxCloneService::new(signed)
 }
 
-fn routed<B: Send + 'static>(signed: Service<B>, local: SocketAddr) -> Service<B> {
+fn routed<B: Send + 'static>(
+    signed: Service<B>,
+    local: SocketAddr,
+    verified: Arc<AtomicBool>,
+) -> Service<B> {
     let host = SocketAddr::new(local.ip().to_canonical(), local.port()).to_string();
     BoxCloneService::new(service_fn(move |req: Request<B>| {
         let refusal = guard(&req, &host, local.ip().to_canonical());
         let signed = signed.clone();
+        let verified = Arc::clone(&verified);
         async move {
             if let Some(status) = refusal {
                 let mut response = empty(status);
@@ -154,6 +285,8 @@ fn routed<B: Send + 'static>(signed: Service<B>, local: SocketAddr) -> Service<B
                 }
                 return Ok(response);
             }
+            let mut req = req;
+            req.extensions_mut().insert(verified);
             signed.oneshot(req).await
         }
     }))
@@ -222,12 +355,31 @@ fn error(id: &Value, code: i32, message: &str) -> Response<Body> {
     reply(json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":message}}))
 }
 
-async fn rpc(req: Request<Body>, tools: Arc<tools::Tools>) -> Result<Response<Body>, Infallible> {
+async fn rpc<B>(
+    mut req: Request<B>,
+    tools: Arc<tools::Tools>,
+    fallback_verified: Arc<AtomicBool>,
+) -> Result<Response<Body>, Infallible>
+where
+    B: BodyExt + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<tower::BoxError>,
+{
+    // Mark verified as soon as Jack's signature check succeeds, before reading
+    // the body or running tools, so an in-flight authenticated call cannot be evicted.
+    let verified = req
+        .extensions_mut()
+        .remove::<Arc<AtomicBool>>()
+        .unwrap_or(fallback_verified);
     let (parts, body) = req.into_parts();
     let Some(identity) = parts.extensions.get::<VerifiedIdentity>() else {
         return Ok(empty(StatusCode::UNAUTHORIZED));
     };
-    let bytes = body.collect().await?.to_bytes();
+    verified.store(true, Ordering::Release);
+    let Ok(Ok(collected)) = tokio::time::timeout(BODY_DEADLINE, body.collect()).await else {
+        return Ok(empty(StatusCode::REQUEST_TIMEOUT));
+    };
+    let bytes = collected.to_bytes();
     let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
         return Ok(error(&Value::Null, -32700, "Parse error"));
     };

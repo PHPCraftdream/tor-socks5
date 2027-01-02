@@ -8,7 +8,7 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tor_socks5_server::{PoolHop, ServerMetrics, ServerStatus};
 
-use super::{logs, manage, snapshot, Apply, Config};
+use super::{logs, manage, snapshot, Apply, Config, LogConfig};
 
 /// Lets the answer leave before the listener closes.
 pub(super) const APPLY_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -19,6 +19,9 @@ static LOG_READS: Semaphore = Semaphore::const_new(2);
 
 pub(super) struct Tools {
     cfg: Arc<Config>,
+    /// The `log` config `init_server_process` started with; logging is
+    /// configured once per process and does not change across `config_apply`.
+    active_log: Arc<LogConfig>,
     status: watch::Receiver<ServerStatus>,
     metrics: watch::Receiver<Option<ServerMetrics>>,
     config_path: std::path::PathBuf,
@@ -165,8 +168,12 @@ impl Tool {
         let description = match self {
             Self::Status => "Read the current SOCKS5 server status.",
             Self::Config => "Read the redacted proxy configuration.",
-            Self::LogTail => "Tail logs; recognized secrets may be masked, but masking is partial and results can remain sensitive.",
-            Self::LogSearch => "Search masked log messages; matches are checked after masking. Masking is partial; results can remain sensitive.",
+            Self::LogTail => {
+                "Tail logs; recognized secrets may be masked, but masking is partial and results can remain sensitive."
+            }
+            Self::LogSearch => {
+                "Search masked log messages; matches are checked after masking. Masking is partial; results can remain sensitive."
+            }
             Self::UserList => "List proxy users.",
             Self::UserAdd => "Add a proxy user.",
             Self::UserRemove => "Remove a proxy user.",
@@ -177,22 +184,42 @@ impl Tool {
             Self::UserSetPool => "Replace a hop pool for a proxy user.",
             Self::OnionList => "List onion services.",
             Self::OnionAdd => "Add an onion service.",
-            Self::OnionRemove => "Remove an onion service from the onion services file. Only a key already copied into the local Arti keystore survives: tor-socks5 onion remove NAME on the machine shows that leftover address and erases the key with --yes. A key that lived only in the file is gone with the entry; until the copy is erased a new service with the same nickname takes the old key and address.",
+            Self::OnionRemove => {
+                "Remove an onion service from the onion services file. Only a key already copied into the local Arti keystore survives: tor-socks5 onion remove NAME on the machine shows that leftover address and erases the key with --yes. A key that lived only in the file is gone with the entry; until the copy is erased a new service with the same nickname takes the old key and address."
+            }
             Self::OnionChange => "Modify an onion service.",
             Self::BridgeList => "List configured bridge identifiers.",
             Self::BridgeAdd => "Add a bridge line.",
             Self::BridgeRemove => "Remove a configured bridge by its opaque id.",
-            Self::ConfigGet => "Read saved main settings, including secrets. Requires an encrypted session; use config_read for diagnostics.",
-            Self::ConfigSet => "Set any setting of the main config by its dotted name, such as conn_health.interval_secs. null restores the default.",
-            Self::ConfigFileRead => "Read a whole config file, secrets included. Requires an encrypted session; use config_read for diagnostics.",
-            Self::ConfigFileWrite => "Replace a config file: main, bridges or onion. Requires an encrypted session; use config_read for diagnostics. A text the server would not start with is refused.",
+            Self::ConfigGet => {
+                "Read saved main settings, including secrets. Requires an encrypted session; use config_read for diagnostics."
+            }
+            Self::ConfigSet => {
+                "Set any setting of the main config by its dotted name, such as conn_health.interval_secs. null restores the default."
+            }
+            Self::ConfigFileRead => {
+                "Read a whole config file, secrets included. Requires an encrypted session; use config_read for diagnostics."
+            }
+            Self::ConfigFileWrite => {
+                "Replace a config file: main, bridges or onion. Requires an encrypted session; use config_read for diagnostics. A text the server would not start with is refused."
+            }
             Self::DnsOverridesSet => "Replace the DNS overrides.",
-            Self::McpJackSettingsSet => "Turn the mcp-jack management endpoint on or off. Off cuts this connection at the next start.",
+            Self::McpJackSettingsSet => {
+                "Turn the mcp-jack management endpoint on or off. Off cuts this connection at the next start."
+            }
             Self::BridgeSettingsSet => "Set a bridge pool setting by allowlisted bridges.* key.",
-            Self::PoolList => "List the proxies of the pre and post pools in use with their health. No credentials.",
-            Self::PoolQuarantine => "Take a pool proxy out of rotation now; background probes bring it back. Not persisted.",
-            Self::PoolRelease => "Put a quarantined pool proxy back into rotation now. Not persisted.",
-            Self::ConfigApply => "Start the server again with the saved configuration, in the same process. Open connections close. A configuration that does not start is rolled back; see config_apply in server_status.",
+            Self::PoolList => {
+                "List the proxies of the pre and post pools in use with their health. No credentials."
+            }
+            Self::PoolQuarantine => {
+                "Take a pool proxy out of rotation now; background probes bring it back. Not persisted."
+            }
+            Self::PoolRelease => {
+                "Put a quarantined pool proxy back into rotation now. Not persisted."
+            }
+            Self::ConfigApply => {
+                "Start the server again with the saved configuration, in the same process. Open connections close. A configuration that does not start is rolled back; see config_apply in server_status."
+            }
         };
         let required: &[&str] = match self {
             Self::UserAdd | Self::UserSetPassword => &["name", "password"],
@@ -256,7 +283,7 @@ impl Tool {
             Self::McpJackSettingsSet => json!({"enabled":{"type":"boolean"}}),
             Self::BridgeSettingsSet => json!({"key":{"type":"string"},"value":{}}),
             Self::LogTail | Self::LogSearch => {
-                return json!({"name":self.name(),"description":description,"inputSchema":logs::schema(matches!(self, Self::LogTail))})
+                return json!({"name":self.name(),"description":description,"inputSchema":logs::schema(matches!(self, Self::LogTail))});
             }
         };
         json!({"name":self.name(),"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})
@@ -292,6 +319,7 @@ pub(super) fn list(identity: &VerifiedIdentity) -> Value {
 impl Tools {
     pub(super) fn new(
         cfg: Config,
+        active_log: LogConfig,
         status: watch::Receiver<ServerStatus>,
         metrics: watch::Receiver<Option<ServerMetrics>>,
         config_path: std::path::PathBuf,
@@ -299,6 +327,7 @@ impl Tools {
     ) -> Self {
         Self {
             cfg: Arc::new(cfg),
+            active_log: Arc::new(active_log),
             status,
             metrics,
             config_path,
@@ -369,11 +398,14 @@ impl Tools {
             _ => self.manage(identity, tool, args).await,
         };
         if matches!(tool, Tool::ConfigApply) && result.is_ok() {
+            // Report `applying` in status immediately, before replying; the
+            // delayed task only fires the stop signal (not tied to the
+            // connection: the client may be gone by then).
+            self.apply.prepare();
             let apply = self.apply.clone();
-            // Not tied to the connection: the client may be gone by then.
             tokio::spawn(async move {
                 tokio::time::sleep(APPLY_DELAY).await;
-                apply.request();
+                apply.fire();
             });
         }
         Ok(match result {
@@ -404,6 +436,7 @@ impl Tools {
                 | Tool::BridgeAdd
                 | Tool::BridgeRemove
                 | Tool::ConfigGet
+                | Tool::ConfigSet
                 | Tool::ConfigFileRead
                 | Tool::ConfigFileWrite
         ) && !identity.encrypted()
@@ -420,6 +453,7 @@ impl Tools {
         // Startup config snapshot: the same value handed to `Server::builder`,
         // so user CRUD resolves the registry the live server loaded.
         let startup = Arc::clone(&self.cfg);
+        let active_log = Arc::clone(&self.active_log);
         let mut jobs = JoinSet::new();
         jobs.spawn_blocking(move || {
             let _permit = permit;
@@ -429,7 +463,15 @@ impl Tools {
                     .record(&actor, tool.name(), "intent", "pending")
                     .map_err(|_| "Audit unavailable; configuration was not changed")?;
             }
-            let result = manage::run(&path, &startup, action, args, active_mcp_jack, &launch);
+            let result = manage::run(
+                &path,
+                &startup,
+                &active_log,
+                action,
+                args,
+                active_mcp_jack,
+                &launch,
+            );
             if mutation {
                 audit
                     .record(
@@ -490,11 +532,11 @@ impl Tools {
     /// operation cannot be aborted, so the closure owns the permit until exit.
     async fn read_logs(&self, args: Value, tail: bool) -> Result<Value, &'static str> {
         let permit = LOG_READS.try_acquire().map_err(|_| "Log reader busy")?;
-        let cfg = Arc::clone(&self.cfg);
+        let active_log = Arc::clone(&self.active_log);
         let mut reads = JoinSet::new();
         reads.spawn_blocking(move || {
             let _permit = permit;
-            logs::query(&cfg, args, tail)
+            logs::query(&active_log, args, tail)
         });
         match reads.join_next().await {
             Some(Ok(result)) => result,

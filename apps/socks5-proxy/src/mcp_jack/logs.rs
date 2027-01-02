@@ -13,7 +13,7 @@ use regex::RegexBuilder;
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-use crate::config::{Config, LogOutput};
+use crate::config::{LogConfig, LogOutput};
 
 const WINDOW: usize = 1024 * 1024;
 const MAX_LINES: usize = 8192;
@@ -172,8 +172,8 @@ struct Window {
     partial: bool,
 }
 
-fn archive(cfg: &Config, n: u32) -> PathBuf {
-    let mut path = OsString::from(cfg.log.file.as_str());
+fn archive(log: &LogConfig, n: u32) -> PathBuf {
+    let mut path = OsString::from(log.file.as_str());
     path.push(format!(".{n}"));
     PathBuf::from(path)
 }
@@ -204,8 +204,7 @@ fn handle(path: &Path) -> Result<Option<(File, u64)>, &'static str> {
 // `handle`; tests inject a deterministic rotation between slot opens.
 type Opener = fn(&Path) -> Result<Option<(File, u64)>, &'static str>;
 
-fn windows(cfg: &Config, open: Opener) -> Result<Vec<Window>, &'static str> {
-    let log = &cfg.log;
+fn windows(log: &LogConfig, open: Opener) -> Result<Vec<Window>, &'static str> {
     if log.output != LogOutput::File || log.file.trim().is_empty() {
         return Err("File logging is not configured");
     }
@@ -223,7 +222,7 @@ fn windows(cfg: &Config, open: Opener) -> Result<Vec<Window>, &'static str> {
             let path = if n == 0 {
                 PathBuf::from(log.file.as_str())
             } else {
-                archive(cfg, n)
+                archive(log, n)
             };
             slots.push(open(&path)?);
         }
@@ -291,13 +290,18 @@ fn segments(window: &Window) -> impl Iterator<Item = &[u8]> + '_ {
     lines
 }
 
-pub(super) fn query(cfg: &Config, args: Value, tail: bool) -> Result<Value, &'static str> {
-    query_with(cfg, args, tail, handle)
+pub(super) fn query(log: &LogConfig, args: Value, tail: bool) -> Result<Value, &'static str> {
+    query_with(log, args, tail, handle)
 }
 
-fn query_with(cfg: &Config, args: Value, tail: bool, open: Opener) -> Result<Value, &'static str> {
+fn query_with(
+    log: &LogConfig,
+    args: Value,
+    tail: bool,
+    open: Opener,
+) -> Result<Value, &'static str> {
     let filter = filter(&args, tail)?;
-    let windows = windows(cfg, open)?;
+    let windows = windows(log, open)?;
     let mut truncated = windows
         .iter()
         .any(|window| window.clipped || window.partial);
@@ -372,30 +376,32 @@ mod tests {
     const FRESH: &str =
         "2026-03-04T10:11:15Z  INFO tor_socks5_runtime::rotation: fresh active file\n";
 
-    fn fixture(data: impl AsRef<[u8]>) -> (tempfile::TempDir, Config) {
+    fn fixture(data: impl AsRef<[u8]>) -> (tempfile::TempDir, LogConfig) {
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::default();
-        cfg.log.output = LogOutput::File;
-        cfg.log.file = dir.path().join("current.log").to_str().unwrap().to_owned();
-        fs::write(&cfg.log.file, data).unwrap();
-        (dir, cfg)
+        let log = LogConfig {
+            output: LogOutput::File,
+            file: dir.path().join("current.log").to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        fs::write(&log.file, data).unwrap();
+        (dir, log)
     }
 
-    fn slot(cfg: &Config, n: u32, data: impl AsRef<[u8]>) {
-        fs::write(format!("{}.{}", cfg.log.file, n), data).unwrap();
+    fn slot(log: &LogConfig, n: u32, data: impl AsRef<[u8]>) {
+        fs::write(format!("{}.{}", log.file, n), data).unwrap();
     }
 
     #[test]
     fn archive_chain_spans_gaps_and_stops_at_slot_six() {
-        let (_dir, cfg) = fixture(LISTEN);
+        let (_dir, log) = fixture(LISTEN);
         slot(
-            &cfg,
+            &log,
             7,
             "2026-03-04T10:10:00Z  INFO slot::seven: out of reach\n",
         );
-        slot(&cfg, 6, WARN);
-        slot(&cfg, 1, PROBE);
-        let page = query(&cfg, json!({}), true).unwrap();
+        slot(&log, 6, WARN);
+        slot(&log, 1, PROBE);
+        let page = query(&log, json!({}), true).unwrap();
         let messages: Vec<&str> = page["entries"]
             .as_array()
             .unwrap()
@@ -412,26 +418,26 @@ mod tests {
         );
         assert!(!page.to_string().contains("slot::seven"));
         // A missing active file only removes its records, not the query.
-        fs::remove_file(&cfg.log.file).unwrap();
-        let page = query(&cfg, json!({}), true).unwrap();
+        fs::remove_file(&log.file).unwrap();
+        let page = query(&log, json!({}), true).unwrap();
         assert_eq!(page["entries"].as_array().unwrap().len(), 2);
     }
 
     #[test]
     fn pagination_and_redaction_cross_the_rotation_boundary() {
-        let (_dir, cfg) = fixture(LISTEN);
+        let (_dir, log) = fixture(LISTEN);
         slot(
-            &cfg,
+            &log,
             1,
             "2026-03-04T10:11:13Z  INFO tor_socks5_runtime::tor_setup: Cookie: sid=needle status=200\n",
         );
-        let first = query(&cfg, json!({"limit":1}), true).unwrap();
+        let first = query(&log, json!({"limit":1}), true).unwrap();
         assert_eq!(
             first["entries"][0]["message"],
             LISTEN.trim_end().split_once("INFO ").unwrap().1
         );
         assert_eq!(first["next_offset"], 1);
-        let second = query(&cfg, json!({"limit":1, "offset":1}), true).unwrap();
+        let second = query(&log, json!({"limit":1, "offset":1}), true).unwrap();
         assert_eq!(
             second["entries"][0]["message"],
             "tor_socks5_runtime::tor_setup: Cookie: [redacted] status=200"
@@ -439,13 +445,13 @@ mod tests {
         assert_eq!(second["next_offset"], Value::Null);
         // Search across the boundary is positive for the redacted text and
         // negative for the secret itself.
-        let found = query(&cfg, json!({"text":"Cookie"}), false).unwrap();
+        let found = query(&log, json!({"text":"Cookie"}), false).unwrap();
         assert_eq!(
             found["entries"][0]["message"],
             "tor_socks5_runtime::tor_setup: Cookie: [redacted] status=200"
         );
         assert_eq!(found["next_offset"], Value::Null);
-        let secret = query(&cfg, json!({"regex":"needle"}), false).unwrap();
+        let secret = query(&log, json!({"regex":"needle"}), false).unwrap();
         assert!(secret["entries"].as_array().unwrap().is_empty());
         assert_eq!(secret["next_offset"], Value::Null);
     }
@@ -455,12 +461,12 @@ mod tests {
         let listen_msg = LISTEN.trim_end().split_once("INFO ").unwrap().1;
         // Each file alone is below the byte bound; together they exceed it.
         let pad = WINDOW - 100 - LISTEN.len() - 1;
-        let (_dir, cfg) = fixture([&"x".repeat(pad), "\n", LISTEN].concat());
+        let (_dir, log) = fixture([&"x".repeat(pad), "\n", LISTEN].concat());
         let old = "2026-03-04T10:10:00Z  INFO slot::one: old beyond window\n";
         let survivor = "2026-03-04T10:11:13Z  INFO slot::one: survivor\n";
         let fill = (WINDOW - 50) - old.len() - 1 - survivor.len() - 1;
-        slot(&cfg, 1, [old, &"x".repeat(fill), "\n", survivor].concat());
-        let page = query(&cfg, json!({}), true).unwrap();
+        slot(&log, 1, [old, &"x".repeat(fill), "\n", survivor].concat());
+        let page = query(&log, json!({}), true).unwrap();
         assert_eq!(page["truncated"], true);
         let messages: Vec<&str> = page["entries"]
             .as_array()
@@ -476,10 +482,10 @@ mod tests {
 
     #[test]
     fn rotation_between_slot_opens_is_ordered_and_deduplicated() {
-        let (_dir, cfg) = fixture(LISTEN);
+        let (_dir, log) = fixture(LISTEN);
         let listen_msg = LISTEN.trim_end().split_once("INFO ").unwrap().1;
         let fresh_msg = FRESH.trim_end().split_once("INFO ").unwrap().1;
-        let page = query_with(&cfg, json!({}), true, rotating_opener).unwrap();
+        let page = query_with(&log, json!({}), true, rotating_opener).unwrap();
         let messages: Vec<&str> = page["entries"]
             .as_array()
             .unwrap()
@@ -504,8 +510,8 @@ mod tests {
 
     #[test]
     fn an_empty_first_pass_is_retried() {
-        let (_dir, cfg) = fixture(LISTEN);
-        let page = query_with(&cfg, json!({}), true, vanishing_opener).unwrap();
+        let (_dir, log) = fixture(LISTEN);
+        let page = query_with(&log, json!({}), true, vanishing_opener).unwrap();
         assert_eq!(page["entries"].as_array().unwrap().len(), 1);
     }
 
@@ -513,9 +519,9 @@ mod tests {
     fn partial_last_record_in_archive_is_dropped_and_flags_truncation() {
         // .1 ends with a complete PROBE plus an unterminated record; only
         // the complete lines surface and the partial flags truncation.
-        let (_dir, cfg) = fixture(WARN);
-        slot(&cfg, 1, [PROBE, LISTEN.trim_end()].concat());
-        let page = query(&cfg, json!({}), true).unwrap();
+        let (_dir, log) = fixture(WARN);
+        slot(&log, 1, [PROBE, LISTEN.trim_end()].concat());
+        let page = query(&log, json!({}), true).unwrap();
         assert_eq!(page["truncated"], true);
         let messages: Vec<&str> = page["entries"]
             .as_array()
@@ -535,9 +541,9 @@ mod tests {
     #[test]
     fn line_cap_masks_deep_archive_markers_but_recovers() {
         let marker = "2026-03-04T10:11:13Z  INFO slot::one: marker\n";
-        let (_dir, cfg) = fixture("\n".repeat(MAX_LINES));
-        slot(&cfg, 1, marker);
-        let page = query(&cfg, json!({}), true).unwrap();
+        let (_dir, log) = fixture("\n".repeat(MAX_LINES));
+        slot(&log, 1, marker);
+        let page = query(&log, json!({}), true).unwrap();
         // The line cap is hit on the blank active lines alone: no match,
         // line-cap truncation only, archive never scanned.
         assert!(page["entries"].as_array().unwrap().is_empty());
@@ -545,8 +551,8 @@ mod tests {
         assert_eq!(page["truncated"], true);
         assert!(!page.to_string().contains("marker"));
         // One line of headroom recovers the archive.
-        fs::write(&cfg.log.file, "\n".repeat(MAX_LINES - 1)).unwrap();
-        let page = query(&cfg, json!({}), true).unwrap();
+        fs::write(&log.file, "\n".repeat(MAX_LINES - 1)).unwrap();
+        let page = query(&log, json!({}), true).unwrap();
         assert_eq!(page["truncated"], false);
         let messages: Vec<&str> = page["entries"]
             .as_array()
@@ -573,22 +579,22 @@ mod tests {
 
     #[test]
     fn non_regular_slots_are_hard_refused() {
-        let (_dir, cfg) = fixture(LISTEN);
-        slot(&cfg, 1, PROBE);
-        fs::create_dir(format!("{}.2", cfg.log.file)).unwrap();
-        assert_eq!(query(&cfg, json!({}), true), Err(UNAVAILABLE));
-        fs::remove_dir(format!("{}.2", cfg.log.file)).unwrap();
+        let (_dir, log) = fixture(LISTEN);
+        slot(&log, 1, PROBE);
+        fs::create_dir(format!("{}.2", log.file)).unwrap();
+        assert_eq!(query(&log, json!({}), true), Err(UNAVAILABLE));
+        fs::remove_dir(format!("{}.2", log.file)).unwrap();
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&cfg.log.file, format!("{}.2", cfg.log.file)).unwrap();
-            assert_eq!(query(&cfg, json!({}), true), Err(UNAVAILABLE));
+            std::os::unix::fs::symlink(&log.file, format!("{}.2", log.file)).unwrap();
+            assert_eq!(query(&log, json!({}), true), Err(UNAVAILABLE));
         }
     }
 
     #[test]
     fn text_and_regex_page_filtered_events_newest_first() {
-        let (_dir, cfg) = fixture([PROBE, LISTEN, WARN].concat());
-        let first = query(&cfg, json!({"text":"BRIDGE", "limit":1}), false).unwrap();
+        let (_dir, log) = fixture([PROBE, LISTEN, WARN].concat());
+        let first = query(&log, json!({"text":"BRIDGE", "limit":1}), false).unwrap();
         assert_eq!(
             first,
             json!({
@@ -598,7 +604,7 @@ mod tests {
             })
         );
         let second = query(
-            &cfg,
+            &log,
             json!({"text":"bridge", "limit":1, "offset":first["next_offset"]}),
             false,
         )
@@ -609,23 +615,23 @@ mod tests {
         );
         assert_eq!(second["next_offset"], Value::Null);
         let pattern = ": (startup|socks5).*";
-        let result = query(&cfg, json!({"regex":pattern}), false).unwrap();
+        let result = query(&log, json!({"regex":pattern}), false).unwrap();
         assert_eq!(result["entries"].as_array().unwrap().len(), 2);
         assert_eq!(
             result["entries"][0]["message"],
             LISTEN.trim_end().split_once("INFO ").unwrap().1
         );
         assert_eq!(
-            query(&cfg, json!({"text":pattern}), false).unwrap()["entries"],
+            query(&log, json!({"text":pattern}), false).unwrap()["entries"],
             json!([])
         );
     }
 
     #[test]
     fn inclusive_instants_and_exact_level_before_paging() {
-        let (_dir, cfg) = fixture([LISTEN, PROBE, WARN].concat());
+        let (_dir, log) = fixture([LISTEN, PROBE, WARN].concat());
         let page = query(
-            &cfg,
+            &log,
             json!({
                 "since":"2026-03-04T11:11:12.123456+01:00",
                 "until":"2026-03-04T10:11:14.123456Z", "level":"info", "offset":1
@@ -639,7 +645,7 @@ mod tests {
             "level":"INFO", "message":LISTEN.trim_end().split_once("INFO ").unwrap().1}])
         );
         let instant = "2026-03-04T10:11:13.000001Z";
-        let page = query(&cfg, json!({"since":instant, "until":instant}), true).unwrap();
+        let page = query(&log, json!({"since":instant, "until":instant}), true).unwrap();
         assert_eq!(page["entries"].as_array().unwrap().len(), 1);
         assert_eq!(page["entries"][0]["timestamp"], instant);
     }
@@ -648,13 +654,13 @@ mod tests {
     fn production_span_target_and_fields_are_searchable() {
         let body =
             "bridge_group{group=west}: tor_socks5_server::onion::groups: bridge group stopped";
-        let (_dir, cfg) = fixture(format!("{LISTEN}2026-03-04T10:11:15Z  INFO {body}\n"));
+        let (_dir, log) = fixture(format!("{LISTEN}2026-03-04T10:11:15Z  INFO {body}\n"));
         for term in ["group=west", "::onion::groups", "bridge group stopped"] {
-            let page = query(&cfg, json!({"text":term}), false).unwrap();
+            let page = query(&log, json!({"text":term}), false).unwrap();
             assert_eq!(page["entries"][0]["message"], body);
         }
         let page = query(
-            &cfg,
+            &log,
             json!({"regex":r"listen_addr=127\.0\.0\.1:1080$"}),
             false,
         )
@@ -666,9 +672,9 @@ mod tests {
     fn targetless_public_fields_survive_search() {
         let body =
             "url=https://example.org/docs hash=ordinary Cookie: sid=needle; lang=needle status=200";
-        let (_dir, cfg) = fixture(format!("2026-03-04T10:11:14Z  INFO {body}\n"));
+        let (_dir, log) = fixture(format!("2026-03-04T10:11:14Z  INFO {body}\n"));
         let result = query(
-            &cfg,
+            &log,
             json!({"regex":"docs hash=ordinary.*status=200"}),
             false,
         )
@@ -682,13 +688,13 @@ mod tests {
     #[test]
     fn public_addresses_and_keys_survive_tail_and_search() {
         let body = "listen_addr=[2001:db8:1234::1]:1080 peer=2001:db8:1234::1 public_key=visible";
-        let (_dir, cfg) = fixture(format!("2026-03-04T10:11:14Z  INFO {body}\n"));
+        let (_dir, log) = fixture(format!("2026-03-04T10:11:14Z  INFO {body}\n"));
         for (args, tail) in [
             (json!({}), true),
             (json!({"text":body}), false),
             (json!({"regex":regex::escape(body)}), false),
         ] {
-            let page = query(&cfg, args, tail).unwrap();
+            let page = query(&log, args, tail).unwrap();
             assert_eq!(page["entries"][0]["message"], body);
         }
     }
@@ -759,13 +765,15 @@ mod tests {
             "https://example.org/api?token=needle",
             "secret_url=https://needle.example/path",
         ] {
-            let (_dir, cfg) = fixture(format!("2026-03-04T10:11:14Z  WARN bridge_group{{group=west}}: tor_socks5_runtime::tor_setup: could not update bridge health store error={sample}\n"));
-            let page = query(&cfg, json!({}), true).unwrap();
+            let (_dir, log) = fixture(format!(
+                "2026-03-04T10:11:14Z  WARN bridge_group{{group=west}}: tor_socks5_runtime::tor_setup: could not update bridge health store error={sample}\n"
+            ));
+            let page = query(&log, json!({}), true).unwrap();
             let message = page["entries"][0]["message"].as_str().unwrap();
             assert!(message.contains("group=west") && message.contains("health store"));
             assert!(!page.to_string().contains("needle"), "{sample}");
             for args in [json!({"text":"needle"}), json!({"regex":"n[e]{2}dle"})] {
-                let result = query(&cfg, args, false).unwrap();
+                let result = query(&log, args, false).unwrap();
                 assert_eq!(result["entries"], json!([]), "{sample}");
                 assert_eq!(result["next_offset"], Value::Null);
             }
@@ -782,15 +790,15 @@ mod tests {
                 )
             })
             .collect();
-        let (_dir, cfg) = fixture(data);
-        let page = query(&cfg, json!({"limit":100}), true).unwrap();
+        let (_dir, log) = fixture(data);
+        let page = query(&log, json!({"limit":100}), true).unwrap();
         let count = page["entries"].as_array().unwrap().len();
         assert!((1..40).contains(&count));
         assert_eq!(page["next_offset"], count);
         assert_eq!(page["truncated"], true);
         let wire = json!({"result":{"structuredContent":page,"content":[{"type":"text","text":page.to_string()}]}});
         assert!(wire.to_string().len() < 1 << 20);
-        let next = query(&cfg, json!({"offset":count,"limit":1}), true).unwrap();
+        let next = query(&log, json!({"offset":count,"limit":1}), true).unwrap();
         assert!(next["entries"][0]["message"]
             .as_str()
             .unwrap()
@@ -810,24 +818,24 @@ mod tests {
             LISTEN.trim_end(),
         ]
         .concat();
-        let (_dir, cfg) = fixture(data);
-        let result = query(&cfg, json!({}), true).unwrap();
+        let (_dir, log) = fixture(data);
+        let result = query(&log, json!({}), true).unwrap();
         assert_eq!(result["truncated"], true);
         assert_eq!(result["entries"].as_array().unwrap().len(), 1);
         assert_eq!(result["entries"][0]["level"], "WARN");
         fs::write(
-            &cfg.log.file,
+            &log.file,
             [LISTEN.as_bytes(), b"\xff\n", &vec![b'\n'; MAX_LINES]].concat(),
         )
         .unwrap();
-        let page = query(&cfg, json!({}), true).unwrap();
+        let page = query(&log, json!({}), true).unwrap();
         assert_eq!(page["entries"], json!([]));
         assert_eq!(page["truncated"], true);
     }
 
     #[test]
     fn invalid_requests_and_unavailable_sinks_fail_closed() {
-        let (dir, mut cfg) = fixture(LISTEN);
+        let (dir, mut log) = fixture(LISTEN);
         for args in [
             json!({}),
             json!({"text":"a", "regex":"b"}),
@@ -835,7 +843,7 @@ mod tests {
             json!({"text":""}),
             json!({"regex":"a".repeat(MAX_PATTERN + 1)}),
         ] {
-            assert!(query(&cfg, args, false).is_err());
+            assert!(query(&log, args, false).is_err());
         }
         for args in [
             json!({"path":"other"}),
@@ -846,12 +854,12 @@ mod tests {
             json!({"since":"yesterday"}),
             json!({"since":"2026-01-02T00:00:00Z", "until":"2026-01-01T00:00:00Z"}),
         ] {
-            assert!(query(&cfg, args, true).is_err());
+            assert!(query(&log, args, true).is_err());
         }
-        cfg.log.output = LogOutput::Stderr;
-        assert!(query(&cfg, json!({}), true).is_err());
-        cfg.log.output = LogOutput::File;
-        cfg.log.file = dir.path().join("secret-path").to_str().unwrap().to_owned();
-        assert_eq!(query(&cfg, json!({}), true), Err(UNAVAILABLE));
+        log.output = LogOutput::Stderr;
+        assert!(query(&log, json!({}), true).is_err());
+        log.output = LogOutput::File;
+        log.file = dir.path().join("secret-path").to_str().unwrap().to_owned();
+        assert_eq!(query(&log, json!({}), true), Err(UNAVAILABLE));
     }
 }
