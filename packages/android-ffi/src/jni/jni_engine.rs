@@ -13,7 +13,7 @@ const STOP_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 #[path = "diagnostics.rs"]
 mod diagnostics;
 pub(crate) use diagnostics::load_bridge_store_logged;
-use diagnostics::native_start_listen_addr_with_throw;
+use diagnostics::{native_start_listen_addr_with_throw, resolve_users_path};
 
 // Shared verbatim with the CI managed-egress harness (`#[path]` from
 // apps/pt-helper/examples/managed_egress.rs).
@@ -309,11 +309,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
             info!("auth: disabled via config (auth.enabled: false) — SOCKS5 will accept anonymous clients");
             None
         } else {
-            let users_path = if cfg.auth.users_file.is_empty() {
-                UsersConfig::resolve_path(std::path::Path::new(&config_path_str))
-            } else {
-                std::path::PathBuf::from(&cfg.auth.users_file)
-            };
+            let users_path = resolve_users_path(&config_path_str, &cfg.auth.users_file);
             let users = UsersConfig::load(&users_path)
                 .with_context(|| format!("loading users registry from {}", users_path.display()))
                 .map_err(|e| {
@@ -968,3 +964,7 @@ pub extern "system" fn Java_org_torproject_android_service_TorSocks5Bridge_nativ
 #[cfg(test)]
 #[path = "tests/settings.rs"]
 mod settings_tests;
+
+#[cfg(test)]
+#[path = "tests/auth_path.rs"]
+mod auth_path_tests;

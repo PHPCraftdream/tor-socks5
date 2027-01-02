@@ -40,3 +40,8 @@ where
         log_warning("could not load bridge store");
     })
 }
+
+/// Resolve `auth.users_file` against the config file, as the server does.
+pub(super) fn resolve_users_path(config_path: &str, users_file: &str) -> std::path::PathBuf {
+    auth::UsersConfig::resolve_configured_path(std::path::Path::new(config_path), users_file)
+}

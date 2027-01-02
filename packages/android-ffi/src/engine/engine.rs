@@ -34,27 +34,6 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
-/// JNI credential-store adapter; verification scheduling belongs to `socks5-proto`.
-struct AuthStateVerifier(Arc<AuthState>);
-
-impl socks5_proto::PasswordVerifier for AuthStateVerifier {
-    fn verify(&self, username: &str, password: &str) -> bool {
-        self.0.verify(username, password)
-    }
-}
-
-impl socks5_proto::ProofVerifier for AuthStateVerifier {
-    type Proof = auth::CredentialProof;
-
-    fn verify_proof(&self, username: &str, password: &str) -> Option<Self::Proof> {
-        self.0.verify_proof(username, password)
-    }
-
-    fn username<'a>(&self, proof: &'a Self::Proof) -> &'a str {
-        proof.username()
-    }
-}
-
 /// Maximum concurrent SOCKS5 connections.
 ///
 /// Each connection may perform network I/O and hold a Tor circuit, so we bound
@@ -953,6 +932,9 @@ mod handoff;
 mod relay;
 #[path = "engine_source_filter.rs"]
 mod source_filter;
+#[path = "session/verify.rs"]
+mod verify;
+use verify::AuthStateVerifier;
 
 #[path = "watchdog/mod.rs"]
 pub(crate) mod watchdog;
@@ -993,3 +975,11 @@ mod source_filter_tests;
 #[cfg(test)]
 #[path = "tests/engine_isolation_tests.rs"]
 mod isolation_tests;
+
+#[cfg(test)]
+#[path = "tests/session/auth_peer_tests.rs"]
+mod session_auth_peer_tests;
+
+#[cfg(test)]
+#[path = "tests/session/pipeline_flush_tests.rs"]
+mod session_pipeline_flush_tests;
