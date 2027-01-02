@@ -36,6 +36,9 @@ fn acl_ctx(
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Arc::new(client_access),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     }
 }
 

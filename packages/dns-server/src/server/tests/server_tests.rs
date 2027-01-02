@@ -126,6 +126,9 @@ fn ctx(
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Arc::new(AllowedClients::default()),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     }
 }
 pub(super) async fn udp_exchange(
@@ -750,6 +753,9 @@ async fn expired_total_deadline_cancels_tunnel_acquisition() {
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Arc::new(AllowedClients::default()),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     };
     let deadline = Instant::now();
     assert!(
@@ -788,6 +794,9 @@ async fn scoped_cancellation_releases_pending_tunnel_and_unavailable_tor_servfai
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Arc::new(AllowedClients::default()),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     };
     let mut service = Box::pin(listener::udp_loop(udp, ctx, backend.clone()));
     let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -815,6 +824,9 @@ async fn scoped_cancellation_releases_pending_tunnel_and_unavailable_tor_servfai
         coalescer: Default::default(),
         pool: Default::default(),
         client_access: Arc::new(AllowedClients::default()),
+        failure_warnings: Arc::new(FailureWarningGate::new()),
+        peer_connections: Arc::new(PeerSlots::default()),
+        peer_queries: Arc::new(PeerSlots::default()),
     };
     let req = request("unavailable.example.", RecordType::TXT, 902);
     let answer = resolve_miss(

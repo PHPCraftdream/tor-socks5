@@ -195,3 +195,111 @@ async fn require_auth_for_non_loopback_switch_is_honoured() {
     assert!(run_phase_validate(cfg.clone(), None, true).await.is_err());
     assert!(run_phase_validate(cfg, None, false).await.is_ok());
 }
+
+fn dns_exposure_config(listen: &[&str], allowed_clients: Option<&str>) -> Config {
+    let mut cfg = Config::default();
+    cfg.dns_server.enabled = true;
+    cfg.dns_server.listen = listen.iter().map(|addr| (*addr).to_owned()).collect();
+    if let Some(allowed) = allowed_clients {
+        cfg.dns_server.client_access.allowed_clients =
+            allowed.parse().expect("valid allowed_clients");
+    }
+    cfg
+}
+
+fn dns_exposure_cases() -> Vec<(&'static str, Config, bool)> {
+    vec![
+        (
+            "loopback IPv4 DNS listener with default wildcard ACL",
+            dns_exposure_config(&["127.0.0.1:15353"], None),
+            false,
+        ),
+        (
+            "loopback IPv6 DNS listener with default wildcard ACL",
+            dns_exposure_config(&["[::1]:15353"], None),
+            false,
+        ),
+        (
+            "external DNS listener with restricted client list",
+            dns_exposure_config(&["0.0.0.0:53"], Some("192.0.2.*")),
+            false,
+        ),
+        (
+            "external IPv4 DNS listener with explicit wildcard ACL",
+            dns_exposure_config(&["0.0.0.0:53"], Some("*")),
+            true,
+        ),
+        (
+            "external IPv4 DNS listener with equivalent wildcard mask ACL",
+            dns_exposure_config(&["0.0.0.0:53"], Some("*.*.*.*")),
+            true,
+        ),
+        (
+            "external IPv4 DNS listener with default wildcard ACL",
+            dns_exposure_config(&["0.0.0.0:53"], None),
+            true,
+        ),
+        (
+            "external IPv6 DNS listener with default wildcard ACL",
+            dns_exposure_config(&["[::]:53"], None),
+            true,
+        ),
+        (
+            "disabled DNS server with external listener and default wildcard ACL",
+            {
+                let mut cfg = dns_exposure_config(&["0.0.0.0:53"], None);
+                cfg.dns_server.enabled = false;
+                cfg
+            },
+            false,
+        ),
+    ]
+}
+
+fn assert_dns_exposure_outcome(name: &str, label: &str, result: Result<()>, expect_err: bool) {
+    if expect_err {
+        let err = result.expect_err(&format!("{name}: {label} should reject"));
+        let message = err.to_string();
+        assert!(
+            message.contains("dns_server.client_access.allowed_clients"),
+            "{name}: {label} message should mention dns_server.client_access.allowed_clients: {message}"
+        );
+        assert!(
+            message.contains("dns_server.listen"),
+            "{name}: {label} message should mention dns_server.listen: {message}"
+        );
+    } else if let Err(err) = result {
+        panic!("{name}: {label} should accept: {err}");
+    }
+}
+
+#[test]
+fn dns_exposure_validation_matches_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tor-socks5.ktav");
+    let users = UsersConfig::default();
+    let pt = torch_pt_binary();
+    for (name, cfg, expect_err) in dns_exposure_cases() {
+        let shared =
+            validation::validate(&cfg, &users, &path, UpstreamOverrides::default(), true, &pt)
+                .map(|_| ());
+        assert_dns_exposure_outcome(name, "validation::validate", shared, expect_err);
+        let startup = crate::validate_startup_config(
+            &cfg,
+            &users,
+            &path,
+            UpstreamOverrides::default(),
+            true,
+            &pt,
+        );
+        assert_dns_exposure_outcome(name, "validate_startup_config", startup, expect_err);
+    }
+}
+
+#[tokio::test]
+async fn phase_validate_enforces_dns_exposure_policy() {
+    for (name, cfg, expect_err) in dns_exposure_cases() {
+        let result = run_phase_validate(cfg, None, true).await;
+        assert_dns_exposure_outcome(name, "phase_validate", result, expect_err);
+    }
+}

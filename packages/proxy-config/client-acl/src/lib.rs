@@ -108,6 +108,19 @@ impl AllowedClients {
     pub fn as_str(&self) -> &str {
         &self.source
     }
+
+    /// Содержит ли список правило, разрешающее любого клиента: `*`, либо
+    /// эквивалентная маска с нулевой маской (`*.*.*.*`,
+    /// `::ffff:*.*.*.*`, `*:*:*:*:*:*:*:*`). Наличие такого правила рядом
+    /// с другими (например `"127.0.0.1, *"`) тоже даёт `true`.
+    pub fn is_unrestricted(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            matches!(
+                rule,
+                Rule::Any | Rule::V4 { mask: 0, .. } | Rule::V6 { mask: 0, .. }
+            )
+        })
+    }
 }
 
 impl FromStr for AllowedClients {

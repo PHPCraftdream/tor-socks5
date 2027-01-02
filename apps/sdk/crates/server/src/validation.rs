@@ -44,7 +44,9 @@ pub fn load_users(config_path: &Path, cfg: &Config) -> Result<UsersConfig> {
 /// Runs every startup check in one place — the `security.max_connections`
 /// range, a non-empty listener list, upstream resolution (config plus
 /// overrides), the non-loopback auth exposure guard (selected by
-/// `require_auth_for_non_loopback` for SDK embedders), owner routing and the
+/// `require_auth_for_non_loopback` for SDK embedders), the non-loopback DNS
+/// exposure guard (an external `dns_server.listen` requires a restricted
+/// `dns_server.client_access.allowed_clients`), owner routing and the
 /// route/account rules — and returns the resolved upstream egress.
 pub(crate) fn validate(
     cfg: &Config,
@@ -71,6 +73,7 @@ pub(crate) fn validate(
         overrides.no_upstream,
     )?;
     validate_auth_exposure(cfg, require_auth_for_non_loopback, users.users.is_empty())?;
+    validate_dns_exposure(cfg)?;
     tor_socks5_runtime::tor_setup::validate_owner_routes(cfg, users, config_path, pt)?;
     crate::route::validate_route_configuration(cfg, users, upstream.is_some())?;
     Ok(upstream)
@@ -145,6 +148,32 @@ pub(crate) fn validate_auth_exposure(
         && cfg.listen.iter().any(|addr| !is_loopback_listener(addr))
     {
         bail!("non-loopback SOCKS5 listener requires at least one user; add a user or explicitly set auth.allow_anonymous_non_loopback: true");
+    }
+    Ok(())
+}
+
+/// Reject a non-loopback DNS listener whose client ACL allows every peer.
+///
+/// A disabled DNS server is never checked. An external `dns_server.listen`
+/// with an unrestricted `dns_server.client_access.allowed_clients` (`*`, the
+/// default) would expose an open DNS resolver, so it needs an explicit client
+/// allow-list or a loopback bind address.
+pub(crate) fn validate_dns_exposure(cfg: &Config) -> Result<()> {
+    if !cfg.dns_server.enabled {
+        return Ok(());
+    }
+    let external_listener = cfg
+        .dns_server
+        .listen
+        .iter()
+        .any(|addr| !is_loopback_listener(addr));
+    let unrestricted_clients = cfg
+        .dns_server
+        .client_access
+        .allowed_clients
+        .is_unrestricted();
+    if external_listener && unrestricted_clients {
+        bail!("non-loopback DNS listener requires a restricted dns_server.client_access.allowed_clients list (not '*'); bind dns_server.listen to a loopback address or list the allowed client IPs/networks");
     }
     Ok(())
 }

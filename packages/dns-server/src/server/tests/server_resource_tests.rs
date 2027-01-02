@@ -55,6 +55,7 @@ async fn total_thirty_seconds_includes_tunnel_then_provider_and_releases_permit(
     let mut work = Box::pin(async move {
         let result = finish_miss(
             start + RESOLUTION_TIMEOUT,
+            &FailureWarningGate::new(),
             acquire_then_resolve(acquisition, traversal),
         )
         .await;
@@ -90,6 +91,7 @@ async fn tunnel_acquisition_alone_expires_at_thirty_seconds() {
     let mut work = Box::pin(async move {
         let answer = finish_miss(
             start + RESOLUTION_TIMEOUT,
+            &FailureWarningGate::new(),
             acquire_then_resolve(
                 move || async move {
                     let _lease = lease;
