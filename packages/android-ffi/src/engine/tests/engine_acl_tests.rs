@@ -446,11 +446,11 @@ async fn user_acl_global_deny_wins_before_handshake() {
     .expect("global deny + user allow-all test timed out");
 }
 
-/// b) global allow (127.0.0.1,127.0.0.2) + user policy "127.0.0.1", клиент
-/// с 127.0.0.2: RFC1929 auth успешна, затем CONNECT -> Forbidden (REP=0x02),
-/// egress 0; HTTP Basic CONNECT -> 403, egress 0.
+/// b) global allow (127.0.0.1,127.0.0.2) + user policy "127.0.0.1", client
+/// from 127.0.0.2: per-account ACL is enforced during credential verification,
+/// so the denied peer gets RFC1929 auth failure / HTTP 407 and no egress.
 #[tokio::test]
-async fn user_acl_denied_peer_gets_forbidden_after_auth() {
+async fn user_acl_denied_peer_is_rejected_at_authentication() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -465,25 +465,35 @@ async fn user_acl_denied_peer_gets_forbidden_after_auth() {
         )
         .await;
 
-        // SOCKS5: auth успешна, CONNECT отклонён Forbidden, egress == 0.
+        // SOCKS5: auth failure (same as wrong password), no egress.
         let mut client = connect_from_127_0_0_2(addr).await;
-        socks5_auth_then_connect(&mut client, [1, 2, 3, 4, 0, 80]).await;
-        let mut reply = [0; 10];
-        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut reply))
+        client.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+        let mut method = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut method))
             .await
-            .expect("timed out waiting for CONNECT reply")
+            .expect("timed out waiting for method reply")
             .unwrap();
-        // REP=0x02 (Forbidden), RSV=0, ATYP=1, bnd 6 нулей — тот же framing,
-        // что в engine_tests (Forbidden-assert), дискриминант из socks5-proto.
-        assert_eq!(reply[0], 0x05);
-        assert_eq!(reply[1], 0x02, "user-denied CONNECT must be Forbidden");
-        assert_eq!(reply[2], 0x00);
-        assert_eq!(reply[3], 0x01);
-        assert_eq!(&reply[4..], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(method, [0x05, 0x02], "server must select USER/PASS");
+        client
+            .write_all(&rfc1929_frame("alice", "pw"))
+            .await
+            .unwrap();
+        let mut auth_reply = [0u8; 2];
+        tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut auth_reply))
+            .await
+            .expect("timed out waiting for auth reply")
+            .unwrap();
+        assert_eq!(
+            auth_reply,
+            [0x01, 0x01],
+            "denied peer must fail authentication"
+        );
+        // Server closes after the auth failure; no further bytes.
+        expect_no_bytes(&mut client).await;
         assert_eq!(connector.connects.load(Ordering::Relaxed), 0);
         drop(client);
 
-        // HTTP Basic CONNECT: 403, egress == 0.
+        // HTTP Basic CONNECT: 407, egress == 0.
         let mut http = connect_from_127_0_0_2(addr).await;
         http.write_all(
             b"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic YWxpY2U6cHc=\r\n\r\n",
@@ -492,8 +502,8 @@ async fn user_acl_denied_peer_gets_forbidden_after_auth() {
         .unwrap();
         let response = read_http_headers(&mut http).await;
         assert!(
-            response.starts_with(b"HTTP/1.1 403 "),
-            "user-denied HTTP CONNECT must be 403: {response:?}"
+            response.starts_with(b"HTTP/1.1 407 "),
+            "denied peer HTTP CONNECT must be 407: {response:?}"
         );
         assert_eq!(connector.connects.load(Ordering::Relaxed), 0);
         drop(http);

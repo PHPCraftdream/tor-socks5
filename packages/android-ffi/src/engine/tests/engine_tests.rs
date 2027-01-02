@@ -125,8 +125,10 @@ async fn run_handshake_over_loopback(
     });
 
     let (mut server_stream, _peer) = listener.accept().await.unwrap();
-    let auth = auth
-        .map(|state| Arc::new(AuthStateVerifier(state)) as Arc<dyn socks5_proto::PasswordVerifier>);
+    let auth = auth.map(|state| {
+        Arc::new(AuthStateVerifier::new(state, loopback_peer()))
+            as Arc<dyn socks5_proto::PasswordVerifier>
+    });
     let result = accept_with_deadline(&mut server_stream, auth).await;
     drop(server_stream);
 

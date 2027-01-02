@@ -751,7 +751,9 @@ where
 
     // Handshake, then admission: the account's ACL and route come from one
     // admitted snapshot that is held until the connection is established.
-    let proto_auth = auth.clone().map(|state| Arc::new(AuthStateVerifier(state)));
+    let proto_auth = auth
+        .clone()
+        .map(|state| Arc::new(AuthStateVerifier::new(state, peer)));
     let deadline = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
     let (mut req, proof) = socks5_proto::accept_verified(&mut client, deadline, proto_auth)
         .await
@@ -823,10 +825,14 @@ where
         .await
         .context("failed to send tunnel reply")?;
     let pipeline = req.take_pipeline();
-    upstream
-        .write_all(&pipeline)
-        .await
-        .context("pipeline relay failed")?;
+    if !pipeline.is_empty() {
+        upstream
+            .write_all(&pipeline)
+            .await
+            .context("pipeline relay failed")?;
+        // Tokio's copy starts with need_flush=false, unaware of these bytes.
+        upstream.flush().await.context("pipeline flush failed")?;
+    }
     super::relay::relay(&mut client, &mut upstream)
         .await
         .context("data relay failed")?;
