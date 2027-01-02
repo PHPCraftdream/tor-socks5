@@ -8,17 +8,85 @@ use anyhow::{anyhow, bail, Result};
 // Same shared limit as route admission: one extra Tor client per slot.
 const LIMIT: usize = super::MAX_OWNERS;
 const MARKER: &[u8] = b"tor-socks5 owners-v1\n";
-// Статик существует и в тестах ради `quarantine_held`; сами тесты берут хранилище
-// через карантин реестра.
-static QUARANTINE: Mutex<Vec<File>> = Mutex::new(Vec::new());
+// The process quarantine. The static exists in tests for `quarantine_held`;
+// the tests themselves use the registry's quarantine.
+static QUARANTINE: Mutex<Quarantine> = Mutex::new(Quarantine::new());
 
-pub(super) struct Storage {
+/// Locks of created clients, retained for the process lifetime, and the places
+/// taken by clients being created.
+pub(super) struct Quarantine {
+    locks: Vec<File>,
+    reserved: usize,
+}
+
+impl Quarantine {
+    pub(super) const fn new() -> Self {
+        Self {
+            locks: Vec::new(),
+            reserved: 0,
+        }
+    }
+}
+
+fn locked(quarantine: &Mutex<Quarantine>) -> std::sync::MutexGuard<'_, Quarantine> {
+    quarantine.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// One place in the quarantine, taken before a client is created so that a
+/// created client can never be refused. Dropped unused, it frees the place.
+struct Reservation<'a>(&'a Mutex<Quarantine>);
+
+impl<'a> Reservation<'a> {
+    fn take(quarantine: &'a Mutex<Quarantine>) -> Result<Self> {
+        let mut held = locked(quarantine);
+        if held.locks.len() + held.reserved >= LIMIT {
+            bail!("process-wide owner-storage limit exhausted; restart required");
+        }
+        held.reserved += 1;
+        Ok(Self(quarantine))
+    }
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        locked(self.0).reserved -= 1;
+    }
+}
+
+/// The slot lock of a client being created. Dropping it releases the slot;
+/// [`Self::keep`] holds it until process exit.
+pub(super) struct Hold<'a> {
+    reservation: Reservation<'a>,
+    lock: File,
+}
+
+impl Hold<'_> {
+    /// A client exists: its lock enters the quarantine.
+    pub(super) fn keep(self) {
+        let Self { reservation, lock } = self;
+        let mut held = locked(reservation.0);
+        held.reserved -= 1;
+        held.locks.push(lock);
+        // The place is now the kept lock: nothing left to give back.
+        std::mem::forget(reservation);
+    }
+}
+
+pub(super) struct Storage<'a> {
     pub(super) slot: usize,
     pub(super) state: PathBuf,
     pub(super) cache: PathBuf,
+    pub(super) hold: Hold<'a>,
 }
 
-// На Windows запрещаем все точки повторной обработки, включая junction.
+struct Slot {
+    slot: usize,
+    state: PathBuf,
+    cache: PathBuf,
+    lock: File,
+}
+
+// On Windows deny all reparse points, including junctions.
 fn is_link(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -40,30 +108,44 @@ fn require_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `base` и пространство owners-v1 должны управляться администратором и быть
-/// недоступны для записи клиентам и недоверенным локальным пользователям.
-/// Проверки путей не атомарны и не защищают от конкурентной подмены файлов.
+/// `base` and the owners-v1 space must be managed by an administrator and be
+/// writable only for the service, not for clients or untrusted local users.
+/// Path checks are not atomic and do not protect against concurrent swaps.
 #[cfg(not(test))]
-pub(super) fn acquire(base: &Path) -> Result<Storage> {
+pub(super) fn acquire(base: &Path) -> Result<Storage<'static>> {
     acquire_with_quarantine(base, &QUARANTINE)
 }
 
-/// Сколько блокировок процессный карантин держит до выхода процесса.
+/// How many locks the process quarantine holds until process exit.
 #[cfg(test)]
 pub(super) fn quarantine_held() -> usize {
-    QUARANTINE.lock().unwrap_or_else(|e| e.into_inner()).len()
+    locked(&QUARANTINE).locks.len()
 }
 
-pub(super) fn acquire_with_quarantine(
-    base: &Path,
-    quarantine: &Mutex<Vec<File>>,
-) -> Result<Storage> {
-    let mut locks = quarantine
-        .lock()
-        .map_err(|_| anyhow!("lock quarantine is corrupted"))?;
-    if locks.len() >= LIMIT {
-        bail!("process-wide owner-storage limit exhausted; restart required");
+/// Create the marker and fill it; a marker this call created is removed again
+/// when it cannot be written.
+fn write_marker_file(
+    marker_path: &Path,
+    fill: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<()> {
+    let mut marker = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(marker_path)
+        .map_err(|_| anyhow!("failed to create the storage marker"))?;
+    if fill(&mut marker).is_err() {
+        drop(marker);
+        let _ = fs::remove_file(marker_path);
+        bail!("failed to write the storage marker");
     }
+    Ok(())
+}
+
+fn acquire_inner(
+    base: &Path,
+    fill_marker: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> Result<Slot> {
+    let mut fill_marker = Some(fill_marker);
     let root = base.join("owners-v1");
     fs::create_dir_all(&root).map_err(|_| anyhow!("failed to create the owners space"))?;
     require_directory(&root)?;
@@ -91,20 +173,17 @@ pub(super) fn acquire_with_quarantine(
                 bail!("failed to lock the owner storage")
             }
         }
-        // Arti не предоставляет join: даже при ошибке блокировка хранится до выхода процесса.
-        locks.push(lock);
-        drop(locks);
         let state = root.join(slot.to_string());
         match fs::create_dir(&state) {
             Ok(()) => {
-                let mut marker = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(state.join(".owner-format"))
-                    .map_err(|_| anyhow!("failed to create the storage marker"))?;
-                marker
-                    .write_all(MARKER)
-                    .map_err(|_| anyhow!("failed to write the storage marker"))?;
+                // This attempt created the slot directory; roll back only what
+                // this attempt created if the marker cannot be written.
+                let marker_path = state.join(".owner-format");
+                let fill = fill_marker.take().expect("marker is written once");
+                if let Err(error) = write_marker_file(&marker_path, fill) {
+                    let _ = fs::remove_dir(&state);
+                    return Err(error);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => bail!("failed to create the owner storage"),
@@ -119,8 +198,9 @@ pub(super) fn acquire_with_quarantine(
         {
             bail!("unknown owner-storage format");
         }
-        // Только известные подкаталоги Arti очищаются до создания нового клиента.
-        // Карантин гарантирует отсутствие пользователей слота от прежнего процесса.
+        // Only known Arti subdirectories are cleared before a new client is
+        // created. The quarantine guarantees the slot has no users from a
+        // previous process.
         for name in ["state", "cache", "pt_state"] {
             let path = state.join(name);
             match fs::symlink_metadata(&path) {
@@ -137,9 +217,33 @@ pub(super) fn acquire_with_quarantine(
         }
         let cache = state.join("cache");
         fs::create_dir(&cache).map_err(|_| anyhow!("failed to create the owner cache"))?;
-        return Ok(Storage { slot, state, cache });
+        return Ok(Slot {
+            slot,
+            state,
+            cache,
+            lock,
+        });
     }
     bail!("no free owner storages; stop other processes or restart")
+}
+
+pub(super) fn acquire_with_quarantine<'a>(
+    base: &Path,
+    quarantine: &'a Mutex<Quarantine>,
+) -> Result<Storage<'a>> {
+    let reservation = Reservation::take(quarantine)?;
+    let Slot {
+        slot,
+        state,
+        cache,
+        lock,
+    } = acquire_inner(base, |marker| marker.write_all(MARKER))?;
+    Ok(Storage {
+        slot,
+        state,
+        cache,
+        hold: Hold { reservation, lock },
+    })
 }
 
 #[cfg(test)]
@@ -153,29 +257,101 @@ mod tests {
         fs::create_dir_all(slot.join("state")).unwrap();
         fs::write(slot.join(".owner-format"), b"foreign").unwrap();
         fs::write(slot.join("state/data"), b"keep").unwrap();
-        let quarantine = Mutex::new(Vec::new());
+        let quarantine = Mutex::new(Quarantine::new());
         assert!(acquire_with_quarantine(dir.path(), &quarantine).is_err());
         assert_eq!(fs::read(slot.join("state/data")).unwrap(), b"keep");
+        assert!(locked(&quarantine).locks.is_empty());
+        assert_eq!(locked(&quarantine).reserved, 0);
+    }
+
+    #[test]
+    fn marker_write_failure_rolls_back_new_slot_and_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = acquire_inner(dir.path(), |marker| {
+            marker.write_all(b"partial")?;
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(result.is_err());
+        assert!(!dir.path().join("owners-v1/1").exists());
+        let quarantine = Mutex::new(Quarantine::new());
+        let storage = acquire_with_quarantine(dir.path(), &quarantine).unwrap();
+        assert_eq!(storage.slot, 1);
+    }
+
+    #[test]
+    fn two_bases_shared_quarantine_failed_creation_keeps_first_lock() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let quarantine = Mutex::new(Quarantine::new());
+        let storage_a = acquire_with_quarantine(dir_a.path(), &quarantine).unwrap();
+        assert_eq!(storage_a.slot, 1);
+        storage_a.hold.keep();
+        assert_eq!(locked(&quarantine).locks.len(), 1);
+
+        let storage_b = acquire_with_quarantine(dir_b.path(), &quarantine).unwrap();
+        assert_eq!(storage_b.slot, 1);
+        // Failed client creation: the lock is dropped, not quarantined.
+        drop(storage_b);
+        assert_eq!(locked(&quarantine).locks.len(), 1);
+
+        let retry = acquire_with_quarantine(dir_b.path(), &quarantine).unwrap();
+        assert_eq!(retry.slot, 1, "failed creation released the slot");
+        assert_eq!(locked(&quarantine).locks.len(), 1);
+
+        let lock_path = dir_a.path().join("owners-v1/1.lock");
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .unwrap();
+        assert!(matches!(
+            persist_lock::file_lock::try_lock(&probe),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    /// Two creations running at once may not both take the last place: a
+    /// created client must never be refused its lifetime lock.
+    #[test]
+    fn the_last_quarantine_place_goes_to_one_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let quarantine = Mutex::new(Quarantine::new());
+        for _ in 0..LIMIT - 1 {
+            acquire_with_quarantine(dir.path(), &quarantine)
+                .unwrap()
+                .hold
+                .keep();
+        }
+        let first = acquire_with_quarantine(dir.path(), &quarantine).unwrap();
+        assert!(acquire_with_quarantine(dir.path(), &quarantine).is_err());
+        drop(first);
+        acquire_with_quarantine(dir.path(), &quarantine)
+            .expect("the failed creation freed the place")
+            .hold
+            .keep();
+        assert_eq!(locked(&quarantine).locks.len(), LIMIT);
+        assert_eq!(locked(&quarantine).reserved, 0);
     }
 
     #[test]
     fn busy_slot_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let first = Mutex::new(Vec::new());
-        let second = Mutex::new(Vec::new());
-        assert_eq!(acquire_with_quarantine(dir.path(), &first).unwrap().slot, 1);
-        assert_eq!(
-            acquire_with_quarantine(dir.path(), &second).unwrap().slot,
-            2
-        );
+        let first = Mutex::new(Quarantine::new());
+        let second = Mutex::new(Quarantine::new());
+        let held = acquire_with_quarantine(dir.path(), &first).unwrap();
+        assert_eq!(held.slot, 1);
+        let other = acquire_with_quarantine(dir.path(), &second).unwrap();
+        assert_eq!(other.slot, 2);
     }
 
     #[test]
     fn reuse_clears_owned_data_and_keeps_namespace_bounded() {
         let dir = tempfile::tempdir().unwrap();
         for _ in 0..20 {
-            // Освобождение имитирует выход процесса без живых клиентов Arti.
-            let quarantine = Mutex::new(Vec::new());
+            // Dropping the storage simulates a process exit without live Arti clients.
+            let quarantine = Mutex::new(Quarantine::new());
             let storage = acquire_with_quarantine(dir.path(), &quarantine).unwrap();
             assert_eq!(storage.slot, 1);
             assert!(!storage.state.join("state").exists());

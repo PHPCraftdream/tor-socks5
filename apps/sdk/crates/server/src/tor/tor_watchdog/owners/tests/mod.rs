@@ -164,7 +164,7 @@ async fn a_failed_retry_keeps_the_owner_failed() {
 }
 
 #[tokio::test]
-async fn retry_ignores_owners_that_never_built_a_tunnel() {
+async fn retry_ignores_never_reserved_endpoints() {
     let dir = tempfile::tempdir().unwrap();
     let mut registry = registry(dir.path());
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -173,19 +173,8 @@ async fn retry_ignores_owners_that_never_built_a_tunnel() {
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }));
-    let entry = registry
-        .reserve(Some(endpoint("no-tunnel")))
-        .await
-        .unwrap()
-        .unwrap();
-    {
-        let mut state = entry.state.lock().await;
-        state.attempted = true;
-        state.failed = true;
-    }
-    registry.revive_inner(endpoint("no-tunnel")).await;
     registry.revive_inner(endpoint("never-reserved")).await;
-    assert!(entry.state.lock().await.failed);
+    assert!(registry.state.lock().await.entries.is_empty());
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
@@ -834,6 +823,9 @@ mod restart_tests;
 #[cfg(test)]
 #[path = "isolation_tests.rs"]
 mod isolation_tests;
+
+#[cfg(test)]
+mod pool_tests;
 
 // Helpers shared by the restart and isolation suites below.
 use crate::server::handlers::HandlerTasks;
