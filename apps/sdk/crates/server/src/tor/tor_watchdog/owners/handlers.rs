@@ -100,6 +100,17 @@ fn configure_client(client: &TcpStream) {
     }
 }
 
+fn peer_limit_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            octets[8..].fill(0);
+            IpAddr::V6(std::net::Ipv6Addr::from(octets))
+        }
+    }
+}
+
 // No reference back to HandlerTasks: its JoinSet owns the guard. Only live
 // handlers and at most one waiting socket per listener can hold entries.
 type PeerCounts = Arc<Mutex<HashMap<IpAddr, usize>>>;
@@ -157,10 +168,11 @@ impl HandlerTasks {
     }
 
     fn reserve_peer(&self, ip: IpAddr) -> std::result::Result<Option<PeerSlot>, ()> {
-        let ip = ip.to_canonical();
-        if ip.is_loopback() {
+        let canonical = ip.to_canonical();
+        if canonical.is_loopback() {
             return Ok(None);
         }
+        let ip = peer_limit_key(canonical);
         let mut counts = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         let count = counts.entry(ip).or_default();
         if *count >= self.max_per_ip {
@@ -655,6 +667,29 @@ mod tests {
             .is_ok_and(|slot| slot.is_some()));
         drop(slots);
         assert_eq!(per_ip_limit(256), 192);
+    }
+
+    #[test]
+    fn ipv6_peers_share_per_ip_limit_by_slash_64_prefix() {
+        let handlers = HandlerTasks::new().with_connection_limit(16);
+        let a: IpAddr = "2001:db8:abcd:1::1".parse().unwrap();
+        let same_prefix: IpAddr = "2001:db8:abcd:1:ffff:ffff:ffff:ffff".parse().unwrap();
+        let other_prefix: IpAddr = "2001:db8:abcd:2::1".parse().unwrap();
+        let slots: Vec<_> = (0..12)
+            .map(|_| handlers.reserve_peer(a).unwrap().unwrap())
+            .collect();
+        assert!(
+            handlers.reserve_peer(same_prefix).is_err(),
+            "two addresses in one /64 must share the per-IP limit"
+        );
+        assert!(
+            handlers
+                .reserve_peer(other_prefix)
+                .is_ok_and(|slot| slot.is_some()),
+            "an address in another /64 must have its own limit"
+        );
+        drop(slots);
+        assert!(handlers.peers.lock().unwrap().is_empty());
     }
 
     /// A permit released while its handler task still sits in the JoinSet must

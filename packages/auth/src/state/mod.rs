@@ -109,6 +109,14 @@ pub(crate) fn reset_dummy_verify_calls() {
     DUMMY_VERIFY_CALLS.with(|c| c.set(0));
 }
 
+/// Burn one Argon2id verification against [`DUMMY_PHC`] so a refusal is not
+/// distinguishable by time from a real credential check.
+fn dummy_verify(password: &str) {
+    let _ = verify_hash(DUMMY_PHC, password);
+    #[cfg(test)]
+    DUMMY_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
+}
+
 /// A cached successful credential, bound to the exact PHC hash it was
 /// verified against. If the account's authoritative hash changes, old
 /// entries can never satisfy a new lookup (their snapshot differs), so
@@ -451,6 +459,10 @@ impl AuthState {
     /// Verify credentials and enforce peer policy before any init-account
     /// provisioning. The caller's transport peer is optional for legacy
     /// non-network callers; SDK login must provide it.
+    ///
+    /// A peer refused by the account's client allow-list still burns one
+    /// dummy verification (so the refusal time matches an unknown name) and
+    /// never claims an `init` account.
     pub fn verify_proof_from(
         &self,
         name: &str,
@@ -461,23 +473,25 @@ impl AuthState {
             let guard = self.users.read().expect("auth users lock poisoned");
             match guard.find(name).filter(|user| user.is_enabled) {
                 Some(user) => {
-                    if peer.is_some_and(|ip| {
+                    let denied = peer.is_some_and(|ip| {
                         user.allowed_clients
                             .as_ref()
                             .is_some_and(|policy| !policy.allows(ip))
-                    }) {
-                        return Err(PeerPolicyDenied);
-                    }
-                    Some((user.hash.clone(), guard.generation.clone()))
+                    });
+                    Some((user.hash.clone(), guard.generation.clone(), denied))
                 }
                 None => None,
             }
         };
-        let Some((hash, generation)) = lookup else {
-            let _ = verify_hash(DUMMY_PHC, password);
-            #[cfg(test)]
-            DUMMY_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
+        let Some((hash, generation, denied)) = lookup else {
+            dummy_verify(password);
             return Ok(None);
+        };
+        if denied {
+            // Same dummy verification as an unknown name: the refusal time
+            // must not reveal that the account exists. Nothing is claimed.
+            dummy_verify(password);
+            return Err(PeerPolicyDenied);
         };
         let generation = if hash == INIT_SENTINEL {
             self.resolve_init(name, password, peer)?
