@@ -21,7 +21,8 @@ pub enum FetchError {
     /// scheme is not `https` (the only one this client speaks), the host is
     /// missing, or no port can be determined. Raised by
     /// [`crate::parse_https_url`] for the initial URL and again for every
-    /// redirect target.
+    /// redirect target, and also when a redirect `Location` cannot be resolved
+    /// to a usable `https://` URL.
     #[error("invalid url: {0}")]
     InvalidUrl(String),
     /// Dialling the target through the Tor tunnel failed; the message is
@@ -46,9 +47,7 @@ pub enum FetchError {
     /// Protocol-level failure that is neither a status nor a chunked-framing
     /// problem: the response head does not parse, the peer closed the
     /// connection before the head was complete, a redirect status arrived
-    /// without a `Location` header, a `Location` uses a scheme this client
-    /// cannot follow (only absolute `https://` and same-origin `/path`
-    /// targets are supported), or the 200 body is not valid UTF-8.
+    /// without a `Location` header, or the 200 body is not valid UTF-8.
     #[error("http error: {0}")]
     Http(String),
     /// The server answered with a final status that is neither 200 nor one
@@ -60,8 +59,7 @@ pub enum FetchError {
     /// The response would exceed the fetch's byte budget. Checked before
     /// allocating wherever the size is knowable up front (a `Content-Length`
     /// over the cap, a chunk-size line pushing the decoded total past it)
-    /// and after every read otherwise (head+body bytes, accumulated
-    /// EOF-delimited body). `max_bytes` is the budget that was exceeded.
+    /// and after every read otherwise (accumulated EOF-delimited body bytes).
     #[error("response body exceeds {max_bytes} bytes")]
     TooLarge {
         /// The byte budget the response exceeded (the fetch's
@@ -85,9 +83,9 @@ pub enum FetchError {
     /// after chunk data. The message names the specific violation.
     #[error("invalid chunked encoding: {0}")]
     ChunkedEncoding(String),
-    /// More than `MAX_REDIRECTS` (3) redirects were followed for one fetch
-    /// without a final non-redirect response. Redirect loops are not
-    /// detected specially; they surface here.
+    /// The response chain did not finish within `MAX_REDIRECTS` (3) redirects
+    /// (exactly 3 redirects are followed; a 4th redirect response fails).
+    /// Redirect loops are not detected specially; they surface here.
     #[error("too many redirects (>{MAX_REDIRECTS})")]
     TooManyRedirects,
     /// The whole single-URL fetch — dial, TLS, redirects, body — did not
