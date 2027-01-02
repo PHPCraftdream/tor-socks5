@@ -28,6 +28,9 @@
 //!
 //! Anything else (or anything oversized/slow) → `ERR ...`.
 //!
+//! Resilience: transient accept errors are logged and retried with exponential
+//! backoff; a listener error no longer stops the owner.
+//!
 //! Bounds: *inbound* requests are capped at [`MAX_REQUEST_BYTES`] and every
 //! owner-side read/write is wrapped in [`STEP_TIMEOUT`], so a stalled or
 //! malicious peer can block one connection at most for that long and can
@@ -63,6 +66,42 @@ const MAX_REPLY_BYTES: usize = 4096;
 /// reply): short enough that a dead/hung channel cannot block `start` or
 /// `status` meaningfully.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// First pause after a failed command-channel accept. Doubles on each
+/// consecutive failure up to [`ACCEPT_BACKOFF_MAX`], so a permanently
+/// broken listener neither busy-loops nor floods the log.
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(250);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Consecutive accept failures: exponential pause, logged only on the first
+/// failure and on powers of two of the streak.
+#[derive(Default)]
+struct AcceptBackoff {
+    failures: u32,
+}
+
+impl AcceptBackoff {
+    async fn wait(&mut self, action: &str, err: &anyhow::Error) {
+        self.failures = self.failures.saturating_add(1);
+        let shift = self.failures.saturating_sub(1).min(7);
+        let pause = ACCEPT_BACKOFF_MIN
+            .saturating_mul(1u32 << shift)
+            .min(ACCEPT_BACKOFF_MAX);
+        if self.failures.is_power_of_two() {
+            tracing::warn!(
+                failures = self.failures,
+                retry_in_ms = pause.as_millis() as u64,
+                action = %action,
+                "command channel operation failed: {err:#}; retrying"
+            );
+        }
+        tokio::time::sleep(pause).await;
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+    }
+}
 
 /// What the owner's main loop should do when the listener finishes.
 #[derive(Debug, PartialEq, Eq)]
@@ -377,6 +416,85 @@ pub(super) struct Listener(
     #[cfg(windows)] tokio::net::windows::named_pipe::NamedPipeServer,
 );
 
+#[cfg(unix)]
+pub(super) type Connection = tokio::net::UnixStream;
+#[cfg(windows)]
+pub(super) type Connection = tokio::net::windows::named_pipe::NamedPipeServer;
+
+pub(super) type AcceptFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connection>> + Send + 'a>>;
+
+/// One command-channel accept step. Production uses [`PlatformAccept`]; the
+/// trait is the deterministic failure-injection seam for tests.
+pub(super) trait Acceptor {
+    fn accept<'a>(&'a mut self, listener: &'a mut Listener) -> AcceptFuture<'a>;
+}
+
+#[cfg(unix)]
+pub(super) struct PlatformAccept;
+
+#[cfg(unix)]
+impl PlatformAccept {
+    pub(super) fn new(_dir: &Path) -> Self {
+        Self
+    }
+}
+
+#[cfg(unix)]
+impl Acceptor for PlatformAccept {
+    fn accept<'a>(&'a mut self, listener: &'a mut Listener) -> AcceptFuture<'a> {
+        Box::pin(async move {
+            let (stream, _) = listener
+                .0
+                .accept()
+                .await
+                .context("accepting command connection")?;
+            Ok(stream)
+        })
+    }
+}
+
+#[cfg(windows)]
+pub(super) struct PlatformAccept {
+    dir: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl PlatformAccept {
+    pub(super) fn new(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Acceptor for PlatformAccept {
+    fn accept<'a>(&'a mut self, listener: &'a mut Listener) -> AcceptFuture<'a> {
+        let dir = self.dir.clone();
+        Box::pin(async move {
+            if let Err(err) = listener.0.connect().await {
+                // A failed ConnectNamedPipe leaves the instance unusable.
+                // Create the replacement before dropping the old one so the
+                // name is never free, then let the loop back off.
+                let next = pipe_instance(&dir, false)?;
+                let _old = std::mem::replace(&mut listener.0, next);
+                return Err(anyhow::Error::new(err).context("accepting command connection"));
+            }
+            // The next instance exists before the connected one is returned
+            // for handling, so the name is never free for another process.
+            let mut backoff = AcceptBackoff::default();
+            let next = loop {
+                match pipe_instance(&dir, false) {
+                    Ok(next) => break next,
+                    Err(err) => backoff.wait("command pipe instance creation", &err).await,
+                }
+            };
+            Ok(std::mem::replace(&mut listener.0, next))
+        })
+    }
+}
+
 /// Create the command-channel endpoint synchronously. Unix: re-validate the
 /// state directory right before binding (binding into a directory that is no
 /// longer owner-private would leak the channel) and remove any stale socket
@@ -449,30 +567,8 @@ pub(crate) async fn listen(
     spec: LaunchSpec,
     hooks: std::sync::Arc<dyn GracefulStop>,
 ) -> Result<Outcome> {
-    let path = state_dir::socket_path(&session.dir, false)?;
-    let outcome = loop {
-        let (mut stream, _) = listener
-            .0
-            .accept()
-            .await
-            .context("accepting command connection")?;
-        let request = read_line_bounded(&mut stream).await;
-        if request.starts_with("ERR ") {
-            let _ = write_reply(&mut stream, &request).await;
-            let _ = stream.shutdown().await;
-            continue;
-        }
-        let (reply, outcome) = dispatch(&request, &session, &spec, hooks.as_ref()).await;
-        // Deliver the reply fully (the controller waits for it before it
-        // observes EOF) before tearing down the connection.
-        let _ = write_reply(&mut stream, &reply).await;
-        let _ = stream.shutdown().await;
-        if let Some(outcome) = outcome {
-            let _ = std::fs::remove_file(&path);
-            break outcome;
-        }
-    };
-    Ok(outcome)
+    let acceptor = PlatformAccept::new(&session.dir);
+    listen_with(listener, session, spec, hooks, acceptor).await
 }
 
 /// Closing the pipe while the client is still reading can truncate its reply.
@@ -497,40 +593,73 @@ async fn await_peer_close(stream: &mut (impl tokio::io::AsyncReadExt + Unpin)) {
 /// connection stays in its read state and the next request reads as empty. The
 /// next instance is created before the current one closes, so the name is never
 /// free for another process and a controller always finds a listening instance.
+/// Transient accept errors are retried with backoff while preserving this
+/// next-instance invariant.
 #[cfg(windows)]
 pub(crate) async fn listen(
-    mut listener: Listener,
+    listener: Listener,
     session: std::sync::Arc<super::ownership::OwnerSession>,
     spec: LaunchSpec,
     hooks: std::sync::Arc<dyn GracefulStop>,
 ) -> Result<Outcome> {
+    let acceptor = PlatformAccept::new(&session.dir);
+    listen_with(listener, session, spec, hooks, acceptor).await
+}
+
+/// Serve the command channel, surviving transient accept failures with an
+/// exponential backoff until a STOP or RESTART completes.
+pub(super) async fn listen_with<A>(
+    mut listener: Listener,
+    session: std::sync::Arc<super::ownership::OwnerSession>,
+    spec: LaunchSpec,
+    hooks: std::sync::Arc<dyn GracefulStop>,
+    mut acceptor: A,
+) -> Result<Outcome>
+where
+    A: Acceptor + Send,
+{
+    let mut backoff = AcceptBackoff::default();
     let outcome = loop {
-        listener
-            .0
-            .connect()
-            .await
-            .context("accepting command connection")?;
-        let next = pipe_instance(&session.dir, false)?;
-        let mut current = std::mem::replace(&mut listener.0, next);
-        let server = &mut current;
-        let request = read_line_bounded(server).await;
-        if request.starts_with("ERR ") {
-            let _ = write_reply(server, &request).await;
-            let _ = server.shutdown().await;
-            await_peer_close(server).await;
-            continue;
-        }
-        let (reply, outcome) = dispatch(&request, &session, &spec, hooks.as_ref()).await;
-        // Deliver the reply fully before the instance is closed: bounded
-        // peer-close first, so the client always observes all of it.
-        let _ = write_reply(server, &reply).await;
-        let _ = server.shutdown().await;
-        await_peer_close(server).await;
-        if let Some(outcome) = outcome {
+        let stream = match acceptor.accept(&mut listener).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                backoff.wait("command connection accept", &err).await;
+                continue;
+            }
+        };
+        backoff.reset();
+        if let Some(outcome) = serve_connection(stream, &session, &spec, hooks.as_ref()).await {
+            #[cfg(unix)]
+            if let Ok(path) = state_dir::socket_path(&session.dir, false) {
+                let _ = std::fs::remove_file(&path);
+            }
             break outcome;
         }
     };
     Ok(outcome)
+}
+
+async fn serve_connection(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    session: &super::ownership::OwnerSession,
+    spec: &LaunchSpec,
+    hooks: &dyn GracefulStop,
+) -> Option<Outcome> {
+    let request = read_line_bounded(&mut stream).await;
+    if request.starts_with("ERR ") {
+        let _ = write_reply(&mut stream, &request).await;
+        let _ = stream.shutdown().await;
+        #[cfg(windows)]
+        await_peer_close(&mut stream).await;
+        return None;
+    }
+    let (reply, outcome) = dispatch(&request, session, spec, hooks).await;
+    // Deliver the reply fully before tearing down the connection.
+    let _ = write_reply(&mut stream, &reply).await;
+    let _ = stream.shutdown().await;
+    #[cfg(windows)]
+    await_peer_close(&mut stream).await;
+    outcome
 }
 
 // -------------------------------------------------------------- controller

@@ -521,7 +521,7 @@ enum Source {
 /// can even ask the question. Sharing the TCP budget made every hostname-based
 /// bridge — i.e. every webtunnel bridge — time out on a mobile link. The TCP
 /// probe still gets the caller's budget in full.
-pub(super) const MIN_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MIN_DNS_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Resolve the probe target for `bridge`, then perform a TCP handshake.
 /// DNS resolution (when needed) gets its own budget — at least

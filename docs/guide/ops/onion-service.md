@@ -104,7 +104,17 @@ tor-socks5 onion remove <NICK> --yes           # delete the service and its key
   the identity, so an existing group (and its `bridges`) stays unless the
   flags state a new one, and an unstated `--bridges` keeps the count the
   entry already has.
-- **`remove`** requires `--yes`; there is no undo.
+- **`remove`** requires `--yes`; without it the command lists the `.onion`
+  address(es) it would erase, with `--yes` it erases them and reports what it
+  destroyed; there is no undo. A name whose entry is already gone (for example
+  after a remote `mcp-jack` `onion_remove`) still erases the key copy its
+  keystore kept, so a later service with that nickname gets a new address
+  instead of the old key's. A name with neither an entry nor a key copy is
+  reported as not found. The listed addresses cover every copy under the name:
+  the entry's address first, then the process keystore's, then the bridge
+  groups'; only a final `--yes` runs the removal, nothing changes before it.
+  A key that never reached a keystore copy (a service that never started) is
+  gone with its entry.
 - **The file holds secret keys.** Keep it private, back it up with the same
   care as a private key. On Unix it is written with mode `0600`; it is in
   `.gitignore`. Whoever has the `key` can publish the address.
@@ -114,7 +124,8 @@ tor-socks5 onion remove <NICK> --yes           # delete the service and its key
   (the file arti reads; a service in a bridge group uses the keystore under
   `arti-data/group-<name>/state/` instead). A key that an older version left in the keystore
   without a file entry is adopted at the first start and moves into the
-  file, so the address stays.
+  file, so the address stays. Removing a name erases that copy too, even when
+  the services file has no entry for it any more.
 - **Lock:** while the server runs and any onion service is active, it holds
   the keystore lock and writes the services file. `onion new`, `import` and
   `remove` then refuse with a "stop tor-socks5 first" message; `onion list`,
@@ -294,8 +305,11 @@ The server paces this:
   doubling to 5 minutes) is spread by ±20 %. Services start in the order of
   the services file (best effort).
 - **Stream limits:** 32–256 concurrent forwarded streams per service; each service
-  has 16 concurrent circuit handlers, with up to 16 streams per circuit (and
-  up to 512 forwarded streams across all hosts in the process). If a service's
+  has 128 concurrent circuit handlers, with up to 16 streams per circuit (and
+  up to 512 forwarded streams across all hosts in the process). When all 128
+  circuit slots are occupied, the circuit that has been idle longest with no
+  active streams is closed to admit a new one; circuits with active streams are
+  never cut. If a service's
   stream permits are all occupied, waiting for one is limited to **10 s**. Each connect to the local target has a separate **10 s
   timeout** covering hostname resolution and every returned address; a refused
   or timed-out target closes that stream only.
@@ -466,11 +480,15 @@ services: [
   see the "Onion services" section of the README for the exact wording.
 - **`tor.circuit_hops: 2` disables vanguards client-wide** with one startup warning. An enabled service explicitly set to `circuit_hops: 2` or `3` does the same, including inherited bridge-group settings; explicit shortening wins over normal Auto Lite hosting defaults. Ordinary exit circuits remain three hops.
 - **At most 512 concurrent forwarded streams across the process, 32–256
-  per service, with 16 concurrent circuit handlers per service and at most
+  per service, with 128 concurrent circuit handlers per service and at most
   16 streams per circuit**; each connect to the local target has a **10 s timeout**, and
   a refused or timed-out target closes that stream only. A stream with no
-  activity in either direction for 300 s, including while writing, is closed
-  on both sides. Active transfers are not limited, and a half-close still
-  reaches the other side; keep-alives should arrive more often than every 300 s.
+  activity in either direction for 300 s, including while writing or flushing,
+  is closed on both sides. Active transfers are not limited, and a half-close
+  still reaches the other side; keep-alives should arrive more often than
+  every 300 s.
 - **Idle circuits:** a circuit with no active streams expires after 300 s.
-  This is separate from the per-stream inactivity timeout above.
+  This is separate from the per-stream inactivity timeout above. When all 128
+  circuit slots are occupied, the longest-idle circuit with no active streams
+  is closed early to admit a new one, while circuits with active streams are
+  never closed.

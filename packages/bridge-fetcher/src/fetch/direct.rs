@@ -40,9 +40,10 @@ const KNOWN_HOST_PINS: &[(&str, &[&str])] = &[(
     ],
 )];
 
-/// Per-address connect attempt budget. Several candidates may need trying
-/// (pins, then DoH answers); keep each one short so a dead address does not
-/// dominate the caller's overall fetch timeout.
+/// Per-address attempt budget, bounding the whole per-address attempt (TCP
+/// connect plus the caller's protocol handshake). Several candidates may need
+/// trying (pins, then DoH answers); keep each one short so a dead or stalled
+/// address does not dominate the caller's overall fetch timeout.
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn pinned_addrs(host: &str, port: u16) -> Vec<SocketAddr> {
@@ -79,7 +80,9 @@ pub(crate) async fn connect_direct(
 /// Dial candidate addresses and run the caller's protocol handshake on each
 /// connected socket. A TCP-successful address is not final until `accept`
 /// succeeds (for example, TLS can reject a stale pin); later pins and the
-/// resolver candidates remain eligible after that failure.
+/// resolver candidates remain eligible after that failure. Each address
+/// attempt (TCP connect plus `accept`) is bounded by
+/// [`CONNECT_ATTEMPT_TIMEOUT`].
 pub(crate) async fn connect_direct_with<T, F, Fut>(
     host: &str,
     port: u16,
@@ -94,6 +97,7 @@ where
         return connect_candidates_with(
             host,
             vec![SocketAddr::new(ip, port)],
+            TcpStream::connect,
             None::<fn() -> std::future::Pending<Result<Vec<SocketAddr>, String>>>,
             accept,
         )
@@ -102,34 +106,32 @@ where
     connect_candidates_with(
         host,
         pinned_addrs(host, port),
+        TcpStream::connect,
         Some(move || bridge_probe::resolve_addrs(host, port, resolver_policy)),
         accept,
     )
     .await
 }
 
-async fn connect_candidates_with<T, F, Fut, R, RFut>(
+async fn connect_candidates_with<S, T, D, DFut, F, Fut, R, RFut>(
     host: &str,
     pins: Vec<SocketAddr>,
+    mut dial: D,
     resolve: Option<R>,
     mut accept: F,
 ) -> Result<T, FetchError>
 where
-    F: FnMut(TcpStream) -> Fut,
+    D: FnMut(SocketAddr) -> DFut,
+    DFut: Future<Output = std::io::Result<S>>,
+    F: FnMut(S) -> Fut,
     Fut: Future<Output = Result<T, FetchError>>,
     R: FnOnce() -> RFut,
     RFut: Future<Output = Result<Vec<SocketAddr>, String>>,
 {
     let had_pins = !pins.is_empty();
     let mut last_error = None;
-    for addr in pins {
-        match dial_one(addr).await {
-            Ok(stream) => match accept(stream).await {
-                Ok(value) => return Ok(value),
-                Err(error) => last_error = Some(error),
-            },
-            Err(error) => last_error = Some(FetchError::Resolve(error)),
-        }
+    if let Some(value) = try_candidates(pins, &mut dial, &mut accept, &mut last_error).await {
+        return Ok(value);
     }
 
     let dynamic = match resolve {
@@ -140,34 +142,80 @@ where
         },
         None => Vec::new(),
     };
-    for addr in dynamic {
-        match dial_one(addr).await {
-            Ok(stream) => match accept(stream).await {
-                Ok(value) => return Ok(value),
-                Err(error) => last_error = Some(error),
-            },
-            Err(error) => last_error = Some(FetchError::Resolve(error)),
-        }
+    if let Some(value) = try_candidates(dynamic, &mut dial, &mut accept, &mut last_error).await {
+        return Ok(value);
     }
     Err(last_error.unwrap_or_else(|| {
         FetchError::Resolve(format!("{host}: no pinned or resolved address available"))
     }))
 }
 
+/// Try every candidate in order; the last failure is kept in `last_error`
+/// for the caller to return once all candidates are exhausted.
+async fn try_candidates<S, T, D, DFut, F, Fut, I>(
+    addrs: I,
+    dial: &mut D,
+    accept: &mut F,
+    last_error: &mut Option<FetchError>,
+) -> Option<T>
+where
+    D: FnMut(SocketAddr) -> DFut,
+    DFut: Future<Output = std::io::Result<S>>,
+    F: FnMut(S) -> Fut,
+    Fut: Future<Output = Result<T, FetchError>>,
+    I: IntoIterator<Item = SocketAddr>,
+{
+    for addr in addrs {
+        let deadline = tokio::time::Instant::now() + CONNECT_ATTEMPT_TIMEOUT;
+        match attempt_address(addr, deadline, &mut *dial, accept).await {
+            Ok(value) => return Some(value),
+            Err(error) => *last_error = Some(error),
+        }
+    }
+    None
+}
+
+/// One candidate attempt: the TCP connect and the caller's protocol
+/// handshake share one [`CONNECT_ATTEMPT_TIMEOUT`] deadline, so an address
+/// that accepts TCP and then stalls the handshake cannot eat the caller's
+/// whole fetch budget and starve the remaining candidates.
+async fn attempt_address<S, T, D, DFut, F, Fut>(
+    addr: SocketAddr,
+    deadline: tokio::time::Instant,
+    dial: &mut D,
+    accept: &mut F,
+) -> Result<T, FetchError>
+where
+    D: FnMut(SocketAddr) -> DFut,
+    DFut: Future<Output = std::io::Result<S>>,
+    F: FnMut(S) -> Fut,
+    Fut: Future<Output = Result<T, FetchError>>,
+{
+    let stream = match tokio::time::timeout_at(deadline, dial(addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(FetchError::Resolve(format!("{addr}: {e}"))),
+        Err(_) => return Err(FetchError::Resolve(format!("{addr}: connect timed out"))),
+    };
+    match tokio::time::timeout_at(deadline, accept(stream)).await {
+        Ok(result) => result,
+        Err(_) => Err(FetchError::Tls(format!("{addr}: handshake timed out"))),
+    }
+}
+
 /// Dial `pins` first; only once every pin failed to connect (or there are no
 /// pins) is the resolver invoked. On pin success the resolver is never
 /// awaited, so a known host connects with zero DNS round trips.
 ///
-/// Phase order and budget story: each pin is dialled under its own
-/// [`CONNECT_ATTEMPT_TIMEOUT`] bound, then the dynamic (DoH-resolved)
-/// addresses are dialled in order. Every `.await` in this function is
-/// cancellable and the whole function runs under the caller's outer fetch
-/// timeout in `fetch_one_direct` (http.rs), so the caller's budget bounds the
-/// total exactly as before -- the code cannot outlive it even if the resolver
-/// never completes. Note that on a successful pin dial the DoH resolution is
-/// skipped entirely, so this path no longer warms bridge-probe's shared
-/// DNS cache either -- which is acceptable because that cache is private to
-/// bridge-probe (every reader treats a miss as a normal lookup, and a cold
+/// Phase order and budget story: each candidate is attempted (TCP connect plus
+/// handshake) under its own [`CONNECT_ATTEMPT_TIMEOUT`] bound, then the
+/// dynamic (DoH-resolved) addresses are attempted in order. Every `.await` in
+/// this function is cancellable and the whole function runs under the caller's
+/// outer fetch timeout in `fetch_one_direct` (http.rs), so the caller's budget
+/// bounds the total exactly as before -- the code cannot outlive it even if
+/// the resolver never completes. Note that on a successful pin dial the DoH
+/// resolution is skipped entirely, so this path no longer warms bridge-probe's
+/// shared DNS cache either -- which is acceptable because that cache is private
+/// to bridge-probe (every reader treats a miss as a normal lookup, and a cold
 /// process starts with an empty cache anyway), and for a pinned host a later
 /// fetch short-circuits at the pin dial without needing DNS at all.
 #[cfg(test)]
@@ -180,18 +228,14 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<Vec<SocketAddr>, String>>,
 {
-    connect_candidates_with(host, pins, resolve, |stream| async move { Ok(stream) }).await
-}
-
-/// One bounded connect attempt. On success returns the stream; on failure an
-/// error string naming the address and the reason (refused/unreachable, or
-/// the [`CONNECT_ATTEMPT_TIMEOUT`] expiring).
-async fn dial_one(addr: SocketAddr) -> Result<TcpStream, String> {
-    match tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(addr)).await {
-        Ok(Ok(stream)) => Ok(stream),
-        Ok(Err(e)) => Err(format!("{addr}: {e}")),
-        Err(_) => Err(format!("{addr}: connect timed out")),
-    }
+    connect_candidates_with(
+        host,
+        pins,
+        TcpStream::connect,
+        resolve,
+        |stream| async move { Ok(stream) },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -244,6 +288,7 @@ mod tests {
         let stream = connect_candidates_with(
             "example.invalid",
             vec![first_addr, second_addr],
+            TcpStream::connect,
             None::<fn() -> std::future::Pending<Result<Vec<SocketAddr>, String>>>,
             move |stream| {
                 let attempt = attempts_for_accept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -263,6 +308,97 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap().port(), second_addr.port());
         listener.await.unwrap();
         let _ = first_addr;
+    }
+
+    /// Stand-in for a connected socket: holds one half of a duplex pipe so
+    /// the accept step has a real `AsyncRead + AsyncWrite` stream to ignore.
+    struct FakeStream {
+        _peer: tokio::io::DuplexStream,
+    }
+
+    /// An address that accepts TCP and then stalls the protocol handshake
+    /// must not consume the whole fetch: the per-address attempt times out
+    /// on virtual time and the next candidate is tried.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_handshake_on_first_address_times_out_and_tries_next() {
+        let first = SocketAddr::from(([192, 0, 2, 1], 443));
+        let second = SocketAddr::from(([192, 0, 2, 2], 443));
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_for_accept = attempts.clone();
+        let started = tokio::time::Instant::now();
+
+        // Without the per-address deadline the first handshake never ends.
+        let connecting = connect_candidates_with(
+            "example.invalid",
+            vec![first, second],
+            move |addr| async move {
+                let (_client, server_half) = tokio::io::duplex(64);
+                if addr == first {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Ok::<_, std::io::Error>(FakeStream { _peer: server_half })
+            },
+            None::<fn() -> std::future::Pending<Result<Vec<SocketAddr>, String>>>,
+            move |_stream| {
+                let attempt = attempts_for_accept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if attempt == 0 {
+                        // Connected, handshake never completes until the
+                        // shared per-address deadline fires at t = 5s.
+                        std::future::pending::<()>().await;
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    Ok::<_, FetchError>(second)
+                }
+            },
+        );
+        let result = tokio::time::timeout(Duration::from_secs(60), connecting)
+            .await
+            .expect("the stalled handshake is bounded")
+            .expect("the second candidate must be tried and accepted");
+
+        assert_eq!(result, second);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // 2s dial + 3s remaining handshake = 5s timeout on the first;
+        // 1s dial + 1s handshake = 2s on the second.
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+    }
+
+    /// A dial that never completes is cut off at the per-address deadline
+    /// without invoking `accept` for that address at all.
+    #[tokio::test(start_paused = true)]
+    async fn tcp_connect_timeout_skips_handshake_and_tries_next() {
+        let first = SocketAddr::from(([192, 0, 2, 1], 443));
+        let second = SocketAddr::from(([192, 0, 2, 2], 443));
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_for_accept = attempts.clone();
+        let started = tokio::time::Instant::now();
+
+        let result = connect_candidates_with(
+            "example.invalid",
+            vec![first, second],
+            move |addr| async move {
+                if addr == first {
+                    // Exceeds CONNECT_ATTEMPT_TIMEOUT; must be cut off.
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                }
+                let (_client, server_half) = tokio::io::duplex(64);
+                Ok::<_, std::io::Error>(FakeStream { _peer: server_half })
+            },
+            None::<fn() -> std::future::Pending<Result<Vec<SocketAddr>, String>>>,
+            move |_stream| {
+                attempts_for_accept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { Ok::<_, FetchError>(second) }
+            },
+        )
+        .await
+        .expect("the second candidate must be tried and accepted");
+
+        assert_eq!(result, second);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), CONNECT_ATTEMPT_TIMEOUT);
     }
 
     #[tokio::test]

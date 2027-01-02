@@ -874,3 +874,37 @@ fn publish_with_unchanged_registry_keeps_warm_cache() {
     assert_eq!(s.cache_len(), 0);
     assert!(!s.verify("alice", "pw"));
 }
+
+#[test]
+fn peer_policy_denial_burns_the_dummy_verify_and_keeps_init_unclaimed() {
+    reset_dummy_verify_calls();
+    let mut known = mk_user("alice", "secret", true);
+    known.allowed_clients = Some("192.0.2.1".parse().expect("valid ACL"));
+    let mut init = init_user("carol");
+    init.allowed_clients = Some("192.0.2.1".parse().expect("valid ACL"));
+    let auth = state(vec![known, init]);
+    let denied = "192.0.2.2".parse().unwrap();
+    assert!(matches!(
+        auth.verify_proof_from("alice", "secret", Some(denied)),
+        Err(PeerPolicyDenied)
+    ));
+    assert!(matches!(
+        auth.verify_proof_from("carol", "candidate-password", Some(denied)),
+        Err(PeerPolicyDenied)
+    ));
+    assert_eq!(
+        dummy_verify_calls(),
+        2,
+        "an account client-ACL refusal must burn the same dummy verify as an unknown name"
+    );
+    assert_eq!(
+        auth.users.read().unwrap().find("carol").unwrap().hash,
+        INIT_SENTINEL,
+        "a refused address must not claim an init account"
+    );
+    assert_eq!(
+        auth.cache_len(),
+        0,
+        "a refused login must never populate the success cache"
+    );
+}

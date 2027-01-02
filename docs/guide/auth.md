@@ -280,9 +280,14 @@ users: [
 ]
 ```
 
-Only one password verification per peer IP runs at a time; after a failed attempt that
-peer is refused for one second. Security warnings use fixed reason categories, name the
-peer IP, and are globally rate-limited. A successful TOFU claim records the claiming peer IP.
+Password verifications per source are serialized in a bounded async queue within the
+handshake deadline instead of refusing concurrent logins. The per-source key is the
+canonical IPv4 address (grouping IPv4-mapped IPv6 with IPv4) or the `/64` prefix for IPv6;
+account allow-lists still match the full client address. After a failed attempt
+—including wrong passwords on cached accounts and unknown-name probes—subsequent
+attempts from that source wait out a one-second cooldown before running. Security
+warnings use fixed reason categories, name the peer IP, and are globally rate-limited.
+A successful TOFU claim records the claiming peer IP.
 
 В примере `hash: init` включает TOFU: первый разрешённый вход задаёт пароль
 учётки. Для уже настроенного пользователя сохраните действующий хеш.

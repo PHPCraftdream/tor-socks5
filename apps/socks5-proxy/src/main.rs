@@ -387,7 +387,7 @@ fn print_start_report(report: &lifecycle::StartReport) {
                 report
                     .log_path
                     .as_deref()
-                    .map(|p| p.display().to_string())
+                    .map(lifecycle::describe_logs)
                     .unwrap_or_else(|| "-".into())
             );
         }

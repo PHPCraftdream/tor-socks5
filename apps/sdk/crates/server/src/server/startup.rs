@@ -83,33 +83,11 @@ pub(crate) struct AuthStateVerifier {
 }
 
 impl AuthStateVerifier {
-    /// Run one guarded verification; `clock` is injected so the begin and
-    /// finish instants are sampled separately and cooldown windows are
-    /// testable deterministically. Cooldown is armed at finish — after the
-    /// expensive credential work — never at begin.
-    fn verify_proof_with(
-        &self,
-        username: &str,
-        password: &str,
-        clock: impl Fn() -> std::time::Instant,
-    ) -> Option<auth::CredentialProof> {
-        use crate::server::auth_controls::{BeginError, WarningReason};
-
-        let permit = match self.security.begin(self.peer, clock()) {
-            Ok(permit) => permit,
-            Err(BeginError::Busy) => {
-                self.security.warn(self.peer, WarningReason::InFlight);
-                return None;
-            }
-            Err(BeginError::CoolingDown) => {
-                self.security.warn(self.peer, WarningReason::Cooldown);
-                return None;
-            }
-            Err(BeginError::Full) => {
-                self.security.warn(self.peer, WarningReason::Capacity);
-                return None;
-            }
-        };
+    /// Verify credentials for this peer, emitting the matching rate-limited
+    /// security warning on refusal. The caller must already hold the
+    /// per-source reservation (admission or `verify_proof_with`).
+    fn verify_credentials(&self, username: &str, password: &str) -> Option<auth::CredentialProof> {
+        use crate::server::auth_controls::WarningReason;
 
         let result = self
             .state
@@ -127,9 +105,43 @@ impl AuthStateVerifier {
                     .warn(self.peer, WarningReason::AccountClientAcl);
             }
         }
+        result.ok().flatten()
+    }
 
-        let proof = result.ok().flatten();
-        permit.finish(proof.is_some(), clock());
+    /// Run one guarded verification; `clock` is injected so the begin and
+    /// finish instants are sampled separately and cooldown windows are
+    /// testable deterministically. Cooldown is armed at finish — after the
+    /// expensive credential work — never at begin.
+    #[cfg(test)]
+    fn verify_proof_with(
+        &self,
+        username: &str,
+        password: &str,
+        clock: impl Fn() -> std::time::Instant,
+    ) -> Option<auth::CredentialProof> {
+        use crate::server::auth_controls::{BeginError, BeginOutcome, WarningReason};
+
+        let permit = match self.security.begin(self.peer, clock().into()) {
+            Ok(BeginOutcome::Ready(permit)) => permit,
+            // Synchronous callers cannot await a queued turn; async handshakes
+            // use `ProofVerifier::admit` instead.
+            Ok(BeginOutcome::Wait(_ticket)) => return None,
+            Err(BeginError::Busy) => {
+                self.security.warn(self.peer, WarningReason::InFlight);
+                return None;
+            }
+            Err(BeginError::CoolingDown) => {
+                self.security.warn(self.peer, WarningReason::Cooldown);
+                return None;
+            }
+            Err(BeginError::Full) => {
+                self.security.warn(self.peer, WarningReason::Capacity);
+                return None;
+            }
+        };
+
+        let proof = self.verify_credentials(username, password);
+        permit.finish(proof.is_some(), clock().into());
         proof
     }
 }
@@ -138,11 +150,22 @@ impl socks5_proto::ProofVerifier for AuthStateVerifier {
     type Proof = auth::CredentialProof;
 
     fn verify_proof(&self, username: &str, password: &str) -> Option<Self::Proof> {
-        self.verify_proof_with(username, password, std::time::Instant::now)
+        // `admit` already reserved the source and holds the permit; `finish`
+        // runs right after this returns, so no second reservation here.
+        self.verify_credentials(username, password)
     }
 
     fn username<'a>(&self, proof: &'a Self::Proof) -> &'a str {
         proof.username()
+    }
+
+    fn admit<'a>(&'a self, _username: &'a str) -> socks5_proto::AdmitFuture<'a> {
+        Box::pin(async move {
+            self.security
+                .acquire(self.peer)
+                .await
+                .map(|permit| Box::new(permit) as Box<dyn socks5_proto::ProofPermit>)
+        })
     }
 }
 

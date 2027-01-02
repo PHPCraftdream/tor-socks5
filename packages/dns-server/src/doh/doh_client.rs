@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arti_wrapper::TorTunnel;
+use arti_wrapper::{DataStream, StreamRoute, TorTunnel};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use time::OffsetDateTime;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -19,6 +19,8 @@ use crate::{DohProvider, ResolvedAnswer};
 
 /// Per-provider budget, including any stale-stream reconnect.
 pub const DOH_PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
+/// Per-provider budget for non-last attempts in an ordered pool traversal.
+pub(crate) const DOH_PROVIDER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Absolute budget for the ordered provider traversal.
 pub const DOH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_DNS_RESPONSE_BYTES: usize = 64 * 1024;
@@ -28,6 +30,7 @@ const READ_BUF_SIZE: usize = 8192;
 const DOH_PORT: u16 = 443;
 const IDLE_LIMIT: Duration = Duration::from_secs(5);
 const CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
+const PROVIDER_COOLDOWN: Duration = Duration::from_secs(60);
 
 type BoxedIo = Pin<Box<dyn AsyncStream>>;
 trait AsyncStream: AsyncRead + AsyncWrite + Send {}
@@ -36,6 +39,7 @@ impl<T: AsyncRead + AsyncWrite + Send> AsyncStream for T {}
 #[derive(Default)]
 pub(crate) struct ConnectionPool {
     idle: Idle<tokio_rustls::client::TlsStream<BoxedIo>, TorTunnel>,
+    health: ProviderHealth,
 }
 
 impl ConnectionPool {
@@ -44,15 +48,57 @@ impl ConnectionPool {
     }
 }
 
+struct ProviderFailure {
+    provider: DohProvider,
+    retry_at: Instant,
+}
+
+#[derive(Default)]
+struct ProviderHealth {
+    failures: Mutex<Vec<ProviderFailure>>,
+}
+
+impl ProviderHealth {
+    async fn order(&self, providers: &[DohProvider]) -> Vec<usize> {
+        let now = Instant::now();
+        let mut failures = self.failures.lock().await;
+        failures.retain(|f| f.retry_at > now);
+        let mut indices: Vec<usize> = (0..providers.len()).collect();
+        indices.sort_by_key(|&i| {
+            let provider = &providers[i];
+            failures.iter().any(|f| f.provider == *provider)
+        });
+        indices
+    }
+
+    async fn record_failure(&self, provider: &DohProvider, now: Instant) {
+        let retry_at = now + PROVIDER_COOLDOWN;
+        let mut failures = self.failures.lock().await;
+        if let Some(entry) = failures.iter_mut().find(|f| f.provider == *provider) {
+            entry.retry_at = retry_at;
+        } else {
+            failures.push(ProviderFailure {
+                provider: provider.clone(),
+                retry_at,
+            });
+        }
+    }
+
+    async fn record_success(&self, provider: &DohProvider) {
+        let mut failures = self.failures.lock().await;
+        failures.retain(|f| f.provider != *provider);
+    }
+}
+
 struct Idle<S, T> {
-    slot: Mutex<Option<PooledConnection<S, T>>>,
+    slots: Mutex<Vec<PooledConnection<S, T>>>,
     inserted: tokio::sync::Notify,
 }
 
 impl<S, T> Default for Idle<S, T> {
     fn default() -> Self {
         Self {
-            slot: Mutex::new(None),
+            slots: Mutex::new(Vec::new()),
             inserted: tokio::sync::Notify::new(),
         }
     }
@@ -60,19 +106,25 @@ impl<S, T> Default for Idle<S, T> {
 
 impl<S, T> Idle<S, T> {
     // Single waiter: notify_one retains a permit across the gap between
-    // inspecting the slot and polling notified(). Recheck after every wake.
+    // inspecting the slots and polling notified(). Recheck after every wake.
     async fn expire(&self) {
         loop {
             let deadline = {
-                let mut slot = self.slot.lock().await;
-                let deadline = slot.as_ref().map(PooledConnection::deadline);
-                if deadline.is_some_and(|end| end <= Instant::now()) {
-                    let expired = slot.take();
-                    drop(slot);
-                    drop(expired);
-                    continue;
+                let mut slots = self.slots.lock().await;
+                let now = Instant::now();
+                let mut expired = Vec::new();
+                let mut index = 0;
+                while index < slots.len() {
+                    if slots[index].deadline() <= now {
+                        expired.push(slots.swap_remove(index));
+                    } else {
+                        index += 1;
+                    }
                 }
-                deadline
+                let earliest = slots.iter().map(PooledConnection::deadline).min();
+                drop(slots);
+                drop(expired);
+                earliest
             };
             if let Some(end) = deadline {
                 tokio::select! {
@@ -83,6 +135,35 @@ impl<S, T> Idle<S, T> {
                 self.inserted.notified().await;
             }
         }
+    }
+
+    async fn take(
+        &self,
+        provider: &DohProvider,
+        tunnel: &T,
+        same_tunnel: impl FnOnce(&T, &T) -> bool,
+    ) -> Option<PooledConnection<S, T>> {
+        let mut slots = self.slots.lock().await;
+        let pos = slots.iter().position(|c| c.provider == *provider)?;
+        let conn = slots.swap_remove(pos);
+        drop(slots);
+        if same_tunnel(tunnel, &conn.tunnel) && Instant::now() < conn.deadline() {
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
+    async fn put(&self, conn: PooledConnection<S, T>) {
+        {
+            let mut slots = self.slots.lock().await;
+            if let Some(pos) = slots.iter().position(|c| c.provider == conn.provider) {
+                slots[pos] = conn;
+            } else {
+                slots.push(conn);
+            }
+        }
+        self.inserted.notify_one();
     }
 }
 
@@ -150,14 +231,16 @@ pub(crate) async fn resolve_pooled(
     providers: &[DohProvider],
     pool: &ConnectionPool,
 ) -> Result<ResolvedAnswer, DnsServerError> {
-    ordered_pool(providers.len(), |i| {
-        resolve_with_provider_pooled(question, tor, &providers[i], pool)
+    build_query(question).map_err(DnsServerError::Wire)?;
+    ordered_pool(providers, &pool.health, |index| {
+        resolve_with_provider_pooled(question, tor, &providers[index], pool)
     })
     .await
 }
 
 async fn ordered_pool<F, Fut>(
-    count: usize,
+    providers: &[DohProvider],
+    health: &ProviderHealth,
     mut attempt: F,
 ) -> Result<ResolvedAnswer, DnsServerError>
 where
@@ -165,13 +248,37 @@ where
     Fut: Future<Output = Result<ResolvedAnswer, DnsServerError>>,
 {
     let deadline = Instant::now() + DOH_TOTAL_TIMEOUT;
-    for index in 0..count {
-        let end = (Instant::now() + DOH_PROVIDER_TIMEOUT).min(deadline);
+    let order = health.order(providers).await;
+    for (position, &index) in order.iter().enumerate() {
+        let budget = if position == order.len().saturating_sub(1) {
+            DOH_PROVIDER_TIMEOUT
+        } else {
+            DOH_PROVIDER_ATTEMPT_TIMEOUT
+        };
+        let end = (Instant::now() + budget).min(deadline);
         match tokio::time::timeout_at(end, attempt(index)).await {
-            Ok(Ok(answer)) if !temporary_response(&answer.message) => return Ok(answer),
-            Ok(Ok(_)) => debug!(index, "temporary DNS failure; trying next provider"),
-            Ok(Err(error)) => debug!(index, %error, "provider failed; trying next"),
-            Err(_) => debug!(index, "provider deadline expired"),
+            Ok(Ok(answer)) if !temporary_response(&answer.message) => {
+                health.record_success(&providers[index]).await;
+                return Ok(answer);
+            }
+            Ok(Ok(_)) => {
+                debug!(index, "temporary DNS failure; trying next provider");
+                health
+                    .record_failure(&providers[index], Instant::now())
+                    .await;
+            }
+            Ok(Err(error)) => {
+                debug!(index, %error, "provider failed; trying next");
+                health
+                    .record_failure(&providers[index], Instant::now())
+                    .await;
+            }
+            Err(_) => {
+                debug!(index, "provider deadline expired");
+                health
+                    .record_failure(&providers[index], Instant::now())
+                    .await;
+            }
         }
         if Instant::now() >= deadline {
             return Err(DnsServerError::Timeout(DOH_TOTAL_TIMEOUT));
@@ -224,11 +331,7 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<S, DnsServerError>>,
 {
-    let cached = idle.slot.lock().await.take();
-    let now = Instant::now();
-    let cached = cached.filter(|c| {
-        c.provider == *provider && same_tunnel(tunnel, &c.tunnel) && now < c.deadline()
-    });
+    let cached = idle.take(provider, tunnel, same_tunnel).await;
     let mut result = None;
     if let Some(mut conn) = cached {
         match exchange_on(&mut conn.io, provider, query).await {
@@ -260,8 +363,7 @@ where
     let answer = parse_response(query, &reply.body)?;
     if reply.reusable && conn.created_at.elapsed() < CONNECTION_LIFETIME {
         conn.idle_since = Instant::now();
-        idle.slot.lock().await.get_or_insert(conn);
-        idle.inserted.notify_one();
+        idle.put(conn).await;
     }
     Ok(answer)
 }
@@ -283,14 +385,40 @@ pub(crate) fn build_query(question: &Query) -> Result<DnsQuery, String> {
     })
 }
 
-async fn connect_through_tor(
-    tor: &TorTunnel,
+/// Dialing seam for DoH streams; production uses `StreamRoute::Client` so
+/// `tor.exit_country` applies strictly to DNS queries as well.
+trait DohDialer {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        route: StreamRoute,
+    ) -> Pin<Box<dyn Future<Output = Result<DataStream, DnsServerError>> + Send + 'a>>;
+}
+
+impl DohDialer for TorTunnel {
+    fn dial<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        route: StreamRoute,
+    ) -> Pin<Box<dyn Future<Output = Result<DataStream, DnsServerError>> + Send + 'a>> {
+        let host = host.to_owned();
+        Box::pin(async move {
+            self.connect_with_route(&host, port, route)
+                .await
+                .map_err(|error| DnsServerError::TorConnect(error.to_string()))
+        })
+    }
+}
+
+async fn connect_through_tor<D: DohDialer>(
+    tor: &D,
     provider: &DohProvider,
 ) -> Result<tokio_rustls::client::TlsStream<BoxedIo>, DnsServerError> {
     let stream = tor
-        .connect(&provider.ip.to_string(), DOH_PORT)
-        .await
-        .map_err(|e| DnsServerError::TorConnect(e.to_string()))?;
+        .dial(&provider.ip.to_string(), DOH_PORT, StreamRoute::Client)
+        .await?;
     let raw: BoxedIo = Box::pin(stream.compat());
     let name = rustls::pki_types::ServerName::try_from(provider.hostname.clone()).map_err(|e| {
         DnsServerError::Tls(format!("invalid SNI hostname {:?}: {e}", provider.hostname))

@@ -343,34 +343,6 @@ pub(super) async fn barren_sources_async(
     }
 }
 
-/// Read the circuit-verification queue on Tokio's blocking pool and join the job.
-pub(super) async fn needing_circuit_verification_async(
-    bridge_health: &BridgeHealthContext,
-) -> Vec<BridgeLine> {
-    let path = bridge_store_path(bridge_health.config_path.as_deref());
-    let job = tokio::task::spawn_blocking(move || {
-        BridgeStore::load(path).map(|store| {
-            store.needing_circuit_verification(
-                OffsetDateTime::now_utc(),
-                CIRCUIT_VERIFY_MAX_AGE,
-                CIRCUIT_VERIFY_BATCH,
-                |_| true,
-            )
-        })
-    });
-    match job.await {
-        Ok(Ok(due)) => due,
-        Ok(Err(error)) => {
-            warn!(error = %error, "circuit-verify: failed to load bridge store");
-            Vec::new()
-        }
-        Err(error) => {
-            warn!(error = %error, "circuit-verify: bridge-store load task failed");
-            Vec::new()
-        }
-    }
-}
-
 /// Credit each source with the bridges it supplied, so a collector can later be
 /// judged by what it yields rather than by whether its fetch returned 200.
 pub(super) fn persist_bridge_sources(
@@ -751,7 +723,9 @@ where
 
     // Handshake, then admission: the account's ACL and route come from one
     // admitted snapshot that is held until the connection is established.
-    let proto_auth = auth.clone().map(|state| Arc::new(AuthStateVerifier(state)));
+    let proto_auth = auth
+        .clone()
+        .map(|state| Arc::new(AuthStateVerifier::new(state, peer)));
     let deadline = tokio::time::Instant::now() + HANDSHAKE_DEADLINE;
     let (mut req, proof) = socks5_proto::accept_verified(&mut client, deadline, proto_auth)
         .await
@@ -823,10 +797,14 @@ where
         .await
         .context("failed to send tunnel reply")?;
     let pipeline = req.take_pipeline();
-    upstream
-        .write_all(&pipeline)
-        .await
-        .context("pipeline relay failed")?;
+    if !pipeline.is_empty() {
+        upstream
+            .write_all(&pipeline)
+            .await
+            .context("pipeline relay failed")?;
+        // Tokio's copy starts with need_flush=false, unaware of these bytes.
+        upstream.flush().await.context("pipeline flush failed")?;
+    }
     super::relay::relay(&mut client, &mut upstream)
         .await
         .context("data relay failed")?;

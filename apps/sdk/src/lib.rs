@@ -247,6 +247,9 @@ pub mod runtime {
     /// together with its non-blocking writer's guard, without installing a
     /// global subscriber).
     pub use ::tor_socks5_runtime::host::logging::log_layer;
+    /// Keeps a detached instance's own stdout/stderr log bounded: truncates
+    /// the file named by `TOR_SOCKS5_SPAWN_LOG` when it grows past its cap.
+    pub use ::tor_socks5_runtime::host::logging::spawn_log_trimmer_from_env;
 }
 
 /// Pluggable-transport dispatch for an embedding host: when arti spawns

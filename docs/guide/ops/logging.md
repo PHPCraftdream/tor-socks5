@@ -96,6 +96,9 @@ Limitations to be aware of:
   where it stopped instead of re-shifting already-moved archives.
 - Only paths of the exact form `<log.file>.1` … `<log.file>.6` are ever renamed or overwritten;
   nothing is deleted and nothing outside that reserved namespace is touched.
+- If the active log file is deleted while the process is running, the next rotation recreates it
+  with `create_new` (preserving the sampled Unix mode) and logging continues; a symlink or other
+  non-regular file at that path is still refused.
 
 ## Security of the log directory
 
@@ -133,3 +136,42 @@ writer — the single-writer rule therefore applies to it too: point `bridges fe
 `log.file` only when the proxy is not also writing that file, or give the command its own path.
 If the file sink cannot be opened there either, it falls back to stderr exactly as the proxy does
 (with a message on the original stderr).
+
+## Detached start / restart logging
+
+A detached `start` / `restart` child cannot write to the caller's console, so its output is
+captured in the `logs/` directory inside the per-config owner-private lifecycle state directory:
+
+- Unix: `$XDG_DATA_HOME/tor-socks5/lifecycle/lc-<hash>/logs/` (or
+  `$HOME/.local/share/tor-socks5/lifecycle/lc-<hash>/logs/` when `XDG_DATA_HOME` is unset)
+- Windows: `%LOCALAPPDATA%\tor-socks5\lifecycle\lc-<hash>\logs\`
+
+### Per-launch stdout/stderr log
+
+`start` and `restart` redirect the detached child's stdout and stderr directly (in append mode) to
+a per-launch file, `start-<unix-millis>.log` or `restart-<unix-millis>.log`, and pass its path in
+the `TOR_SOCKS5_SPAWN_LOG` environment variable. The detached instance checks that file at startup
+and every 60 seconds, truncating it to zero in place whenever it exceeds 10 MiB. Truncation is only
+performed on a regular file and never through a symlink; after truncation, subsequent writes land
+at offset 0.
+
+### Background tracing log
+
+The sole rotating owner of `logs/background.log` is the detached instance's tracing layer when
+`log.output` is `stderr` (the default), `stdout`, or `file` with an empty `log.file`. It writes to
+that path via `TOR_SOCKS5_BACKGROUND_LOG`, using the same size-based rotation as the file sink (10
+MiB soft threshold, archives `.1`–`.6`, at most 7 files / ~70 MiB). An explicit non-empty
+`log.output: file` path keeps precedence over this background target and is used unchanged.
+
+### Retention
+
+Each launch keeps the current launch's file plus at most 4 other newest `start-*` / `restart-*`
+files (at most 5 total, even if the system clock steps backwards). Unrelated files in `logs/` are
+never touched.
+
+### Early-exit diagnostics
+
+`start` prints the per-launch log path and, when the instance writes one, the path of
+`logs/background.log`. On early exit it quotes the per-launch file, falling back
+to the bytes written to `logs/background.log` since before this launch (or from the start of the
+file if `background.log` rotated or became shorter). On readiness timeout it reports both paths.

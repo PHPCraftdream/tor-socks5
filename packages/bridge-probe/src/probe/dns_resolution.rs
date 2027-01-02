@@ -8,7 +8,7 @@ use crate::dns::{
     cached_doh_answer_observed, disk_fallback_answer, doh_order, doh_pool, doh_slots,
     note_doh_result, remember_doh_answer_if_generation_observed,
     remember_doh_failure_if_generation, stale_fallback_answer_observed, DNS_NETWORK_GENERATION,
-    DOH_FANOUT, DOH_MAX_WAVES, DOH_PROVIDER_TIMEOUT,
+    DOH_FANOUT, DOH_LOOKUP_TIMEOUT, DOH_MAX_WAVES, DOH_PROVIDER_TIMEOUT,
 };
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -385,8 +385,9 @@ async fn coalesced_doh_lookup_observed(query: &str) -> ObservedDohWaveResult {
             fresh
         }
     };
-    let result = cell
-        .get_or_init(|| async {
+    let result = timeout(
+        DOH_LOOKUP_TIMEOUT,
+        cell.get_or_init(|| async {
             match doh_wave_search(query).await {
                 Some((ips, ttl)) => {
                     // TS7-06: publish only into the generation this lookup
@@ -401,10 +402,15 @@ async fn coalesced_doh_lookup_observed(query: &str) -> ObservedDohWaveResult {
                 }
                 None => Err("all DoH providers failed".to_owned()),
             }
-        })
-        .await
-        .clone();
-    remove_finished_inflight_entry(registry, query, gen, &cell);
+        }),
+    )
+    .await
+    .cloned()
+    .unwrap_or_else(|_| Err("all DoH providers failed".to_owned()));
+    // A caller that ran out of time leaves the cell to those still waiting on it.
+    if cell.get().is_some() {
+        remove_finished_inflight_entry(registry, query, gen, &cell);
+    }
     result
 }
 

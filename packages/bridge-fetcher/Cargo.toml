@@ -41,7 +41,7 @@ tracing.workspace = true
 base64.workspace = true
 criterion.workspace = true
 proptest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "io-util", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "io-util", "time", "test-util"] }
 
 [[bench]]
 name = "fetcher_bench"

@@ -9,9 +9,11 @@
 //! into the slice handed to
 //! [`doh_client::resolve_with_pool`](crate::doh_client::resolve_with_pool).
 //!
-//! Selection policy is deliberately boring: the pool is tried in **fixed
-//! order**, and per-provider fallback (move on to the next entry on error or
-//! timeout) lives entirely inside
+//! Selection policy is deliberately boring: healthy providers are tried in
+//! **fixed order**, and a provider that fails is temporarily placed after
+//! healthy ones for a cooldown before returning to its original priority.
+//! Per-provider fallback (move on to the next entry on error or timeout)
+//! lives entirely inside
 //! [`doh_client::resolve_with_pool`](crate::doh_client::resolve_with_pool).
 //! There is no scoring, latency measurement, or racing here. This is a
 //! low-QPS local resolver: one query at a time can afford to walk the list,

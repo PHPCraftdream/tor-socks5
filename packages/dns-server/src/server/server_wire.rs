@@ -9,7 +9,7 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 pub(super) fn hostname_of(question: &Query) -> String {
-    let mut host = question.name().to_string();
+    let mut host = question.name().to_ascii();
     host.make_ascii_lowercase();
     if host.ends_with('.') {
         host.truncate(host.len() - 1);

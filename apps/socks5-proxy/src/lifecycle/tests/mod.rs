@@ -1,5 +1,7 @@
 //! Unit tests for lifecycle paths, records, ownership, IPC and transitions.
 
+#[path = "accept.rs"]
+mod accept;
 #[path = "readiness.rs"]
 mod readiness;
 #[path = "transitions.rs"]
