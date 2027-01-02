@@ -469,8 +469,9 @@ services: [
   per service, with 16 concurrent circuit handlers per service and at most
   16 streams per circuit**; each connect to the local target has a **10 s timeout**, and
   a refused or timed-out target closes that stream only. A stream with no
-  activity in either direction for 300 s, including while writing, is closed
-  on both sides. Active transfers are not limited, and a half-close still
-  reaches the other side; keep-alives should arrive more often than every 300 s.
+  activity in either direction for 300 s, including while writing or flushing,
+  is closed on both sides. Active transfers are not limited, and a half-close
+  still reaches the other side; keep-alives should arrive more often than
+  every 300 s.
 - **Idle circuits:** a circuit with no active streams expires after 300 s.
   This is separate from the per-stream inactivity timeout above.

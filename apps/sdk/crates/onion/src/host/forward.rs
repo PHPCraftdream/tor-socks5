@@ -9,16 +9,27 @@
 //! with no traffic in either direction is torn down after
 //! [`FORWARD_IDLE_TIMEOUT`] (a hostile or wedged client must not hold a
 //! permit and two sockets forever), while active transfers run unbounded and
-//! half-close (FIN) still propagates. The clock advances after every read
-//! and every write — partial write progress included — because a peer that
-//! stopped reading wedges the write half; the pair timer is what ends it.
+//! half-close (FIN) still propagates. The clock advances after every read,
+//! every write — partial write progress included — and every completed
+//! flush, because a peer that stopped reading wedges the write half; the
+//! pair timer is what ends it, and it also covers a waiting flush.
+//!
+//! Each direction writes and flushes the way `copy_bidirectional` does:
+//! more input that is immediately available is read and written first, and
+//! the writer is flushed only when the reader pauses. A writer that buffers
+//! (Arti's `DataStream` holds a partly filled cell) therefore delivers the
+//! tail promptly instead of keeping it until close or the idle timeout, and
+//! a continuous stream is not split into partial cells by a flush after
+//! every write.
 
 use std::io::ErrorKind;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// Idle time after which a forwarding pair with no traffic in either
 /// direction is torn down.
@@ -87,7 +98,8 @@ fn idle_timeout_error() -> std::io::Error {
 }
 
 /// Copy one direction with NO timer of its own; the pair-level deadline
-/// guards both halves. EOF propagates the half-close.
+/// guards both halves, including a flush that cannot finish. EOF propagates
+/// the half-close.
 async fn copy_half<R, W>(
     reader: &mut R,
     writer: &mut W,
@@ -99,46 +111,100 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; 8 * 1024];
-    loop {
-        let read = reader.read(&mut buf).await?;
-        if read == 0 {
-            // EOF in this direction: propagate the half-close.
-            return writer.shutdown().await;
+    let mut filled = 0usize;
+    let mut written = 0usize;
+    let mut need_flush = false;
+    let mut read_eof = false;
+    let mut reader = Pin::new(reader);
+    let mut writer = Pin::new(writer);
+    std::future::poll_fn(|cx| -> Poll<std::io::Result<()>> {
+        loop {
+            // Read while there is room. Input that is available immediately
+            // is written before any flush, so a continuous stream is not
+            // split into partial cells by a flush after every write.
+            if filled < buf.len() && !read_eof {
+                let mut read_buf = ReadBuf::new(&mut buf);
+                read_buf.set_filled(filled);
+                match reader.as_mut().poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let now_filled = read_buf.filled().len();
+                        if now_filled == filled {
+                            read_eof = true;
+                        } else {
+                            filled = now_filled;
+                            last.store(elapsed_millis(start), Ordering::Relaxed);
+                        }
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {
+                        // No input is ready. Once everything read has been
+                        // written, flush so a buffering writer (Arti's
+                        // DataStream keeps a partly filled cell) delivers the
+                        // tail; the flush wait is covered by the pair idle
+                        // timeout, and a completed flush counts as activity.
+                        if written == filled {
+                            if need_flush {
+                                match writer.as_mut().poll_flush(cx) {
+                                    Poll::Ready(Ok(())) => {
+                                        need_flush = false;
+                                        last.store(elapsed_millis(start), Ordering::Relaxed);
+                                    }
+                                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                                    Poll::Pending => return Poll::Pending,
+                                }
+                            }
+                            return Poll::Pending;
+                        }
+                    }
+                }
+            }
+            // Write what was read; partial writes count as activity.
+            while written < filled {
+                match writer.as_mut().poll_write(cx, &buf[written..filled]) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(Err(std::io::Error::new(
+                            ErrorKind::WriteZero,
+                            "onion service forwarding: write half returned zero bytes",
+                        )));
+                    }
+                    Poll::Ready(Ok(count)) => {
+                        written += count;
+                        need_flush = true;
+                        last.store(elapsed_millis(start), Ordering::Relaxed);
+                    }
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+            written = 0;
+            filled = 0;
+            if read_eof {
+                // Flush the tail, then let the caller shut the half down.
+                if need_flush {
+                    match writer.as_mut().poll_flush(cx) {
+                        Poll::Ready(Ok(())) => {
+                            need_flush = false;
+                            last.store(elapsed_millis(start), Ordering::Relaxed);
+                        }
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
         }
-        last.store(elapsed_millis(start), Ordering::Relaxed);
-        write_all_with_clock(writer, &buf[..read], last, start).await?;
-        last.store(elapsed_millis(start), Ordering::Relaxed);
-    }
-}
-
-/// Update the shared activity clock after every partial or complete write.
-async fn write_all_with_clock<W>(
-    writer: &mut W,
-    buf: &[u8],
-    last: &AtomicU64,
-    start: tokio::time::Instant,
-) -> std::io::Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    let mut sent = 0;
-    while sent < buf.len() {
-        let written = writer.write(&buf[sent..]).await?;
-        if written == 0 {
-            return Err(std::io::Error::new(
-                ErrorKind::WriteZero,
-                "onion service forwarding: write half returned zero bytes",
-            ));
-        }
-        sent += written;
-        last.store(elapsed_millis(start), Ordering::Relaxed);
-    }
-    Ok(())
+    })
+    .await?;
+    // EOF: propagate the half-close.
+    writer.as_mut().shutdown().await
 }
 
 fn elapsed_millis(start: tokio::time::Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
+
+#[cfg(test)]
+mod flush_tests;
 
 #[cfg(test)]
 mod tests {
