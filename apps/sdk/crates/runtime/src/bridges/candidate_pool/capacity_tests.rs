@@ -30,10 +30,14 @@ const WT_NEW: &str =
 fn empty(path: PathBuf) -> CandidatePool {
     CandidatePool {
         path,
-        bridges: Vec::new(),
-        keys: HashMap::new(),
+        entries: Vec::new(),
+        keys: HashSet::new(),
         cursor: [0; 2],
     }
+}
+
+fn bridges(pool: &CandidatePool) -> Vec<BridgeLine> {
+    pool.entries.iter().map(|e| e.bridge.clone()).collect()
 }
 
 #[test]
@@ -50,7 +54,11 @@ fn cap_applies_to_load_and_merge_and_bad_utf8_consumes_its_marker() {
     fs::write(&path, bytes).unwrap();
     let mut pool = CandidatePool::load(path).unwrap();
     assert_eq!(pool.len(), 5_000);
-    assert_eq!(pool.keys[&key_of(&b(B))], 0);
+    let key_b = key_of(&b(B));
+    assert!(pool
+        .entries
+        .iter()
+        .any(|entry| entry.key.as_ref() == &key_b && entry.deferrals == 0));
     assert_eq!(pool.merge([b(WT)], &HashSet::new()), 1);
     assert_eq!(pool.take(2), [b(WT), b(A)]);
     assert_eq!(pool.merge([b(WT), b(A), b(WT_NEW)], &HashSet::new()), 2);
@@ -66,43 +74,43 @@ fn full_failed_pool_advances_through_identical_refreshes_without_charging() {
     let candidate = |port: usize| b(&A.replace(":80", &format!(":{port}")));
     let exclude = HashSet::from([key_of(&b(B))]);
     assert_eq!(pool.merge((1..=5000).map(candidate), &exclude), 5000);
-    let attempted = pool.bridges[..12].to_vec();
+    let attempted = bridges(&pool)[..12].to_vec();
     pool.defer(&attempted, false);
-    let old = pool.bridges.clone();
+    let old = bridges(&pool);
     assert_eq!(pool.merge([], &exclude), 0);
     assert_eq!(pool.merge([b(B), b(A)], &exclude), 0);
-    assert_eq!(pool.bridges, old);
-    assert!(pool.keys.values().all(|&count| count == 0));
+    assert_eq!(bridges(&pool), old);
+    assert!(pool.entries.iter().all(|entry| entry.deferrals == 0));
 
     let fresh: Vec<_> = (5001..=5020).map(candidate).collect();
     assert_eq!(pool.merge(fresh.iter().cloned(), &exclude), 4);
-    assert_eq!(&pool.bridges[..4], &fresh[..4]);
-    assert_eq!(&pool.bridges[4..], &old[..4996]);
+    assert_eq!(&bridges(&pool)[..4], &fresh[..4]);
+    assert_eq!(&bridges(&pool)[4..], &old[..4996]);
     pool.defer(&fresh[..4], false);
     pool.save().unwrap();
     let mut loaded = CandidatePool::load(path).unwrap();
     assert_eq!(loaded.cursor, [4, 0]);
-    assert_eq!(loaded.bridges, pool.bridges);
+    assert_eq!(bridges(&loaded), bridges(&pool));
     assert_eq!(loaded.keys, pool.keys);
     for batch in fresh[4..].as_chunks::<4>().0 {
-        let before = loaded.bridges.clone();
+        let before = bridges(&loaded);
         assert_eq!(loaded.merge(fresh.iter().cloned(), &exclude), 4);
-        assert_eq!(&loaded.bridges[..4], batch);
-        assert_eq!(&loaded.bridges[4..], &before[..4996]);
+        assert_eq!(&bridges(&loaded)[..4], batch);
+        assert_eq!(&bridges(&loaded)[4..], &before[..4996]);
         loaded.defer(batch, false);
         assert_eq!(loaded.keys.len(), 5000);
     }
     assert_eq!(loaded.merge(fresh.iter().cloned(), &exclude), 4);
-    assert_eq!(&loaded.bridges[..4], &fresh[..4]);
-    let before = loaded.bridges.clone();
+    assert_eq!(&bridges(&loaded)[..4], &fresh[..4]);
+    let before = bridges(&loaded);
     assert_eq!(loaded.merge(fresh[..4].iter().cloned(), &exclude), 0);
     assert_eq!(loaded.merge([], &exclude), 0);
     assert_eq!(loaded.cursor, [4, 0]);
-    assert_eq!(loaded.bridges, before);
+    assert_eq!(bridges(&loaded), before);
     assert_eq!(loaded.merge([b(WT)], &exclude), 1);
     assert_eq!(loaded.len(), 5000);
     assert_eq!(loaded.keys.len(), 5000);
-    assert!(loaded.keys.values().all(|&count| count == 0));
+    assert!(loaded.entries.iter().all(|entry| entry.deferrals == 0));
     assert_eq!(loaded.take(1), [b(WT)]);
     let _ = fs::remove_dir_all(dir);
 }
@@ -121,7 +129,7 @@ fn full_pool_shares_slots_across_transports_in_either_source_order() {
         for i in (0..12).step_by(2) {
             let rows = first.iter().chain(second).cloned();
             assert_eq!(pool.merge(rows, &exclude), 4);
-            let batch = pool.bridges[..4].to_vec();
+            let batch = bridges(&pool)[..4].to_vec();
             assert_eq!(
                 batch,
                 [

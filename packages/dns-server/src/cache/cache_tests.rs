@@ -52,7 +52,13 @@ fn indexed_hits_and_expiry_follow_both_clocks() {
     assert_eq!(state.wall_expiry, wall);
     assert_indexes(&state);
     let end = start + Duration::from_secs(10);
-    assert_eq!(state.mono_expiry.get(&(end, ids[&q()])), Some(&q()));
+    assert_eq!(
+        state
+            .mono_expiry
+            .get(&(end, ids[&q()]))
+            .map(|key| key.0.as_ref()),
+        Some(&q())
+    );
     state.expire(epoch(), end);
     assert_eq!(state.len(), 1);
     assert!(state.entries.contains_key(&peer));
@@ -74,8 +80,14 @@ fn pressure_compares_remaining_lifetimes_not_absolute_clock_order() {
         .hit(&q(), epoch() + time::Duration::seconds(50), start)
         .unwrap();
     let later = epoch() + time::Duration::seconds(25);
-    assert_eq!(state.earliest(later, start), Some(&peer));
-    assert_eq!(state.earliest(epoch(), start), Some(&q()));
+    assert_eq!(
+        state.earliest(later, start).map(|key| key.0.as_ref()),
+        Some(&peer)
+    );
+    assert_eq!(
+        state.earliest(epoch(), start).map(|key| key.0.as_ref()),
+        Some(&q())
+    );
     let mut large = state.entries[&q()].clone();
     large.packet = vec![0; MAX_PACKET].into();
     large.ttl = Duration::from_secs(600);
@@ -520,6 +532,39 @@ fn parsed_edns_packet_is_admitted_without_header_count_equality_artifacts() {
     let hit = cache.get_at(&q(), epoch(), instant).unwrap();
     assert_eq!(hit.message, original);
     assert_eq!(record_ttls(&hit.message).collect::<Vec<_>>(), vec![60]);
+}
+
+#[test]
+fn query_key_is_one_shared_arc_across_all_four_indexes() {
+    let cache = DnsCache::new();
+    let instant = Instant::now();
+    cache.insert_at(&q(), &answer(&q(), 60), epoch(), instant);
+    {
+        let state = lock_entries(&cache.entries);
+        let entry_key = state.entries.keys().next().expect("entry key");
+        let id_key = state.ids.keys().next().expect("id key");
+        let id = state.ids[id_key];
+        let wall_key = state
+            .wall_expiry
+            .get(&(epoch() + time::Duration::seconds(60), id))
+            .expect("wall index key");
+        let mono_key = state
+            .mono_expiry
+            .get(&(instant + Duration::from_secs(60), id))
+            .expect("mono index key");
+        for other in [id_key, wall_key, mono_key] {
+            assert!(Arc::ptr_eq(&entry_key.0, &other.0));
+            assert_eq!(Arc::strong_count(&entry_key.0), 4);
+        }
+    }
+    let hit = cache
+        .get_at(&q(), epoch() + time::Duration::seconds(10), instant)
+        .expect("live hit");
+    assert_eq!(hit.ttl, Duration::from_secs(50));
+    assert!(cache
+        .get_at(&q(), epoch() + time::Duration::seconds(60), instant)
+        .is_none());
+    assert!(cache.is_empty());
 }
 
 #[test]

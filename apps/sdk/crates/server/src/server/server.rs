@@ -245,21 +245,28 @@ fn accept_loop_future(
     if force_exit {
         return Box::pin(async {});
     }
-    Box::pin(handlers.accept_loop_tracked(listener, egress, auth, permits, tracking, security))
+    Box::pin(handlers.accept_loop_tracked(
+        listener,
+        Arc::new(egress),
+        auth,
+        permits,
+        tracking,
+        security,
+    ))
 }
 
 /// cancel-safe: NO — partial protocol replies/prefix writes/relay are terminal;
 /// dropping this handler closes its owned client and egress, with no replay.
 async fn handle_client_with_security(
     client: TcpStream,
-    egress: Egress,
+    egress: Arc<Egress>,
     auth: Option<Arc<AuthState>>,
     conn_health: ConnHealthCounters,
     block_onion: bool,
     conn_id: u64,
     login_security: Arc<LoginSecurity>,
 ) -> Result<()> {
-    let pools = match &egress {
+    let pools = match egress.as_ref() {
         Egress::Tor(tor) => Some(Arc::clone(&tor.pools)),
         // Upstream egress has no Tor post pools; `RealTorConnector::new`
         // treats `None` as "no Tor pools".
@@ -291,7 +298,7 @@ async fn handle_client(
 ) -> Result<()> {
     handle_client_with_security(
         client,
-        egress,
+        Arc::new(egress),
         auth,
         conn_health,
         block_onion,
@@ -315,7 +322,7 @@ async fn handle_client_with_connector<C: TorConnector + Send>(
 ) -> Result<()> {
     handle_client_with_connector_and_security(
         client,
-        egress,
+        Arc::new(egress),
         auth,
         conn_health,
         block_onion,
@@ -367,7 +374,7 @@ async fn client_abandoned(client: &TcpStream, has_pipeline: bool) {
 #[allow(clippy::too_many_arguments)]
 async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
     mut client: TcpStream,
-    egress: Egress,
+    egress: Arc<Egress>,
     auth: Option<Arc<AuthState>>,
     conn_health: ConnHealthCounters,
     block_onion: bool,
@@ -452,7 +459,7 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
         req.reply(&mut client, Reply::Forbidden).await.ok();
         return Ok(());
     }
-    let (global_pre, global_post, dns, upstream) = match &egress {
+    let (global_pre, global_post, dns, upstream) = match egress.as_ref() {
         Egress::Tor(tor) => (
             tor.global_pre.as_deref(),
             tor.global_post.as_deref(),
@@ -472,7 +479,7 @@ async fn handle_client_with_connector_and_security<C: TorConnector + Send>(
         }
     };
 
-    match &egress {
+    match egress.as_ref() {
         Egress::Tor(tor) => {
             // Per-account Tor isolation: one circuit group per account,
             // anonymous clients share the unisolated circuit pool. The

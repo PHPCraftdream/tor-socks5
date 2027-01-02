@@ -310,6 +310,17 @@ impl ObservationSink {
         (failures, successes, unmatched)
     }
 
+    /// Whether no observations are queued right now. Lets the maintenance
+    /// drain skip cloning/saving the bridge store when there is nothing to
+    /// record while still validating the on-disk history file.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     /// Test/diagnostic helper: how many observations are queued without
     /// removing them.
     #[cfg(test)]

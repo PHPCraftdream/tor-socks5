@@ -20,7 +20,7 @@
 //! same fixed-order convention as the DoH provider pool.
 
 use crate::doh_client::{
-    build_query, parse_response, temporary_response, validate_response, DnsQuery,
+    build_query, finish_response, parse_response, temporary_response, validate_response, DnsQuery,
     MAX_DNS_RESPONSE_BYTES,
 };
 use crate::error::DnsServerError;
@@ -296,6 +296,63 @@ async fn probe_upstream(
     Ok((server, socket))
 }
 
+// Per-thread reusable receive buffer. Reusing an already-sized buffer avoids
+// allocating and zeroing 64 KiB on every plain DNS query.
+thread_local! {
+    static UDP_RECV_BUF: std::cell::RefCell<Option<Vec<u8>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard for the reusable UDP receive buffer. The buffer length always
+/// stays at `MAX_DNS_RESPONSE_BYTES`: an oversized datagram must surface as a
+/// receive error (not silent truncation), so the length is never shrunk.
+struct PooledRecvBuf {
+    buf: Option<Vec<u8>>,
+}
+
+impl PooledRecvBuf {
+    fn acquire() -> Self {
+        let buf = UDP_RECV_BUF
+            .with(|slot| slot.borrow_mut().take())
+            .map(|mut buf| {
+                if buf.len() != MAX_DNS_RESPONSE_BYTES {
+                    buf.resize(MAX_DNS_RESPONSE_BYTES, 0);
+                }
+                buf
+            })
+            .unwrap_or_else(|| vec![0; MAX_DNS_RESPONSE_BYTES]);
+        Self { buf: Some(buf) }
+    }
+}
+
+impl std::ops::Deref for PooledRecvBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.buf.as_deref().unwrap_or(&[])
+    }
+}
+
+impl std::ops::DerefMut for PooledRecvBuf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.buf.as_deref_mut().unwrap_or_default()
+    }
+}
+
+impl Drop for PooledRecvBuf {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let _ = UDP_RECV_BUF.try_with(move |slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    if slot.is_none() {
+                        *slot = Some(buf);
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// cancel-safe: yes — bind/connect/send/receive own only a disposable UDP
 /// socket; TCP retries own their stream and are terminal on cancellation.
 async fn resolve_with_server(
@@ -311,7 +368,7 @@ async fn resolve_with_server(
         .send(&query.bytes)
         .await
         .map_err(|e| DnsServerError::PlainDns(format!("send DNS query: {e}")))?;
-    let mut buf = vec![0; MAX_DNS_RESPONSE_BYTES];
+    let mut buf = PooledRecvBuf::acquire();
     let mut next_delay = UDP_RETRANSMIT_DELAYS.into_iter();
     let mut resend_at = next_delay
         .next()
@@ -344,7 +401,7 @@ async fn resolve_with_server(
             let body = tcp_exchange(server, &query).await?;
             return parse_response(&query, &body).map_err(plain_error);
         }
-        return parse_response(&query, &buf[..n]).map_err(plain_error);
+        return finish_response(&query, message).map_err(plain_error);
     }
 }
 

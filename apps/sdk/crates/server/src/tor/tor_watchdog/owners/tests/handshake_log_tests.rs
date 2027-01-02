@@ -94,14 +94,14 @@ async fn prelogin_handshake_failures_are_rate_limited_in_accept_loop() {
     let counters = ConnHealthCounters::default();
     let accept = tokio::spawn(handlers.clone().accept_loop_tracked(
         listener,
-        Egress::Tor(TorEgress {
+        Arc::new(Egress::Tor(TorEgress {
             handle,
             global_pre: None,
             global_post: None,
             dns_enabled: false,
             registry: None,
             pools: Arc::new(arti_wrapper::PostPools::new()),
-        }),
+        })),
         None,
         permits,
         ConnectionTracking {

@@ -282,14 +282,14 @@ async fn tracked_handler_shutdown_joins_pending_owner_constructor() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let mut accept = AbortOnDrop(tokio::spawn(handlers.clone().accept_loop_tracked(
-            listener, Egress::Tor(super::super::TorEgress {
+            listener, Arc::new(Egress::Tor(super::super::TorEgress {
                 handle,
                 global_pre: None,
                 global_post: None,
                 dns_enabled: false,
                 registry: Some(registry.clone()),
                 pools: Arc::new(arti_wrapper::PostPools::new()),
-            }),
+            })),
             Some(auth), permits.clone(), super::super::handlers::ConnectionTracking {
                 conn_health: ConnHealthCounters::default(),
                 next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),

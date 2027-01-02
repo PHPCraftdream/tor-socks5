@@ -7,7 +7,10 @@ use std::time::Duration;
 const SLOTS: usize = 16;
 
 fn stripe(bridge: &BridgeLine) -> u8 {
-    let key = super::key_of(bridge);
+    stripe_key(&super::key_of(bridge))
+}
+
+fn stripe_key(key: &super::Key) -> u8 {
     let carrier = key.webtunnel.as_ref();
     let fields = [
         key.transport.as_deref(),
@@ -61,7 +64,7 @@ impl CandidatePool {
         (0..self.len())
             .rev()
             .filter(|&i| {
-                let id = stripe(&self.bridges[i]);
+                let id = stripe_key(self.entries[i].key.as_ref());
                 *available[usize::from(id)].get_or_insert_with(|| self.stripe_free(id))
             })
             .take(limit)

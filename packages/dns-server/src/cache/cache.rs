@@ -2,8 +2,9 @@
 //! Packet bytes and original timestamps are immutable; reads and shortened saves age a copy.
 //! Persistence preserves the original resolution stamp and never changes live packets.
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -30,15 +31,39 @@ const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 type IndexKey = (OffsetDateTime, u64);
 type MonoKey = (Instant, u64);
 
+/// Shared key so entries, ids and both expiry indexes point at one allocation.
+#[derive(Clone, Debug)]
+struct QueryKey(Arc<Query>);
+
+impl PartialEq for QueryKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_ref() == other.0.as_ref()
+    }
+}
+
+impl Eq for QueryKey {}
+
+impl Hash for QueryKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.as_ref().hash(state);
+    }
+}
+
+impl Borrow<Query> for QueryKey {
+    fn borrow(&self) -> &Query {
+        self.0.as_ref()
+    }
+}
+
 /// Entries plus expiry indexes. IDs make the indexes independent of Query::Ord.
 #[derive(Default)]
 struct Entries {
-    entries: HashMap<Query, Entry>,
-    wall_expiry: BTreeMap<IndexKey, Query>,
-    mono_expiry: BTreeMap<MonoKey, Query>,
+    entries: HashMap<QueryKey, Entry>,
+    wall_expiry: BTreeMap<IndexKey, QueryKey>,
+    mono_expiry: BTreeMap<MonoKey, QueryKey>,
     payload_bytes: usize,
     next_id: u64,
-    ids: HashMap<Query, u64>,
+    ids: HashMap<QueryKey, u64>,
     generation: u64,
     saved: Option<(std::path::PathBuf, u64, OffsetDateTime, Instant)>,
 }
@@ -77,6 +102,7 @@ impl Entries {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         self.payload_bytes += entry.packet.len();
+        let key = QueryKey(Arc::new(key));
         self.wall_expiry
             .insert((wall_deadline(&entry), id), key.clone());
         self.mono_expiry
@@ -91,18 +117,20 @@ impl Entries {
             if deadline > now {
                 break;
             }
-            self.remove(&key.clone());
+            let key = key.0.clone();
+            self.remove(&key);
         }
         while let Some((&(deadline, _), key)) = self.mono_expiry.first_key_value() {
             if deadline > instant {
                 break;
             }
-            self.remove(&key.clone());
+            let key = key.0.clone();
+            self.remove(&key);
         }
     }
 
     // The minimum across all entries and both clocks is one of the two heads.
-    fn earliest(&self, now: OffsetDateTime, instant: Instant) -> Option<&Query> {
+    fn earliest(&self, now: OffsetDateTime, instant: Instant) -> Option<&QueryKey> {
         let (&(wall, _), wall_key) = self.wall_expiry.first_key_value()?;
         let (&(mono, _), mono_key) = self.mono_expiry.first_key_value()?;
         let wall_left = wall_age(now, wall).unwrap_or_default();
@@ -492,7 +520,7 @@ fn admit(entries: &mut Entries, key: Query, entry: Entry, now: OffsetDateTime, i
     entries.remove(&key);
     while entries.len() >= DNS_CACHE_CAP || entries.payload_bytes + entry.packet.len() > MAX_PAYLOAD
     {
-        let Some(victim) = entries.earliest(now, instant).cloned() else {
+        let Some(victim) = entries.earliest(now, instant).map(|key| key.0.clone()) else {
             break;
         };
         entries.remove(&victim);

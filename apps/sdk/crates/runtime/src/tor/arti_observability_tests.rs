@@ -294,6 +294,19 @@ fn status_changed_missing_new_field_is_ignored() {
 }
 
 #[test]
+fn is_empty_tracks_queue_lifecycle() {
+    let sink = ObservationSink::new();
+    assert!(sink.is_empty(), "a fresh sink has no observations");
+    push_success(&sink, FP_A);
+    assert!(
+        !sink.is_empty(),
+        "a pushed observation makes the sink non-empty"
+    );
+    assert_eq!(sink.drain().len(), 1);
+    assert!(sink.is_empty(), "draining empties the sink again");
+}
+
+#[test]
 fn drain_empties_the_sink() {
     let sink = ObservationSink::new();
     let s = sink.clone();

@@ -104,7 +104,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use bridge_store::BridgeStore;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -112,7 +112,7 @@ use tracing::{info, warn};
 
 use persist_lock::{PathLock, CLI_LOCK_WAIT};
 
-type MutateFn = Box<dyn FnOnce(&mut BridgeStore) + Send>;
+type MutateFn = Box<dyn FnOnce(&mut BridgeStore) -> bool + Send>;
 /// Publishing strategy; production uses `BridgeStore::save`, tests inject failures.
 type Publisher = Arc<dyn Fn(&BridgeStore) -> Result<()> + Send + Sync>;
 
@@ -223,12 +223,30 @@ impl StoreWriter {
     /// mutation closure panic also resolves `Err`; its private copy is
     /// discarded and the previously acknowledged snapshot is retained.
     pub async fn apply(&self, apply: impl FnOnce(&mut BridgeStore) + Send + 'static) -> Result<()> {
+        self.send_mutation(Box::new(move |store| {
+            apply(store);
+            true
+        }))
+        .await
+    }
+
+    /// Like [`Self::apply`], but the closure returns `true` when the store
+    /// was modified and must be published, `false` when nothing changed.
+    /// The store is still loaded and validated before the closure runs, so
+    /// an unreadable/corrupt history file still resolves `Err`. On `false`
+    /// the mutation is acked `Ok` with no publish scheduled, no dirty bit,
+    /// and no mutation counted — zero disk writes.
+    pub async fn apply_if_changed<F>(&self, apply: F) -> Result<()>
+    where
+        F: FnOnce(&mut BridgeStore) -> bool + Send + 'static,
+    {
+        self.send_mutation(Box::new(apply)).await
+    }
+
+    async fn send_mutation(&self, apply: MutateFn) -> Result<()> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.tx
-            .send(Op::Mutate {
-                apply: Box::new(apply),
-                ack: ack_tx,
-            })
+            .send(Op::Mutate { apply, ack: ack_tx })
             .await
             .map_err(|_| anyhow!("bridge store writer is not running"))?;
         ack_rx
@@ -368,6 +386,7 @@ impl StoreWriter {
                                         apply,
                                         ack,
                                         &mut store,
+                                        &mut lock,
                                         &mut retry,
                                         &mut publishing,
                                         &mut mutations_since_publish,
@@ -375,6 +394,7 @@ impl StoreWriter {
                                         &done_tx,
                                         &retirements,
                                         &retire_tx,
+                                        false,
                                         &path,
                                     )
                                     .await;
@@ -582,9 +602,9 @@ impl StoreWriter {
                                 }
                             }
                             absorb_mutation(
-                                apply, ack, &mut store, &mut retry, &mut publishing,
+                                apply, ack, &mut store, &mut lock, &mut retry, &mut publishing,
                                 &mut mutations_since_publish, &publish, &done_tx,
-                                &retirements, &retire_tx, &path,
+                                &retirements, &retire_tx, true, &path,
                             ).await;
                         }
                     },
@@ -638,6 +658,7 @@ async fn absorb_mutation(
     apply: MutateFn,
     ack: oneshot::Sender<Result<()>>,
     store: &mut Option<Arc<BridgeStore>>,
+    lock: &mut Option<PathLock>,
     retry: &mut RetryState,
     publishing: &mut bool,
     mutations_since_publish: &mut u32,
@@ -645,17 +666,40 @@ async fn absorb_mutation(
     done_tx: &mpsc::Sender<crate::workers::Delivery<()>>,
     retirements: &RetirementLog,
     retire_signal: &RetireSignal,
+    // False while a closing actor drains its queue: the queued mutations
+    // apply to the snapshot that is already loaded.
+    release_when_clean: bool,
     path: &Path,
 ) {
     let cloned = store.clone().expect("loaded snapshot is present");
     match crate::workers::run_tracked_blocking(move || {
         let mut owned = cloned;
-        apply(Arc::make_mut(&mut owned));
-        owned
+        let changed = apply(Arc::make_mut(&mut owned));
+        (changed, owned)
     })
     .await
     {
-        Ok(owned) => {
+        Ok((changed, owned)) => {
+            if !changed {
+                // Nothing changed: retire the unused private copy off-worker.
+                // When the actor is clean (no in-flight publish, no pending
+                // retry, no tail mutations), also release the cross-process
+                // lock and drop the retained snapshot off-worker, so a
+                // waiting process is unblocked and the next op re-reads the
+                // file from disk. No dirty bit, no mutation counted, no
+                // publish scheduled.
+                drop_off_worker(Some(owned), Arc::clone(retirements), retire_signal.clone());
+                if release_when_clean
+                    && !*publishing
+                    && !retry.dirty
+                    && *mutations_since_publish == 0
+                {
+                    *lock = None;
+                    drop_off_worker(store.take(), Arc::clone(retirements), retire_signal.clone());
+                }
+                let _ = ack.send(Ok(()));
+                return;
+            }
             // TS6-04: retire the old Arc on the blocking pool, not inline.
             drop_off_worker(
                 store.replace(owned),
@@ -925,33 +969,10 @@ pub async fn close_global() -> Option<Result<()>> {
     }
 }
 
-/// Apply a mutation through the single writer for `config_path` (the
-/// server-run writer takes precedence over the app's global writer);
-/// otherwise fall back to a locked whole-file RMW on the blocking pool.
-pub(crate) async fn apply(
-    config_path: &Path,
-    apply: impl FnOnce(&mut BridgeStore) + Send + 'static,
-) -> Result<()> {
-    let resolved = BridgeStore::resolve_path(config_path);
-    match (run_writer::run_current(), global()) {
-        (Some(w), _) | (None, Some(w)) if w.path() == resolved => w.apply(apply).await,
-        _ => crate::workers::run_fallible_blocking(move || {
-            #[cfg(any(test, feature = "test-seams"))]
-            crate::test_seams::park_if_armed(crate::test_seams::Site::PreAcquire, &resolved);
-            let lock = PathLock::acquire_bounded(&resolved, CLI_LOCK_WAIT)
-                .context("bridge health store write lock")?;
-            let mut store = BridgeStore::load(resolved.clone())?;
-            #[cfg(any(test, feature = "test-seams"))]
-            crate::test_seams::park_if_armed(crate::test_seams::Site::PostLoad, &resolved);
-            apply(&mut store);
-            let saved = store.save();
-            drop(lock);
-            saved
-        })
-        .await
-        .map_err(|join_error| anyhow!("bridge health store write task failed: {join_error}"))?,
-    }
-}
+#[path = "bridge_store_writer/inline_apply.rs"]
+mod inline_apply;
+pub(crate) use inline_apply::apply;
+pub use inline_apply::apply_if_changed;
 
 #[cfg(test)]
 #[path = "bridge_store_writer/tests/mod.rs"]

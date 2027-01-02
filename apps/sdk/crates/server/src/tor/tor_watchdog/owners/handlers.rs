@@ -349,7 +349,7 @@ impl HandlerTasks {
     pub(super) fn accept_loop_tracked(
         self: Arc<Self>,
         listener: TcpListener,
-        egress: Egress,
+        egress: Arc<Egress>,
         auth: Option<Arc<AuthState>>,
         permits: Arc<tokio::sync::Semaphore>,
         tracking: ConnectionTracking,
@@ -411,7 +411,7 @@ impl HandlerTasks {
                         permit
                     }
                 };
-                let egress = egress.clone();
+                let egress = Arc::clone(&egress);
                 let auth = auth.clone();
                 let login_security = Arc::clone(&self.security);
                 let handshake_gate = Arc::clone(&self.handshake_gate);
@@ -497,7 +497,7 @@ pub(super) async fn accept_loop(
     Arc::new(HandlerTasks::new())
         .accept_loop_tracked(
             listener,
-            egress,
+            Arc::new(egress),
             auth,
             permits,
             ConnectionTracking {
@@ -600,10 +600,10 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let future = Arc::new(HandlerTasks::new()).accept_loop_tracked(
             listener,
-            Egress::Upstream(Arc::new(upstream::Upstream::new(
+            Arc::new(Egress::Upstream(Arc::new(upstream::Upstream::new(
                 "127.0.0.1:0".to_owned(),
                 None,
-            ))),
+            )))),
             None,
             Arc::new(tokio::sync::Semaphore::new(1)),
             ConnectionTracking {
@@ -638,10 +638,10 @@ mod tests {
             let mut accept_loops = futures::stream::FuturesUnordered::new();
             accept_loops.push(handlers.clone().accept_loop_tracked(
                 listener,
-                Egress::Upstream(Arc::new(upstream::Upstream::new(
+                Arc::new(Egress::Upstream(Arc::new(upstream::Upstream::new(
                     "127.0.0.1:0".to_owned(),
                     None,
-                ))),
+                )))),
                 None,
                 permits.clone(),
                 ConnectionTracking {
@@ -779,10 +779,10 @@ mod tests {
             let mut accept_loops = futures::stream::FuturesUnordered::new();
             accept_loops.push(handlers.clone().accept_loop_tracked(
                 listener,
-                Egress::Upstream(Arc::new(upstream::Upstream::new(
+                Arc::new(Egress::Upstream(Arc::new(upstream::Upstream::new(
                     hang_addr.to_string(),
                     None,
-                ))),
+                )))),
                 None,
                 permits.clone(),
                 ConnectionTracking {

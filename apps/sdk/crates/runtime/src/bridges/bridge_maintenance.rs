@@ -504,27 +504,35 @@ fn refresh_routes_with_pt<'a>(
                 .circuit_observation_window_mins
                 .saturating_mul(60),
         );
-        let observations = observations.clone();
-        let configured_clone = configured.clone();
-        let counts = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let counts_closure = counts.clone();
         let path = path.to_path_buf();
-        crate::bridge_store_writer::apply(&path, move |store| {
-            *counts_closure.lock().unwrap() = Some(observations.drain_into_store(
-                store,
-                &configured_clone,
-                OffsetDateTime::now_utc(),
-                window,
-            ));
-        })
-        .await?;
-        if let Some((failures, successes, unmatched)) = *counts.lock().unwrap() {
-            if failures + successes + unmatched > 0 {
-                info!(
-                    failures,
-                    successes, unmatched, "drained circuit-layer guard observations"
+        if observations.is_empty() {
+            // Nothing to record: still load/validate the history file, but
+            // skip cloning the config, draining, and rewriting the file.
+            crate::bridge_store_writer::apply_if_changed(&path, |_| false).await?;
+        } else {
+            let observations = observations.clone();
+            let configured_clone = configured.clone();
+            let counts = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let counts_closure = counts.clone();
+            crate::bridge_store_writer::apply_if_changed(&path, move |store| {
+                let (failures, successes, unmatched) = observations.drain_into_store(
+                    store,
+                    &configured_clone,
+                    OffsetDateTime::now_utc(),
+                    window,
                 );
-            }
+                *counts_closure.lock().unwrap() = Some((failures, successes, unmatched));
+                failures + successes > 0
+            })
+            .await?;
+            if let Some((failures, successes, unmatched)) = *counts.lock().unwrap() {
+                if failures + successes + unmatched > 0 {
+                    info!(
+                        failures,
+                        successes, unmatched, "drained circuit-layer guard observations"
+                    );
+                }
+            };
         }
         let route_works = !active.bridges.is_empty()
             && active
