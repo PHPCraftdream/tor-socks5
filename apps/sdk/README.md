@@ -203,6 +203,9 @@ the SDK never installs process-wide state on its own (R1).
   process in a `KILL_ON_JOB_CLOSE` Job Object so spawned children (the
   lyrebird PT) die with the host even on hard termination; a documented no-op
   elsewhere.
+- `tor_socks5::runtime::spawn_log_trimmer_from_env()`: for a detached instance,
+  truncates its own stdout/stderr log (named by `TOR_SOCKS5_SPAWN_LOG`) when it
+  grows past its cap; returns the task handle, or `None` when unset.
 - `tor_socks5::runtime::log_layer(&LogConfig)`: builds the tracing fmt layer
   from a `tor_socks5::config::LogConfig` and returns it together with the
   non-blocking writer's guard — without installing a global subscriber. Keep
