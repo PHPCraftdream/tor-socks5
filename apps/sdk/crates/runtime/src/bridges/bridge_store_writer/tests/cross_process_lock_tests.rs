@@ -292,6 +292,7 @@ mod priority {
                         .try_send(Op::Mutate {
                             apply: Box::new(move |_| {
                                 calls.fetch_add(1, Ordering::SeqCst);
+                                true
                             }),
                             ack: ack_tx,
                         })
@@ -376,6 +377,7 @@ mod priority {
                 .try_send(Op::Mutate {
                     apply: Box::new(move |store| {
                         store.note_source_at(&bridge, &source, OffsetDateTime::now_utc());
+                        true
                     }),
                     ack: ack_tx,
                 })

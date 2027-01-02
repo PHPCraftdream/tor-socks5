@@ -209,7 +209,7 @@ pub struct TorHandle {
     refresh: Arc<BridgeRefresh>,
     /// The arti state dir the running client uses (the value
     /// `Settings::state_dir` set by `tor_setup::arti_base_dir`).
-    pub(crate) state_dir: Option<std::path::PathBuf>,
+    pub(crate) state_dir: Option<std::sync::Arc<std::path::Path>>,
 }
 
 #[derive(Default)]
@@ -331,7 +331,7 @@ impl TorHandle {
     pub fn new_with_settings(tor: TorTunnel, settings: &arti_wrapper::Settings) -> Self {
         let mut handle = Self::new(tor);
         handle.set_active_bridges(settings.bridges.clone());
-        handle.state_dir = settings.state_dir.clone();
+        handle.state_dir = settings.state_dir.as_deref().map(std::sync::Arc::from);
         handle
     }
 
@@ -474,6 +474,33 @@ mod sdk14_tests {
             TorHandle::new_with_settings(tunnel, &settings).active_bridges(),
             vec![bridge]
         );
+    }
+
+    #[tokio::test]
+    async fn cloning_handle_shares_state_dir_allocation_and_preserves_path() {
+        static CRYPTO_PROVIDER: Once = Once::new();
+        CRYPTO_PROVIDER.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let settings = arti_wrapper::Settings {
+            state_dir: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let tunnel = TorTunnel::create_unbootstrapped_with(settings.clone()).unwrap();
+        let handle = TorHandle::new_with_settings(tunnel, &settings);
+        let cloned = handle.clone();
+
+        assert_eq!(handle.state_dir(), Some(dir.path()));
+        assert_eq!(cloned.state_dir(), Some(dir.path()));
+        let original = handle.state_dir.as_ref().expect("state dir stored");
+        let shared = cloned.state_dir.as_ref().expect("state dir cloned");
+        assert!(
+            std::sync::Arc::ptr_eq(original, shared),
+            "cloning TorHandle must share the state_dir allocation"
+        );
+        assert_eq!(std::sync::Arc::strong_count(original), 2);
     }
 
     #[tokio::test]

@@ -183,10 +183,13 @@ pub async fn refresh_candidate_pool(
     let preferred_transport = cfg.bridges.preferred_transport().map(str::to_owned);
     let (added, pool_len) = crate::workers::run_fallible_blocking(move || {
         CandidatePool::transaction(&pool_path, |pool| {
-            let added = pool.merge(fetched.iter().cloned(), &exclude);
-            if migration {
+            let added = if migration {
+                let added = pool.merge(fetched.iter().cloned(), &exclude);
                 pool.prioritize(&fetched, preferred_transport.as_deref());
-            }
+                added
+            } else {
+                pool.merge(fetched, &exclude)
+            };
             (added, pool.len())
         })
     })

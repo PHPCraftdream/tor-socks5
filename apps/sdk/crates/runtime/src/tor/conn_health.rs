@@ -178,24 +178,31 @@ pub struct PendingConnectionGuard {
 }
 impl Drop for PendingConnectionGuard {
     fn drop(&mut self) {
-        self.counters.pending.fetch_sub(1, Ordering::Relaxed);
+        self.counters.inner.pending.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
+/// Shared body of the connection-health counters: nine `AtomicU64`s in one
+/// allocation, so cloning [`ConnHealthCounters`] is a single `Arc` clone.
+#[derive(Default)]
+struct ConnHealthInner {
+    started: AtomicU64,
+    pending: AtomicU64,
+    connect_ok: AtomicU64,
+    connect_failed: AtomicU64,
+    relay_closed: AtomicU64,
+    relay_errors: AtomicU64,
+    client_errors: AtomicU64,
+    tor_errors: AtomicU64,
+    other_errors: AtomicU64,
+}
+
 /// Shared, lock-free counters bumped from the SOCKS5 accept loop and drained
-/// by the periodic summary task. Cheap to clone (ten atomics behind an
+/// by the periodic summary task. Cheap to clone (nine atomics behind a single
 /// `Arc`).
 #[derive(Clone, Default)]
 pub struct ConnHealthCounters {
-    started: Arc<AtomicU64>,
-    pending: Arc<AtomicU64>,
-    connect_ok: Arc<AtomicU64>,
-    connect_failed: Arc<AtomicU64>,
-    relay_closed: Arc<AtomicU64>,
-    relay_errors: Arc<AtomicU64>,
-    client_errors: Arc<AtomicU64>,
-    tor_errors: Arc<AtomicU64>,
-    other_errors: Arc<AtomicU64>,
+    inner: Arc<ConnHealthInner>,
 }
 
 impl ConnHealthCounters {
@@ -203,15 +210,15 @@ impl ConnHealthCounters {
     /// atomic reads; a concurrent logger tick can split the sample.
     pub fn snapshot(&self) -> ConnHealthSnapshot {
         ConnHealthSnapshot {
-            started: self.started.load(Ordering::Relaxed),
-            connect_ok: self.connect_ok.load(Ordering::Relaxed),
-            connect_failed: self.connect_failed.load(Ordering::Relaxed),
-            relay_closed: self.relay_closed.load(Ordering::Relaxed),
-            relay_errors: self.relay_errors.load(Ordering::Relaxed),
-            client_errors: self.client_errors.load(Ordering::Relaxed),
-            tor_errors: self.tor_errors.load(Ordering::Relaxed),
-            other_errors: self.other_errors.load(Ordering::Relaxed),
-            pending: self.pending.load(Ordering::Relaxed),
+            started: self.inner.started.load(Ordering::Relaxed),
+            connect_ok: self.inner.connect_ok.load(Ordering::Relaxed),
+            connect_failed: self.inner.connect_failed.load(Ordering::Relaxed),
+            relay_closed: self.inner.relay_closed.load(Ordering::Relaxed),
+            relay_errors: self.inner.relay_errors.load(Ordering::Relaxed),
+            client_errors: self.inner.client_errors.load(Ordering::Relaxed),
+            tor_errors: self.inner.tor_errors.load(Ordering::Relaxed),
+            other_errors: self.inner.other_errors.load(Ordering::Relaxed),
+            pending: self.inner.pending.load(Ordering::Relaxed),
         }
     }
 
@@ -221,8 +228,8 @@ impl ConnHealthCounters {
     /// per-connection task so the gauge tracks in-flight connections
     /// regardless of how the task ends.
     pub fn record_started(&self) -> PendingConnectionGuard {
-        self.started.fetch_add(1, Ordering::Relaxed);
-        self.pending.fetch_add(1, Ordering::Relaxed);
+        self.inner.started.fetch_add(1, Ordering::Relaxed);
+        self.inner.pending.fetch_add(1, Ordering::Relaxed);
         PendingConnectionGuard {
             counters: self.clone(),
         }
@@ -231,17 +238,17 @@ impl ConnHealthCounters {
     /// Bump the CONNECT-stage-success counter. Called alongside the
     /// existing `info!("tor connection established")` log.
     pub fn record_connect_ok(&self) {
-        self.connect_ok.fetch_add(1, Ordering::Relaxed);
+        self.inner.connect_ok.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bump the CONNECT-stage-failure counter.
     pub fn record_connect_failed(&self) {
-        self.connect_failed.fetch_add(1, Ordering::Relaxed);
+        self.inner.connect_failed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bump the relay-stage-completed-without-error counter.
     pub fn record_relay_closed(&self) {
-        self.relay_closed.fetch_add(1, Ordering::Relaxed);
+        self.inner.relay_closed.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bump the counter matching `kind`. Called alongside the existing
@@ -250,10 +257,10 @@ impl ConnHealthCounters {
     /// line — no re-classification needed here.
     pub fn record_error(&self, kind: ConnErrorKind) {
         let counter = match kind {
-            ConnErrorKind::Client => &self.client_errors,
-            ConnErrorKind::Tor => &self.tor_errors,
-            ConnErrorKind::Relay => &self.relay_errors,
-            ConnErrorKind::Other => &self.other_errors,
+            ConnErrorKind::Client => &self.inner.client_errors,
+            ConnErrorKind::Tor => &self.inner.tor_errors,
+            ConnErrorKind::Relay => &self.inner.relay_errors,
+            ConnErrorKind::Other => &self.inner.other_errors,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -275,7 +282,7 @@ impl ConnHealthCounters {
     /// NOT reset — in-flight connections do not vanish at a window boundary.
     ///
     /// Each windowed counter's read-then-reset is independently atomic
-    /// (`swap`), but the ten are not read as a single joint snapshot — a
+    /// (`swap`), but the nine are not read as a single joint snapshot — a
     /// counter bumped by the accept loop in the narrow gap between two of
     /// these `swap` calls is attributed to whichever window's `swap` runs
     /// after it. That is an acceptable, unavoidable race for a coarse
@@ -284,15 +291,15 @@ impl ConnHealthCounters {
     /// to close.
     pub fn snapshot_and_reset(&self) -> ConnHealthSnapshot {
         ConnHealthSnapshot {
-            started: self.started.swap(0, Ordering::Relaxed),
-            connect_ok: self.connect_ok.swap(0, Ordering::Relaxed),
-            connect_failed: self.connect_failed.swap(0, Ordering::Relaxed),
-            relay_closed: self.relay_closed.swap(0, Ordering::Relaxed),
-            relay_errors: self.relay_errors.swap(0, Ordering::Relaxed),
-            client_errors: self.client_errors.swap(0, Ordering::Relaxed),
-            tor_errors: self.tor_errors.swap(0, Ordering::Relaxed),
-            other_errors: self.other_errors.swap(0, Ordering::Relaxed),
-            pending: self.pending.load(Ordering::Relaxed),
+            started: self.inner.started.swap(0, Ordering::Relaxed),
+            connect_ok: self.inner.connect_ok.swap(0, Ordering::Relaxed),
+            connect_failed: self.inner.connect_failed.swap(0, Ordering::Relaxed),
+            relay_closed: self.inner.relay_closed.swap(0, Ordering::Relaxed),
+            relay_errors: self.inner.relay_errors.swap(0, Ordering::Relaxed),
+            client_errors: self.inner.client_errors.swap(0, Ordering::Relaxed),
+            tor_errors: self.inner.tor_errors.swap(0, Ordering::Relaxed),
+            other_errors: self.inner.other_errors.swap(0, Ordering::Relaxed),
+            pending: self.inner.pending.load(Ordering::Relaxed),
         }
     }
 }
@@ -694,5 +701,30 @@ mod tests {
             tokio_util::sync::CancellationToken::new(),
         )
         .is_none());
+    }
+
+    #[test]
+    fn counters_are_a_single_arc_not_one_per_field() {
+        assert_eq!(
+            std::mem::size_of::<ConnHealthCounters>(),
+            std::mem::size_of::<usize>(),
+            "counters must wrap a single Arc, not one Arc per field"
+        );
+    }
+
+    #[test]
+    fn cloned_counters_share_underlying_counters() {
+        let counters = ConnHealthCounters::default();
+        let clone = counters.clone();
+        let guard = clone.record_started();
+        clone.record_connect_ok();
+        clone.record_error(ConnErrorKind::Tor);
+        let snap = counters.snapshot_and_reset();
+        assert_eq!(snap.started, 1);
+        assert_eq!(snap.pending, 1);
+        assert_eq!(snap.connect_ok, 1);
+        assert_eq!(snap.tor_errors, 1);
+        drop(guard);
+        assert_eq!(counters.snapshot().pending, 0);
     }
 }

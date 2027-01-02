@@ -389,3 +389,238 @@ async fn mutation_during_in_flight_publish_does_not_block_the_async_worker() {
         "no leftover temp files"
     );
 }
+
+#[tokio::test]
+async fn apply_if_changed_skips_publish_when_nothing_changed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let b = test_bridge();
+    let path = config_path(dir.path());
+    seed_store(&path, &b);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_publisher = calls.clone();
+    let writer = StoreWriter::spawn(
+        BridgeStore::resolve_path(&path),
+        Arc::new(move |store: &BridgeStore| {
+            calls_publisher.fetch_add(1, Ordering::SeqCst);
+            store.save()
+        }),
+        INITIAL_BACKOFF,
+    );
+    let mut settled = writer.settled_watch();
+
+    writer
+        .apply_if_changed(|_| false)
+        .await
+        .expect("no-op 1 accepted");
+    writer
+        .apply_if_changed(|_| false)
+        .await
+        .expect("no-op 2 accepted");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "no-op mutations must not publish"
+    );
+    assert_eq!(
+        *settled.borrow_and_update(),
+        0,
+        "no clean publish settled for no-op mutations"
+    );
+
+    let b1 = b.clone();
+    writer
+        .apply_if_changed(move |store| {
+            store.note_channel_success_at(&b1, OffsetDateTime::now_utc());
+            true
+        })
+        .await
+        .expect("changed mutation absorbed");
+    wait_settled(&mut settled, 1, "changed mutation published").await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "changed mutation publishes exactly once"
+    );
+    assert_eq!(reload(&path).channel_ok_count(&b), 1);
+
+    let closed = writer.close().await;
+    assert!(closed.is_ok(), "close after no-op + changed: {closed:?}");
+    assert!(
+        leftover_tmp_files(dir.path()).is_empty(),
+        "no leftover temp files"
+    );
+}
+
+#[tokio::test]
+async fn apply_if_changed_still_errors_on_unreadable_history_file() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_publisher = calls.clone();
+    let writer = StoreWriter::spawn(
+        dir.path().to_path_buf(),
+        Arc::new(move |store: &BridgeStore| {
+            calls_publisher.fetch_add(1, Ordering::SeqCst);
+            store.save()
+        }),
+        INITIAL_BACKOFF,
+    );
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_closure = ran.clone();
+    let result = writer
+        .apply_if_changed(move |_| {
+            ran_closure.store(true, Ordering::SeqCst);
+            false
+        })
+        .await;
+    assert!(
+        result.is_err(),
+        "unreadable history file must still surface an error"
+    );
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "closure must not run when the load fails"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "failed load publishes nothing"
+    );
+
+    let inline_dir = tempfile::tempdir().expect("tempdir");
+    let inline_config = config_path(inline_dir.path());
+    std::fs::create_dir(BridgeStore::resolve_path(&inline_config)).expect("store path directory");
+    let result = apply_if_changed(&inline_config, |_| false).await;
+    assert!(
+        result.is_err(),
+        "inline no-op must still surface load failures"
+    );
+
+    let closed = writer.close().await;
+    assert!(closed.is_ok(), "close writer: {closed:?}");
+}
+
+#[tokio::test]
+async fn empty_apply_if_changed_releases_the_cross_process_lock() {
+    use persist_lock::PathLock;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let b = test_bridge();
+    let path = config_path(dir.path());
+    seed_store(&path, &b);
+    let store_path = BridgeStore::resolve_path(&path);
+    let writer = StoreWriter::spawn(
+        store_path.clone(),
+        Arc::new(|s: &BridgeStore| s.save()),
+        INITIAL_BACKOFF,
+    );
+
+    // The actor loads from disk (acquiring the cross-process lock) and runs
+    // an empty mutation.
+    writer
+        .apply_if_changed(|_| false)
+        .await
+        .expect("empty mutation accepted");
+
+    let probe_path = store_path.clone();
+    let acquired = tokio::task::spawn_blocking(move || {
+        PathLock::acquire_bounded(&probe_path, Duration::from_millis(500))
+    })
+    .await
+    .expect("lock probe task joins");
+    let lock = acquired.expect("empty apply_if_changed must release the cross-process lock");
+    drop(lock);
+
+    let closed = writer.close().await;
+    assert!(closed.is_ok(), "close after empty mutation: {closed:?}");
+}
+
+#[tokio::test]
+async fn empty_apply_if_changed_drops_snapshot_so_unreadable_file_is_reread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let b = test_bridge();
+    let path = config_path(dir.path());
+    seed_store(&path, &b);
+    let store_path = BridgeStore::resolve_path(&path);
+    let writer = StoreWriter::spawn(
+        store_path.clone(),
+        Arc::new(|s: &BridgeStore| s.save()),
+        INITIAL_BACKOFF,
+    );
+
+    writer
+        .apply_if_changed(|_| false)
+        .await
+        .expect("first empty mutation accepted");
+
+    // BridgeStore::load silently skips malformed rows, so make the store
+    // path unreadable as a file (a directory there fails fs::read) to prove
+    // the actor dropped its snapshot and re-reads the file from disk.
+    std::fs::remove_file(&store_path).expect("remove seeded store");
+    std::fs::create_dir(&store_path).expect("replace store path with a directory");
+
+    let result = writer.apply_if_changed(|_| false).await;
+    assert!(
+        result.is_err(),
+        "empty op must re-read the file and surface unreadable history: {result:?}"
+    );
+
+    let closed = writer.close().await;
+    assert!(closed.is_ok(), "close after failed reload: {closed:?}");
+}
+
+// Closing applies what is still queued: an empty mutation must not drop the
+// snapshot the following ones apply to.
+#[tokio::test]
+async fn empty_mutations_queued_at_close_keep_the_snapshot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let b = test_bridge();
+    let path = config_path(dir.path());
+    seed_store(&path, &b);
+    let writer = StoreWriter::spawn(
+        BridgeStore::resolve_path(&path),
+        Arc::new(|s: &BridgeStore| s.save()),
+        INITIAL_BACKOFF,
+    );
+
+    // A mutation that holds the actor on a loaded, clean snapshot and then
+    // panics, so that nothing is published and the snapshot stays.
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let writer = writer.clone();
+        tokio::spawn(async move {
+            writer
+                .apply(move |_| {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    panic!("discarded mutation");
+                })
+                .await
+        })
+    };
+    entered_rx.await.expect("the actor runs the first mutation");
+
+    let queued: Vec<_> = (0..2)
+        .map(|_| {
+            let writer = writer.clone();
+            tokio::spawn(async move { writer.apply_if_changed(|_| false).await })
+        })
+        .collect();
+    let closing = {
+        let writer = writer.clone();
+        tokio::spawn(async move { writer.close().await })
+    };
+    // Let all three reach the actor's channels before it is released.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    release_tx.send(()).expect("release the first mutation");
+
+    assert!(holder.await.expect("holder joins").is_err());
+    for task in queued {
+        task.await.expect("queued joins").expect("queued applied");
+    }
+    closing.await.expect("close joins").expect("close");
+}

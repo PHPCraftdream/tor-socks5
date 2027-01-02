@@ -606,7 +606,16 @@ pub(crate) fn parse_response(
     query: &DnsQuery,
     body: &[u8],
 ) -> Result<ResolvedAnswer, DnsServerError> {
-    let mut message = validate_response(query, body)?;
+    finish_response(query, validate_response(query, body)?)
+}
+
+/// Post-validation construction of a `ResolvedAnswer` from an already
+/// validated `Message`, avoiding a second wire decode on callers that
+/// validated the packet themselves.
+pub(crate) fn finish_response(
+    query: &DnsQuery,
+    mut message: Message,
+) -> Result<ResolvedAnswer, DnsServerError> {
     if message.metadata.truncation {
         return Err(DnsServerError::DohExchange(
             "incomplete DNS response (TC)".into(),

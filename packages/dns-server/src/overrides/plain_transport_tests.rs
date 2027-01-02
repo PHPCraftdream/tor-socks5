@@ -619,3 +619,41 @@ async fn silent_system_servers_leave_budget_for_a_later_live_server() {
         tokio::join!(system_with_config(&q, &[], async { Ok(servers) }), upstream);
     assert_eq!(answer.unwrap().message, expected);
 }
+
+#[test]
+fn udp_recv_buf_reuses_allocation_without_zeroing() {
+    let mut first = PooledRecvBuf::acquire();
+    assert_eq!(first.len(), MAX_DNS_RESPONSE_BYTES);
+    first[0] = 0xAB;
+    first[MAX_DNS_RESPONSE_BYTES - 1] = 0xCD;
+    let ptr = first.as_ptr();
+    drop(first);
+
+    let second = PooledRecvBuf::acquire();
+    assert_eq!(second.as_ptr(), ptr);
+    assert_eq!(second.len(), MAX_DNS_RESPONSE_BYTES);
+    assert_eq!(second[0], 0xAB);
+    assert_eq!(second[MAX_DNS_RESPONSE_BYTES - 1], 0xCD);
+}
+
+#[test]
+fn finish_response_accepts_validated_message_and_rejects_truncated() {
+    let q = question(RecordType::A);
+    let query = build_query(&q).unwrap();
+    let record = Record::from_rdata(
+        q.name().clone(),
+        60,
+        RData::A(A(Ipv4Addr::new(192, 0, 2, 1))),
+    );
+    let mut message = Message::response(query.id, OpCode::Query);
+    message.add_query(q.clone());
+    message.add_answer(record.clone());
+    let answer = finish_response(&query, message).unwrap();
+    assert_eq!(answer.message.answers, vec![record]);
+    assert_eq!(answer.ttl, Duration::from_secs(60));
+
+    let mut truncated = Message::response(query.id, OpCode::Query);
+    truncated.add_query(q);
+    truncated.metadata.truncation = true;
+    assert!(finish_response(&query, truncated).is_err());
+}

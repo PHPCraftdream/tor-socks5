@@ -28,11 +28,12 @@
 //! `bridges fetch` CLI serialize on the per-path lock instead of publishing
 //! whole files over each other's snapshot.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bridge_line::BridgeLine;
@@ -58,7 +59,33 @@ pub type Key = BridgeIdentity;
 
 /// Computes the dedup [`Key`] for a bridge line.
 pub fn key_of(b: &BridgeLine) -> Key {
+    #[cfg(test)]
+    KEY_BUILD_COUNT.with(|c| c.set(c.get() + 1));
     bridge_identity(b)
+}
+
+#[cfg(test)]
+thread_local! {
+    static KEY_BUILD_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Resets the current thread's [`key_of`] call counter.
+#[cfg(test)]
+fn reset_key_build_count() {
+    KEY_BUILD_COUNT.with(|c| c.set(0));
+}
+
+/// [`key_of`] calls made on the current thread since the last reset.
+#[cfg(test)]
+fn key_build_count() -> u64 {
+    KEY_BUILD_COUNT.with(|c| c.get())
+}
+
+#[derive(Debug, Clone)]
+struct Candidate {
+    key: Arc<Key>,
+    bridge: BridgeLine,
+    deferrals: u8,
 }
 
 /// On-disk candidate pool: the persisted bridge list plus in-memory dedup
@@ -66,10 +93,10 @@ pub fn key_of(b: &BridgeLine) -> Key {
 #[derive(Debug)]
 pub struct CandidatePool {
     path: PathBuf,
-    /// Insertion-ordered candidates, deduplicated by [`key_of`].
-    bridges: Vec<BridgeLine>,
-    /// Membership and charged deferrals share one lifetime.
-    keys: HashMap<Key, u8>,
+    /// Insertion-ordered candidates; each carries its precomputed [`key_of`].
+    entries: Vec<Candidate>,
+    /// Membership mirrors `entries`; keys are shared with their entries.
+    keys: HashSet<Arc<Key>>,
     cursor: [usize; 2],
 }
 
@@ -126,8 +153,8 @@ impl CandidatePool {
         persist_lock::cleanup_temp_files(&path);
         let mut pool = Self {
             path,
-            bridges: Vec::new(),
-            keys: HashMap::new(),
+            entries: Vec::new(),
+            keys: HashSet::new(),
             cursor: [0; 2],
         };
         let file = match fs::File::open(&pool.path) {
@@ -169,14 +196,22 @@ impl CandidatePool {
         Ok(pool)
     }
 
-    fn push_unique(&mut self, bridge: BridgeLine, count: u8) -> bool {
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.keys.entry(key_of(&bridge)) {
-            slot.insert(count);
-            self.bridges.push(bridge);
+    fn push_keyed(&mut self, key: Arc<Key>, bridge: BridgeLine, count: u8) -> bool {
+        if self.keys.insert(Arc::clone(&key)) {
+            self.entries.push(Candidate {
+                key,
+                bridge,
+                deferrals: count,
+            });
             true
         } else {
             false
         }
+    }
+
+    fn push_unique(&mut self, bridge: BridgeLine, count: u8) -> bool {
+        let key = Arc::new(key_of(&bridge));
+        self.push_keyed(key, bridge, count)
     }
 
     /// Merge fetched candidates, skipping any already present in the pool,
@@ -191,9 +226,12 @@ impl CandidatePool {
         if self.len() < MAX_CANDIDATES {
             let before = self.len();
             for bridge in fetched {
-                if !exclude.contains(&key_of(&bridge)) && bridge_fetcher::is_probe_safe(&bridge) {
-                    self.push_unique(bridge, 0);
-                    if self.len() == MAX_CANDIDATES {
+                if bridge_fetcher::is_probe_safe(&bridge) {
+                    let key = Arc::new(key_of(&bridge));
+                    if !exclude.contains(key.as_ref())
+                        && self.push_keyed(key, bridge, 0)
+                        && self.len() == MAX_CANDIDATES
+                    {
                         break;
                     }
                 }
@@ -212,16 +250,15 @@ impl CandidatePool {
             positions[lane] += 1;
             let side = usize::from(pos < self.cursor[lane]);
             let window = &mut windows[lane][side];
-            if window.len() == REPLACEMENTS {
+            if window.len() == REPLACEMENTS || !bridge_fetcher::is_probe_safe(&bridge) {
                 continue;
             }
-            let key = key_of(&bridge);
-            if !self.keys.contains_key(&key)
-                && !exclude.contains(&key)
-                && bridge_fetcher::is_probe_safe(&bridge)
-                && !window.iter().any(|(_, b)| key_of(b) == key)
+            let key = Arc::new(key_of(&bridge));
+            if !self.keys.contains(key.as_ref())
+                && !exclude.contains(key.as_ref())
+                && !window.iter().any(|(_, k, _)| k == &key)
             {
-                window.push((pos, bridge));
+                window.push((pos, key, bridge));
             }
         }
 
@@ -236,12 +273,11 @@ impl CandidatePool {
                 if fresh.len() == victims.len() {
                     break;
                 }
-                if let Some((pos, bridge)) = rows.find(|(_, b)| {
-                    let key = key_of(b);
-                    !fresh.iter().any(|f| key_of(f) == key)
-                }) {
+                if let Some((pos, key, bridge)) =
+                    rows.find(|(_, k, _)| !fresh.iter().any(|(f, _)| f == k))
+                {
                     self.cursor[lane] = pos + 1;
-                    fresh.push(bridge);
+                    fresh.push((key, bridge));
                 }
             }
             if fresh.len() == before {
@@ -250,24 +286,24 @@ impl CandidatePool {
         }
         let added = fresh.len();
         for index in victims.into_iter().take(added) {
-            let old = self.bridges.remove(index);
-            self.keys.remove(&key_of(&old));
+            let old = self.entries.remove(index);
+            self.keys.remove(old.key.as_ref());
         }
-        for bridge in fresh {
-            self.push_unique(bridge, 0);
+        for (key, bridge) in fresh {
+            self.push_keyed(key, bridge, 0);
         }
-        self.bridges.rotate_right(added);
+        self.entries.rotate_right(added);
         added
     }
 
     /// Remove and return up to `n` candidates from the front of the pool.
     pub fn take(&mut self, n: usize) -> Vec<BridgeLine> {
-        let n = n.min(self.bridges.len());
-        let taken: Vec<BridgeLine> = self.bridges.drain(..n).collect();
-        for b in &taken {
-            self.keys.remove(&key_of(b));
+        let n = n.min(self.entries.len());
+        let drained: Vec<Candidate> = self.entries.drain(..n).collect();
+        for entry in &drained {
+            self.keys.remove(entry.key.as_ref());
         }
-        taken
+        drained.into_iter().map(|entry| entry.bridge).collect()
     }
 
     /// Select across the whole pool; other transports keep their queue positions.
@@ -275,29 +311,27 @@ impl CandidatePool {
         let Some(transport) = transport else {
             return self.take(n);
         };
-        if n == 0 || self.bridges.is_empty() {
+        if n == 0 || self.entries.is_empty() {
             return Vec::new();
         }
         // One pass: move out the first `n` matches; the scan stops as soon
         // as the batch is complete and the rest keeps its relative order.
         let mut taken = Vec::new();
-        let mut kept = Vec::with_capacity(self.bridges.len().saturating_sub(n));
-        let mut rest = std::mem::take(&mut self.bridges).into_iter();
-        for bridge in rest.by_ref() {
-            if bridge.transport.as_deref() == Some(transport) {
-                taken.push(bridge);
+        let mut kept = Vec::with_capacity(self.entries.len().saturating_sub(n));
+        let mut rest = std::mem::take(&mut self.entries).into_iter();
+        for entry in rest.by_ref() {
+            if entry.bridge.transport.as_deref() == Some(transport) {
+                self.keys.remove(entry.key.as_ref());
+                taken.push(entry.bridge);
                 if taken.len() == n {
                     break;
                 }
             } else {
-                kept.push(bridge);
+                kept.push(entry);
             }
         }
         kept.extend(rest);
-        self.bridges = kept;
-        for bridge in &taken {
-            self.keys.remove(&key_of(bridge));
-        }
+        self.entries = kept;
         taken
     }
 
@@ -314,8 +348,8 @@ impl CandidatePool {
             .filter(|bridge| transport.is_none_or(|name| bridge.transport.as_deref() == Some(name)))
             .map(key_of)
             .collect();
-        self.bridges
-            .sort_by_cached_key(|bridge| !fresh_keys.contains(&key_of(bridge)));
+        self.entries
+            .sort_by_cached_key(|entry| !fresh_keys.contains(entry.key.as_ref()));
     }
 
     /// Remove exactly the given bridges, matched by the full identity key
@@ -326,16 +360,13 @@ impl CandidatePool {
     pub fn remove_all(&mut self, bridges: &[BridgeLine]) -> usize {
         // One pass, not one retain per bridge: `key_of` reparses a WebTunnel
         // carrier URL, so a nested scan would pay that for every (pool entry,
-        // request) pair.
-        let mut removed = 0;
-        let doomed: HashSet<Key> = bridges
-            .iter()
-            .map(key_of)
-            .filter(|key| self.keys.remove(key).is_some())
-            .inspect(|_| removed += 1)
-            .collect();
+        // request) pair. Input requests are keyed once; pooled entries compare
+        // their stored keys and never rebuild them.
+        let doomed: HashSet<Key> = bridges.iter().map(key_of).collect();
+        let removed = doomed.iter().filter(|key| self.keys.remove(*key)).count();
         if removed > 0 {
-            self.bridges.retain(|b| !doomed.contains(&key_of(b)));
+            self.entries
+                .retain(|entry| !doomed.contains(entry.key.as_ref()));
         }
         removed
     }
@@ -351,54 +382,59 @@ impl CandidatePool {
     pub fn rotate_to_back(&mut self, bridges: &[BridgeLine]) -> usize {
         let requested: HashSet<Key> = bridges.iter().map(key_of).collect();
         let mut rotated = Vec::new();
-        self.bridges.retain(|bridge| {
-            if requested.contains(&key_of(bridge)) {
-                rotated.push(bridge.clone());
-                false
+        let mut kept = Vec::with_capacity(self.entries.len());
+        for entry in std::mem::take(&mut self.entries) {
+            if requested.contains(entry.key.as_ref()) {
+                rotated.push(entry);
             } else {
-                true
+                kept.push(entry);
             }
-        });
+        }
         let count = rotated.len();
-        self.bridges.extend(rotated);
+        kept.extend(rotated);
+        self.entries = kept;
         count
     }
 
     /// Charge once per identity only when another candidate passed admission.
     pub(crate) fn defer(&mut self, bridges: &[BridgeLine], productive: bool) {
-        if productive {
-            let mut seen = HashSet::new();
-            let mut expired = Vec::new();
-            for bridge in bridges {
-                let key = key_of(bridge);
-                if let Some(count) = self.keys.get_mut(&key) {
-                    if seen.insert(key) {
-                        *count += 1;
-                        if *count >= MAX_DEFERRALS {
-                            expired.push(bridge.clone());
-                        }
+        // Key the caller's input once; matching pooled entries reuse their
+        // stored keys for both the deferral update and the rotation.
+        let requested: HashSet<Key> = bridges.iter().map(key_of).collect();
+        let mut kept = Vec::with_capacity(self.entries.len());
+        let mut rotated = Vec::new();
+        for mut entry in std::mem::take(&mut self.entries) {
+            if requested.contains(entry.key.as_ref()) {
+                if productive {
+                    entry.deferrals += 1;
+                    if entry.deferrals >= MAX_DEFERRALS {
+                        self.keys.remove(entry.key.as_ref());
+                        continue;
                     }
                 }
+                rotated.push(entry);
+            } else {
+                kept.push(entry);
             }
-            self.remove_all(&expired);
         }
-        self.rotate_to_back(bridges);
+        kept.extend(rotated);
+        self.entries = kept;
     }
 
     pub(crate) fn into_bridges(self) -> Vec<BridgeLine> {
-        self.bridges
+        self.entries.into_iter().map(|entry| entry.bridge).collect()
     }
 
     /// Number of candidate bridges currently held.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.bridges.len()
+        self.entries.len()
     }
 
     /// True when the pool holds no candidates.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.bridges.is_empty()
+        self.entries.is_empty()
     }
 
     /// Atomic write via [`persist_lock::TempFileGuard`]: a sibling temp
@@ -415,12 +451,11 @@ impl CandidatePool {
             let [a, b] = self.cursor;
             out.push_str(&format!("{CURSOR}{a},{b}\n"));
         }
-        for b in &self.bridges {
-            let count = self.keys[&key_of(b)];
-            if count > 0 {
-                out.push_str(&format!("{DEFERRED}{count}\n"));
+        for entry in &self.entries {
+            if entry.deferrals > 0 {
+                out.push_str(&format!("{DEFERRED}{}\n", entry.deferrals));
             }
-            out.push_str(&b.to_string());
+            out.push_str(&entry.bridge.to_string());
             out.push('\n');
         }
         let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -437,6 +472,8 @@ mod tests {
     use crate::test_seams::{HANG_GUARD, UNBLOCK_GUARD};
 
     include!("candidate_pool/capacity_tests.rs");
+    include!("candidate_pool/key_reuse_tests.rs");
+    include!("candidate_pool/concurrency_tests.rs");
 
     #[test]
     fn resolve_path_uses_stem() {
@@ -533,7 +570,8 @@ mod tests {
         );
         assert_eq!(added, 1, "placeholders must not be merged into the pool");
         assert_eq!(p.len(), 1);
-        assert!(p.bridges[0]
+        assert!(p.entries[0]
+            .bridge
             .params
             .get("url")
             .unwrap()
@@ -553,7 +591,8 @@ mod tests {
             1,
             "persisted placeholder candidates must be dropped on load"
         );
-        assert!(loaded.bridges[0]
+        assert!(loaded.entries[0]
+            .bridge
             .params
             .get("url")
             .unwrap()
@@ -580,7 +619,7 @@ mod tests {
             "documentation obfs4 must not be merged into the pool"
         );
         assert_eq!(p.len(), 1);
-        assert_eq!(p.bridges[0].addr.to_string(), "5.45.101.108:36781");
+        assert_eq!(p.entries[0].bridge.addr.to_string(), "5.45.101.108:36781");
 
         // load: the same lines persisted on disk stay out of the pool.
         let dir = tmp_dir();
@@ -592,7 +631,10 @@ mod tests {
             1,
             "persisted documentation obfs4 must be dropped on load"
         );
-        assert_eq!(loaded.bridges[0].addr.to_string(), "5.45.101.108:36781");
+        assert_eq!(
+            loaded.entries[0].bridge.addr.to_string(),
+            "5.45.101.108:36781"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -927,61 +969,5 @@ url=https://edge.example/x servername=edge.example addr=9.9.9.9:443 ver=0.0.3";
         // An empty request rotates nothing.
         assert_eq!(p.rotate_to_back(&[]), 0);
         assert_eq!(p.take(10), vec![b(A), b(WT), b(B)]);
-    }
-
-    /// Two competing transactions serialize on the pool lock: both mutations
-    /// land, and a consumed entry stays consumed (no blind union).
-    /// Forcing: T2 is parked before its acquisition and released only while
-    /// T1 provably owns the lock (parked after its load, unreleased). T1's
-    /// gate is released after T2 completes, or — when T2 is correctly still
-    /// blocked — after a guard timeout; the timeout only picks the releaser,
-    /// the lock itself orders the correct-mode outcome.
-    #[test]
-    fn competing_transactions_serialize_and_removals_stay_removed() {
-        let dir = tmp_dir();
-        let path = dir.join("c.log");
-        let mut seed = CandidatePool::load(path.clone()).unwrap();
-        assert_eq!(seed.merge(vec![b(A), b(B)], &HashSet::new()), 2);
-        seed.save().unwrap();
-
-        let pre = crate::test_seams::ParkedGate::arm(crate::test_seams::Site::PreAcquire, &path);
-        let post = crate::test_seams::ParkedGate::arm(crate::test_seams::Site::PostLoad, &path);
-        let post_for_t2 = post.clone();
-        let (t2_done_tx, t2_done_rx) = std::sync::mpsc::channel();
-        let t2_path = path.clone();
-        let t2 = std::thread::spawn(move || {
-            let out = CandidatePool::transaction(&t2_path, |p| p.take(1));
-            post_for_t2.release();
-            let _ = t2_done_tx.send(());
-            out
-        });
-        pre.wait_parked(HANG_GUARD);
-
-        let t1_path = path.clone();
-        let t1 = std::thread::spawn(move || {
-            CandidatePool::transaction(&t1_path, |p| p.merge([b(WT)], &HashSet::new()))
-        });
-        post.wait_parked(HANG_GUARD);
-
-        // T2 now reaches its acquisition while T1 owns the lock.
-        pre.release();
-        let _t2_finished = t2_done_rx.recv_timeout(UNBLOCK_GUARD).is_ok();
-        // In the locked case T2 is still waiting; in the lock-bypass
-        // negative control it already saved. Release T1 in either case so
-        // the final state assertions report the bypass instead of hanging.
-        post.release();
-
-        let added = t1.join().unwrap().unwrap();
-        let taken = t2.join().unwrap().unwrap();
-        assert_eq!(added, 1, "T1 adds WT");
-        assert_eq!(taken, vec![b(A)], "T2 removes the front entry, A");
-
-        let mut final_pool = CandidatePool::load(path).unwrap();
-        assert_eq!(
-            final_pool.take(10),
-            vec![b(B), b(WT)],
-            "the competing addition must survive and the consumed A must stay removed"
-        );
-        let _ = fs::remove_dir_all(&dir);
     }
 }
