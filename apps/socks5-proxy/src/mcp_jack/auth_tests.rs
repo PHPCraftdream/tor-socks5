@@ -668,7 +668,9 @@ async fn mcp_jack_disable_persists_audits_and_hides_secret_arguments() {
     let rejected = send(
         &service,
         request(
-            call_with("config_set", json!({"key": "listen", "value": []})),
+            // A tool that does not need encryption: config_set is refused
+            // before the audit on this transport.
+            call_with("bridge_settings_set", json!({"key": "listen", "value": []})),
             &signer,
             3,
         ),
@@ -682,7 +684,7 @@ async fn mcp_jack_disable_persists_audits_and_hides_secret_arguments() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(events.len(), 4);
-    assert_eq!(events[2]["tool"], "config_set");
+    assert_eq!(events[2]["tool"], "bridge_settings_set");
     assert_eq!(events[2]["phase"], "intent");
     assert_eq!(events[2]["status"], "pending");
     assert_eq!(events[3]["phase"], "outcome");
