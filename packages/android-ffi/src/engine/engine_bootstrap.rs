@@ -517,7 +517,7 @@ pub(super) async fn stall_watchdog(
     tunnel: TorTunnel,
     mut reset_rx: tokio::sync::watch::Receiver<u64>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
-    bridges: Vec<BridgeLine>,
+    bridges: Arc<[BridgeLine]>,
     bridge_health: BridgeHealthContext,
     pt_binary: Option<PathBuf>,
 ) {
@@ -583,7 +583,7 @@ pub(super) async fn stall_watchdog(
                 continue;
             }
             let candidates: Vec<BridgeLine> = if rotation_bridges.is_empty() {
-                bridges.clone()
+                bridges.to_vec()
             } else {
                 rotation_bridges.iter().map(|(b, _)| b.clone()).collect()
             };
@@ -651,9 +651,9 @@ pub(super) async fn stall_watchdog(
             // -- typically obfs4 -- even on a network where obfs4 is blocked at the flow-shape
             // layer and every one of those attempts is doomed before it starts, starving the
             // transport the user actually asked for of its share of each round's batch.
-            let preferred = preferred_transport_bridges(&bridges, &bridge_health);
+            let preferred = preferred_transport_bridges_shared(&bridges, &bridge_health);
             let batch = super::rotation::select_topup_batch_async(
-                &preferred,
+                preferred,
                 &bridge_health,
                 &exclude,
                 batch_size,
@@ -816,7 +816,7 @@ pub(super) async fn stall_watchdog(
             auto_fetch_round = auto_fetch_round.wrapping_add(1);
 
             let reprobe_tunnel = tunnel.clone();
-            let reprobe_bridges = bridges.clone();
+            let reprobe_bridges = Arc::clone(&bridges);
             let reprobe_health = bridge_health.clone();
             let mut reprobe_stop_rx = stop_rx.clone();
             let this_round = auto_fetch_round;
@@ -836,7 +836,7 @@ pub(super) async fn stall_watchdog(
                 let mut round = tokio::select! {
                     biased;
                     _ = reprobe_stop_rx.changed() => return,
-                    round = probe_configured(reprobe_bridges.clone(), BRIDGE_REPROBE_TIMEOUT, &reprobe_health) => match round {
+                    round = probe_configured(reprobe_bridges.to_vec(), BRIDGE_REPROBE_TIMEOUT, &reprobe_health) => match round {
                         Ok(round) => round,
                         Err(error) => {
                             warn!(%error, "watchdog: skipping probe without bridge origins");
@@ -846,7 +846,11 @@ pub(super) async fn stall_watchdog(
                 };
                 if crate::jni_verify::cancel::cancellable(
                     reprobe_stop_rx.clone(),
-                    persist_and_rank_probe_async(&reprobe_bridges, &mut round, &reprobe_health),
+                    persist_and_rank_probe_async(
+                        Arc::clone(&reprobe_bridges),
+                        &mut round,
+                        &reprobe_health,
+                    ),
                 )
                 .await
                 .is_err()

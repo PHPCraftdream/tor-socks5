@@ -45,6 +45,9 @@ mod server;
 #[path = "server/startup.rs"]
 mod startup;
 
+#[path = "server/auth_controls/publication_checks.rs"]
+mod publication_checks;
+
 #[path = "server/auth_controls/registry_refresh.rs"]
 mod user_registry_refresh;
 

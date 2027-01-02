@@ -566,7 +566,8 @@ async fn engine_async(
     // Tier 1) needs the *original* list: a bridge dead at bootstrap can come back later, and
     // that is exactly the information the persisted ranking should pick up for the next
     // connect.
-    let all_configured_bridges = settings.bridges.clone();
+    let configured: Arc<[BridgeLine]> = Arc::from(std::mem::take(&mut settings.bridges));
+    let all_configured_bridges = Arc::clone(&configured);
 
     // Probe bridges for reachability (5s timeout per bridge), but only when bridges were
     // actually configured -- a direct connection (no bridges/PT at all) has nothing to probe,
@@ -578,24 +579,24 @@ async fn engine_async(
     // Never with a pre proxy: these probes (and the rescue fetch below) are the engine's own
     // connections to bridges, outside the Tor client and so outside the proxy. The bridges go
     // to Tor as configured, and only Tor, through the proxy, tells whether they work.
-    if !settings.bridges.is_empty() && engine_connects_to_bridges(settings.pre_endpoint.as_ref()) {
+    if !configured.is_empty() && engine_connects_to_bridges(settings.pre_endpoint.as_ref()) {
         // Cancellable: without this select!, a stop signal received while probing (which can
         // itself take up to 5s per bridge) is not observed until the accept-loop select!
         // further down, which is never reached if bridges never come up -- nativeStop would
         // then block for its full 10s timeout instead of returning immediately.
-        let preferred = preferred_transport_bridges(&settings.bridges, &bridge_health);
+        let preferred = preferred_transport_bridges_shared(&configured, &bridge_health);
         let Ok(active_probe_bridges) = crate::jni_verify::cancel::cancellable(
             stop_rx.clone(),
-            select_active_probe_bridges_async(&preferred, &bridge_health),
+            select_active_probe_bridges_async(preferred, &bridge_health),
         )
         .await
         else {
             return Ok(());
         };
-        let probing_all_configured = active_probe_bridges.len() == settings.bridges.len();
+        let probing_all_configured = active_probe_bridges.len() == configured.len();
         info!(
             count = active_probe_bridges.len(),
-            configured = settings.bridges.len(),
+            configured = configured.len(),
             "probing active bridge pool for reachability"
         );
         let mut round = tokio::select! {
@@ -606,10 +607,12 @@ async fn engine_async(
             }
             round = probe_configured(active_probe_bridges.clone(), Duration::from_secs(5), &bridge_health) => round?,
         };
+        let active_probe_count = active_probe_bridges.len();
+        let active_probe_bridges: Arc<[BridgeLine]> = Arc::from(active_probe_bridges);
 
         if crate::jni_verify::cancel::cancellable(
             stop_rx.clone(),
-            persist_and_rank_probe_async(&active_probe_bridges, &mut round, &bridge_health),
+            persist_and_rank_probe_async(active_probe_bridges, &mut round, &bridge_health),
         )
         .await
         .is_err()
@@ -624,8 +627,8 @@ async fn engine_async(
         // thousands of imported bridges.
         if alive.is_empty() && !probing_all_configured {
             info!(
-                active = active_probe_bridges.len(),
-                configured = settings.bridges.len(),
+                active = active_probe_count,
+                configured = configured.len(),
                 "active bridge pool was unreachable; probing full background pool as fallback"
             );
             round = tokio::select! {
@@ -634,11 +637,11 @@ async fn engine_async(
                     info!("received stop signal while probing bridge fallback pool");
                     return Ok(());
                 }
-                round = probe_configured(settings.bridges.clone(), Duration::from_secs(5), &bridge_health) => round?,
+                round = probe_configured(configured.to_vec(), Duration::from_secs(5), &bridge_health) => round?,
             };
             if crate::jni_verify::cancel::cancellable(
                 stop_rx.clone(),
-                persist_and_rank_probe_async(&settings.bridges, &mut round, &bridge_health),
+                persist_and_rank_probe_async(Arc::clone(&configured), &mut round, &bridge_health),
             )
             .await
             .is_err()
@@ -666,12 +669,14 @@ async fn engine_async(
 
         info!(
             alive = alive.len(),
-            total = settings.bridges.len(),
+            total = configured.len(),
             "bridge probe complete"
         );
 
         // Rebuild settings with only reachable bridges (fastest first)
         settings.bridges = alive.into_iter().map(|(bridge, _)| bridge).collect();
+    } else {
+        settings.bridges = configured.to_vec();
     }
 
     // Bootstrap Tor with event notifications. The helper keeps the tunnel
@@ -703,10 +708,10 @@ async fn engine_async(
                 "active bridge slice failed; retrying the full background pool".to_owned(),
             ));
             let mut fallback_settings = active_settings.clone();
-            fallback_settings.bridges = all_configured_bridges.clone();
+            fallback_settings.bridges = all_configured_bridges.to_vec();
             match bootstrap_tunnel_attempt(fallback_settings, &mut stop_rx, callback.clone()).await
             {
-                Ok(Some(tunnel)) => (tunnel, all_configured_bridges.clone()),
+                Ok(Some(tunnel)) => (tunnel, all_configured_bridges.to_vec()),
                 Ok(None) => return Ok(()),
                 Err(full_error) => {
                     return Err(full_error).context(format!(

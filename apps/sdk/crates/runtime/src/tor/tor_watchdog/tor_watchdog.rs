@@ -71,27 +71,21 @@
 //!
 //! ## Judging success without a second client to canary
 //!
-//! The old design canary-tested the *new* client (via [`verify_usable`])
-//! before trusting it enough to swap in, because there were two clients in
-//! play and only one of them should survive. Here there is only ever one
-//! client — the same one, with its channels reset — so "swap in on success"
-//! has no meaning any more. What still needs answering is the same question
-//! the old canary answered: did this actually help? We reuse the identical
-//! mechanism ([`verify_usable`]: retry the most recent successful
-//! `(host, port)` under a timeout) *after* calling `terminate_all_channels`,
-//! and feed its answer into the same `consecutive_failures`/cooldown
-//! machinery the rebuild path used — a verified reconnect resets the
-//! counter, a failed one extends the cooldown. In production, though, no
-//! last-success target is retained, so there is nothing to canary against:
-//! the verify stage runs no network I/O and reports **unverified**. The
-//! watchdog then arms its cooldown (no retry storm) but neither resets the
-//! backoff counter nor publishes `Healed` — recovery is claimed only on
-//! actual evidence, and the only production evidence is a fresh successful
-//! connect observed on the hot path between ticks, which is what clears the
-//! counter. Tests can arm a synthetic target to exercise the verified and
-//! failed paths. This keeps the operational behavior (backoff under a
-//! genuinely blocked network, quick recovery otherwise) truthful, without a
-//! parallel client to construct or dispose of.
+//! The old design canary-tested the *new* client before trusting it enough
+//! to swap in, because there were two clients in play and only one of them
+//! should survive. Here there is only ever one client — the same one, with
+//! its channels reset — so "swap in on success" has no meaning any more.
+//! What still needs answering is the same question the old canary answered:
+//! did this actually help? In production `heal` terminates channels and
+//! reports **`Unverified`**: there is no canary target and no network I/O
+//! in the verify stage. An `Unverified` heal counts as a failure if no
+//! successful connect arrives before the next eligible tick — it increments
+//! `consecutive_failures`, so the extended cooldown engages — while a
+//! fresh successful connect observed on the hot path clears the backoff
+//! counter. Recovery is claimed only on actual evidence. This keeps the
+//! operational behavior (backoff under a genuinely blocked network, quick
+//! recovery otherwise) truthful, without a parallel client to construct or
+//! dispose of.
 //!
 //! ## Why "attempts are failing" isn't enough on its own
 //!
@@ -102,11 +96,13 @@
 //! docs/upstream/guard-exhaustion-watchdog-spiral.md: a rebuild triggered by
 //! exit-side timeouts, not a stale channel, made an outage worse rather than
 //! fixing it. `classify_and_record` (fed from `server.rs` on every failed
-//! `TorTunnel::connect`) and [`should_decline_rebuild`] add a fourth trigger
-//! condition — a signature gate — that declines to act when the window's
-//! failures are dominated by `RemoteNetworkTimeout` or `TorAccessFailed`
-//! rather than `TorNetworkTimeout`, since only the latter is the "zombie
-//! channel" signature a channel reset can actually fix.
+//! `TorTunnel::connect`) and `evaluate_gate` also classify `NoPath`/`NoExit`
+//! and post-proxy failures (`PostSocks*`/`PostHttp*`), and add a fourth
+//! trigger condition — a signature gate — that declines channel termination
+//! when the window's failures are dominated by `RemoteNetworkTimeout`,
+//! `TorAccessFailed`, `NoPath`/`NoExit` or post-proxy failures rather than
+//! `TorNetworkTimeout` (the only "zombie channel" signature a channel reset
+//! can actually fix), without triggering the total-outage override.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
