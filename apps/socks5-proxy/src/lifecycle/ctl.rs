@@ -5,7 +5,8 @@
 //! * [`OwnerSession::acquire`] — at start-up, before binding the proxy.
 //! * [`serve_commands`] — spawns the listener task on a shared
 //!   `Arc<OwnerSession>` so the server can publish readiness concurrently
-//!   via [`publish_running`]. The listener's STOP/RESTART handling calls the
+//!   via [`publish_running`]. The listener retries transient accept errors
+//!   with backoff; its STOP/RESTART handling calls the
 //!   integration-provided [`OwnerHooks::graceful_stop`], which must return
 //!   only after the embedded server has actually finished.
 //! * `replacement_acquire` — on a replacement spawned
