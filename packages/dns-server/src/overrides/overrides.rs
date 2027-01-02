@@ -26,16 +26,22 @@ use crate::doh_client::{
 use crate::error::DnsServerError;
 use crate::ResolvedAnswer;
 use hickory_proto::op::Query;
+use hickory_proto::rr::Label;
 use hickory_resolver::config::ProtocolConfig;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
-/// Total direct exchange budget, including validated TC retry.
+/// Total direct exchange budget, including UDP retransmission and validated TC retry.
 pub const PLAIN_DNS_TIMEOUT: Duration = Duration::from_secs(5);
-/// Total configured-system-nameserver traversal budget.
+/// Total configured-system-nameserver traversal budget, shared across remaining servers.
 pub const SYSTEM_RESOLVER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Delays after the previous UDP send before the same question is resent.
+/// Retransmits stay inside the existing exchange deadline.
+const UDP_RETRANSMIT_DELAYS: [Duration; 2] =
+    [Duration::from_millis(1000), Duration::from_millis(1500)];
 
 /// One configured override: a hostname glob plus the resolver that should
 /// handle matching hosts.
@@ -61,6 +67,29 @@ pub enum OverrideResolver {
     },
 }
 
+/// Rewrite a hostname mask or host into the ASCII punycode form used on the
+/// wire, so `*.рф` and `*.xn--p1ai` match equally. ASCII labels (including
+/// wildcards) are kept unchanged; a label that cannot be IDNA-encoded is
+/// kept as written.
+pub fn normalize_pattern(pattern: &str) -> String {
+    if pattern.is_ascii() {
+        return pattern.to_owned();
+    }
+    pattern
+        .split('.')
+        .map(|label| {
+            if label.is_ascii() {
+                label.to_owned()
+            } else {
+                Label::from_utf8(label)
+                    .map(|encoded| encoded.to_ascii())
+                    .unwrap_or_else(|_| label.to_owned())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// Whether `host` matches the hostname glob `pattern`.
 ///
 /// `*` matches any run of characters including none; matching is
@@ -72,13 +101,21 @@ pub enum OverrideResolver {
 /// children of a domain never captures the bare parent domain itself; an
 /// operator who wants both lists both entries.
 ///
-/// Both inputs are compared as ASCII bytes without allocating lowercase copies.
-/// Hostnames are ASCII on the wire -- international names arrive punycode-encoded (`xn--...`) -- so byte-wise ASCII matching is exact, not an approximation.
+/// International masks and hosts are normalized to ASCII punycode (`xn--...`)
+/// first, so `*.рф` and `*.xn--p1ai` are equivalent; ASCII inputs are compared
+/// as bytes without allocating lowercase copies.
 ///
 /// Implementation: the classic greedy single-`*` backtracking walk over the
 /// two byte slices (two pointers; on a mismatch after a star, extend the
 /// star's match by one and retry). No regex or glob crates.
 pub fn matches(pattern: &str, host: &str) -> bool {
+    if pattern.is_ascii() && host.is_ascii() {
+        return matches_ascii(pattern, host);
+    }
+    matches_ascii(&normalize_pattern(pattern), &normalize_pattern(host))
+}
+
+fn matches_ascii(pattern: &str, host: &str) -> bool {
     let pattern = pattern.as_bytes();
     let host = host.as_bytes();
 
@@ -142,17 +179,23 @@ pub async fn resolve_via_dns_server(
     server: SocketAddr,
     listeners: &[SocketAddr],
 ) -> Result<ResolvedAnswer, DnsServerError> {
+    resolve_via_dns_server_within(question, server, listeners, PLAIN_DNS_TIMEOUT).await
+}
+
+async fn resolve_via_dns_server_within(
+    question: &Query,
+    server: SocketAddr,
+    listeners: &[SocketAddr],
+    budget: Duration,
+) -> Result<ResolvedAnswer, DnsServerError> {
     if crate::doh_client::is_onion(question) {
         return Err(DnsServerError::PlainDns(
             "onion names must not use a plain DNS resolver".into(),
         ));
     }
-    tokio::time::timeout(
-        PLAIN_DNS_TIMEOUT,
-        resolve_with_server(question, server, listeners),
-    )
-    .await
-    .map_err(|_| DnsServerError::Timeout(PLAIN_DNS_TIMEOUT))?
+    tokio::time::timeout(budget, resolve_with_server(question, server, listeners))
+        .await
+        .map_err(|_| DnsServerError::Timeout(budget))?
 }
 
 fn canonical_ip(ip: IpAddr) -> IpAddr {
@@ -269,11 +312,30 @@ async fn resolve_with_server(
         .await
         .map_err(|e| DnsServerError::PlainDns(format!("send DNS query: {e}")))?;
     let mut buf = vec![0; MAX_DNS_RESPONSE_BYTES];
+    let mut next_delay = UDP_RETRANSMIT_DELAYS.into_iter();
+    let mut resend_at = next_delay
+        .next()
+        .map(|delay| tokio::time::Instant::now() + delay);
     loop {
-        let n = socket
-            .recv(&mut buf)
-            .await
-            .map_err(|e| DnsServerError::PlainDns(format!("receive DNS response: {e}")))?;
+        let received = match resend_at {
+            Some(deadline) => {
+                match tokio::time::timeout_at(deadline, socket.recv(&mut buf)).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        socket.send(&query.bytes).await.map_err(|e| {
+                            DnsServerError::PlainDns(format!("resend DNS query: {e}"))
+                        })?;
+                        resend_at = next_delay
+                            .next()
+                            .map(|delay| tokio::time::Instant::now() + delay);
+                        continue;
+                    }
+                }
+            }
+            None => socket.recv(&mut buf).await,
+        };
+        let n =
+            received.map_err(|e| DnsServerError::PlainDns(format!("receive DNS response: {e}")))?;
         // Invalid or spoofed packets cannot trigger TCP or complete lookup.
         let Ok(message) = validate_response(&query, &buf[..n]) else {
             continue;
@@ -431,6 +493,7 @@ where
     Fut: std::future::Future<Output = Result<(), ProbeError>>,
 {
     tokio::time::timeout(SYSTEM_RESOLVER_TIMEOUT, async {
+        let started = tokio::time::Instant::now();
         let servers = config.await?;
         if servers.is_empty() {
             return Err(DnsServerError::SystemResolver(
@@ -458,8 +521,15 @@ where
                 Err(ProbeError::Transport(error)) => last_error = Some(error),
             }
         }
-        for server in usable {
-            match resolve_via_dns_server(question, server, listeners).await {
+        let total = usable.len();
+        for (index, server) in usable.into_iter().enumerate() {
+            let remaining_servers = (total - index) as u32;
+            let remaining = SYSTEM_RESOLVER_TIMEOUT.saturating_sub(started.elapsed());
+            let budget = (remaining / remaining_servers).min(PLAIN_DNS_TIMEOUT);
+            if budget.is_zero() {
+                break;
+            }
+            match resolve_via_dns_server_within(question, server, listeners, budget).await {
                 Ok(answer) if !temporary_response(&answer.message) => return Ok(answer),
                 Ok(_) => {
                     last_error = Some(DnsServerError::SystemResolver(

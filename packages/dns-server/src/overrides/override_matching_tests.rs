@@ -95,3 +95,33 @@ fn find_override_is_case_insensitive_on_host() {
     let found = find_override(&overrides, "FOO.EXAMPLE.COM").expect("case-insensitive match");
     assert_eq!(found.resolver, OverrideResolver::System);
 }
+
+#[test]
+fn unicode_masks_and_hosts_normalize_to_punycode() {
+    assert_eq!(normalize_pattern("*.рф"), "*.xn--p1ai");
+    assert_eq!(normalize_pattern("*.xn--p1ai"), "*.xn--p1ai");
+    assert_eq!(normalize_pattern("*"), "*");
+    assert_eq!(normalize_pattern("*.Example.COM"), "*.Example.COM");
+    assert_eq!(normalize_pattern("пример.рф"), "xn--e1afmkfd.xn--p1ai");
+}
+
+#[test]
+fn unicode_and_punycode_masks_match_the_same_punycode_host() {
+    // The host form `hostname_of` produces from a wire question.
+    let host = "xn--e1afmkfd.xn--p1ai";
+    assert!(matches("*.рф", host));
+    assert!(matches("*.xn--p1ai", host));
+    assert!(matches("*", host));
+    assert!(!matches("*.xn--p1ai", "example.com"));
+}
+
+#[test]
+fn direct_unicode_host_matches_punycode_mask() {
+    assert!(matches("*.xn--p1ai", "пример.рф"));
+    assert!(matches("*.рф", "пример.рф"));
+    let overrides = [override_with("*.рф", OverrideResolver::System)];
+    assert!(find_override(&overrides, "пример.рф").is_some());
+    // Ordinary ASCII names behave exactly as before.
+    assert!(matches("*.example.com", "www.example.com"));
+    assert!(!matches("*.рф", "www.example.com"));
+}
