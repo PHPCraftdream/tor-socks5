@@ -81,6 +81,45 @@ pub fn stream_prefs(iso: Option<&AccountIsolation>, country: Option<CountryCode>
     prefs
 }
 
+/// Routing policy for a Tor stream: client traffic obeys `tor.exit_country`
+/// strictly; internal checks may use any exit country.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamRoute {
+    /// Client traffic: must leave from the configured exit country.
+    Client,
+    /// Program's own checks: may leave from any country.
+    Internal,
+}
+
+impl super::TorTunnel {
+    /// Stream preferences for anonymous traffic under `route`.
+    pub fn stream_prefs_for_route(&self, route: StreamRoute) -> StreamPrefs {
+        match route {
+            StreamRoute::Client => stream_prefs(None, self.exit_country),
+            StreamRoute::Internal => StreamPrefs::new(),
+        }
+    }
+
+    /// Open a stream under `route` (`Client` applies strict `exit_country`,
+    /// `Internal` allows any country).
+    pub async fn connect_with_route(
+        &self,
+        host: &str,
+        port: u16,
+        route: StreamRoute,
+    ) -> super::Result<super::DataStream> {
+        let prefs = self.stream_prefs_for_route(route);
+        self.inner
+            .connect_with_prefs((host, port), &prefs)
+            .await
+            .map_err(|source| super::TorError::Connect {
+                host: host.to_string(),
+                port,
+                source,
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
