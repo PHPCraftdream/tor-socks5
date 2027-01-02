@@ -35,15 +35,6 @@ fn bracketed_if_ipv6(dial_host: &str) -> String {
     }
 }
 
-impl UrlTarget {
-    /// Host as it must appear in a URL authority: bracketed iff IPv6, with
-    /// no port. For rebuilding absolute redirect URLs; the wire `Host`
-    /// header value is `host_header`.
-    pub(crate) fn bracketed_host(&self) -> String {
-        bracketed_if_ipv6(&self.dial_host)
-    }
-}
-
 /// Parse an `https://` URL into a [`UrlTarget`].
 ///
 /// Fails with [`FetchError::InvalidUrl`] when the string does not parse as

@@ -392,3 +392,72 @@ async fn allow_flag_forwards_credentials_cross_origin() {
     assert!(log[1].2.contains("Authorization: Bearer tok\r\n"));
     assert!(log[1].2.contains("Cookie: sid=abc\r\n"));
 }
+
+#[tokio::test]
+async fn protocol_relative_redirect_goes_to_the_named_host_without_credentials() {
+    let mut srv = TestServer::new();
+    srv.add_origin("a.test", 443, vec![redirect("//b.test/list.txt")]);
+    srv.add_origin("b.test", 443, vec![ok("bridges")]);
+
+    let body = run_fetch(&srv, "https://a.test/bridges", false)
+        .await
+        .expect("protocol-relative redirect must reach the named host");
+    assert_eq!(body, "bridges");
+
+    let log = srv.requests();
+    assert_eq!(log.len(), 2);
+    assert_eq!((log[1].0.as_str(), log[1].1), ("b.test", 443));
+    assert!(log[1].2.contains("GET /list.txt "));
+    assert!(log[1].2.contains("Host: b.test\r\n"));
+    assert!(!log[1].2.contains("Authorization:"));
+    assert!(!log[1].2.contains("Cookie:"));
+}
+
+#[tokio::test]
+async fn exactly_max_redirects_is_followed_to_the_final_response() {
+    let mut srv = TestServer::new();
+    srv.add_origin("a.test", 443, vec![redirect("https://b.test/1")]);
+    srv.add_origin("b.test", 443, vec![redirect("https://c.test/2")]);
+    srv.add_origin("c.test", 443, vec![redirect("https://d.test/3")]);
+    srv.add_origin("d.test", 443, vec![ok("bridges")]);
+
+    let body = run_fetch(&srv, "https://a.test/start", false)
+        .await
+        .expect("three redirects must be followed");
+    assert_eq!(body, "bridges");
+
+    let log = srv.requests();
+    assert_eq!(log.len(), 4);
+    let hosts: Vec<&str> = log.iter().map(|(h, _, _)| h.as_str()).collect();
+    assert_eq!(hosts, ["a.test", "b.test", "c.test", "d.test"]);
+}
+
+#[tokio::test]
+async fn one_redirect_over_the_limit_is_too_many() {
+    let mut srv = TestServer::new();
+    srv.add_origin("a.test", 443, vec![redirect("https://b.test/1")]);
+    srv.add_origin("b.test", 443, vec![redirect("https://c.test/2")]);
+    srv.add_origin("c.test", 443, vec![redirect("https://d.test/3")]);
+    srv.add_origin("d.test", 443, vec![redirect("https://e.test/4")]);
+    srv.add_origin("e.test", 443, vec![ok("bridges")]);
+
+    let err = run_fetch(&srv, "https://a.test/start", false)
+        .await
+        .expect_err("four redirects must exceed MAX_REDIRECTS");
+    assert!(matches!(err, FetchError::TooManyRedirects), "got: {err}");
+    // Exactly MAX_REDIRECTS + 1 requests: the fourth redirect is not followed.
+    assert_eq!(srv.requests().len(), MAX_REDIRECTS + 1);
+}
+
+#[tokio::test]
+async fn redirect_to_non_https_scheme_is_rejected() {
+    let mut srv = TestServer::new();
+    srv.add_origin("a.test", 443, vec![redirect("http://b.test/x")]);
+    srv.add_origin("b.test", 443, vec![ok("bridges")]);
+
+    let err = run_fetch(&srv, "https://a.test/bridges", false)
+        .await
+        .expect_err("a non-https redirect target must be rejected");
+    assert!(matches!(err, FetchError::InvalidUrl(_)), "got: {err}");
+    assert_eq!(srv.requests().len(), 1);
+}
