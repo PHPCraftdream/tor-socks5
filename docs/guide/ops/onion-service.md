@@ -104,7 +104,17 @@ tor-socks5 onion remove <NICK> --yes           # delete the service and its key
   the identity, so an existing group (and its `bridges`) stays unless the
   flags state a new one, and an unstated `--bridges` keeps the count the
   entry already has.
-- **`remove`** requires `--yes`; there is no undo.
+- **`remove`** requires `--yes`; without it the command lists the `.onion`
+  address(es) it would erase, with `--yes` it erases them and reports what it
+  destroyed; there is no undo. A name whose entry is already gone (for example
+  after a remote `mcp-jack` `onion_remove`) still erases the key copy its
+  keystore kept, so a later service with that nickname gets a new address
+  instead of the old key's. A name with neither an entry nor a key copy is
+  reported as not found. The listed addresses cover every copy under the name:
+  the entry's address first, then the process keystore's, then the bridge
+  groups'; only a final `--yes` runs the removal, nothing changes before it.
+  A key that never reached a keystore copy (a service that never started) is
+  gone with its entry.
 - **The file holds secret keys.** Keep it private, back it up with the same
   care as a private key. On Unix it is written with mode `0600`; it is in
   `.gitignore`. Whoever has the `key` can publish the address.
@@ -114,7 +124,8 @@ tor-socks5 onion remove <NICK> --yes           # delete the service and its key
   (the file arti reads; a service in a bridge group uses the keystore under
   `arti-data/group-<name>/state/` instead). A key that an older version left in the keystore
   without a file entry is adopted at the first start and moves into the
-  file, so the address stays.
+  file, so the address stays. Removing a name erases that copy too, even when
+  the services file has no entry for it any more.
 - **Lock:** while the server runs and any onion service is active, it holds
   the keystore lock and writes the services file. `onion new`, `import` and
   `remove` then refuse with a "stop tor-socks5 first" message; `onion list`,

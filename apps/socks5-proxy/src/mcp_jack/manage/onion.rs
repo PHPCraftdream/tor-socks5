@@ -654,4 +654,48 @@ mod tests {
         };
         assert!(validate_active_collision(&[legacy], &forbidden).is_ok());
     }
+    #[cfg(feature = "onion-service")]
+    #[test]
+    fn remote_remove_keeps_the_key_until_the_cli_cleans_it() {
+        use tor_socks5::onion::keys;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.ktav");
+        invoke(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web", "ports":["80=127.0.0.1:8080"]}),
+        )
+        .unwrap();
+        let keystore = crate::config::arti_keystore_dir(&path);
+        let entries = Config::read_onion_services(&path).unwrap();
+        let prepared = keys::prepare_all(Some(&path), &keystore, &entries);
+        let old_address = prepared[0].address.clone().expect("identity settled");
+
+        invoke(&path, Action::OnionRemove, json!({"nickname":"web"})).unwrap();
+        let nick = keys::nickname("web").expect("nickname");
+        assert!(
+            keys::identity_exists(&path, &keystore, &nick).expect("identity check"),
+            "the remote removal leaves the keystore copy"
+        );
+
+        let removed =
+            keys::remove_service_reporting(&path, &keystore, "web").expect("machine cleanup");
+        assert_eq!(removed.address(), Some(old_address.as_str()));
+        assert!(
+            !keys::identity_exists(&path, &keystore, &nick).expect("identity check"),
+            "the machine cleanup erased the key"
+        );
+
+        invoke(
+            &path,
+            Action::OnionAdd,
+            json!({"nickname":"web", "ports":["80=127.0.0.1:8080"]}),
+        )
+        .unwrap();
+        let entries = Config::read_onion_services(&path).unwrap();
+        let prepared = keys::prepare_all(Some(&path), &keystore, &entries);
+        let new_address = prepared[0].address.clone().expect("identity settled again");
+        assert_ne!(new_address, old_address, "the old key is gone");
+    }
 }
