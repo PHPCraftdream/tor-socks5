@@ -294,8 +294,11 @@ The server paces this:
   doubling to 5 minutes) is spread by ±20 %. Services start in the order of
   the services file (best effort).
 - **Stream limits:** 32–256 concurrent forwarded streams per service; each service
-  has 16 concurrent circuit handlers, with up to 16 streams per circuit (and
-  up to 512 forwarded streams across all hosts in the process). If a service's
+  has 128 concurrent circuit handlers, with up to 16 streams per circuit (and
+  up to 512 forwarded streams across all hosts in the process). When all 128
+  circuit slots are occupied, the circuit that has been idle longest with no
+  active streams is closed to admit a new one; circuits with active streams are
+  never cut. If a service's
   stream permits are all occupied, waiting for one is limited to **10 s**. Each connect to the local target has a separate **10 s
   timeout** covering hostname resolution and every returned address; a refused
   or timed-out target closes that stream only.
@@ -466,7 +469,7 @@ services: [
   see the "Onion services" section of the README for the exact wording.
 - **`tor.circuit_hops: 2` disables vanguards client-wide** with one startup warning. An enabled service explicitly set to `circuit_hops: 2` or `3` does the same, including inherited bridge-group settings; explicit shortening wins over normal Auto Lite hosting defaults. Ordinary exit circuits remain three hops.
 - **At most 512 concurrent forwarded streams across the process, 32–256
-  per service, with 16 concurrent circuit handlers per service and at most
+  per service, with 128 concurrent circuit handlers per service and at most
   16 streams per circuit**; each connect to the local target has a **10 s timeout**, and
   a refused or timed-out target closes that stream only. A stream with no
   activity in either direction for 300 s, including while writing or flushing,
@@ -474,4 +477,7 @@ services: [
   still reaches the other side; keep-alives should arrive more often than
   every 300 s.
 - **Idle circuits:** a circuit with no active streams expires after 300 s.
-  This is separate from the per-stream inactivity timeout above.
+  This is separate from the per-stream inactivity timeout above. When all 128
+  circuit slots are occupied, the longest-idle circuit with no active streams
+  is closed early to admit a new one, while circuits with active streams are
+  never closed.

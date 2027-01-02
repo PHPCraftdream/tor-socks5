@@ -1,7 +1,7 @@
 #[tokio::test(start_paused = true)]
 async fn circuit_idle_deadline_is_not_reset_by_repeated_request_waits() {
-    let (_sender, receiver) = watch::channel((0, tokio::time::Instant::now()));
-    let mut idle = std::pin::pin!(wait_for_idle(receiver));
+    let activity = CircuitActivity::new(Arc::new(tokio::sync::Notify::new()));
+    let mut idle = std::pin::pin!(wait_for_idle(activity.clone()));
     let started = tokio::time::Instant::now();
 
     tokio::time::timeout(CIRCUIT_IDLE_TIMEOUT + Duration::from_secs(1), async {
@@ -22,8 +22,8 @@ async fn circuit_idle_deadline_is_not_reset_by_repeated_request_waits() {
 
 #[tokio::test(start_paused = true)]
 async fn circuit_idle_deadline_is_persistent_and_active_forwarding_restarts_it() {
-    let (sender, receiver) = watch::channel((0, tokio::time::Instant::now()));
-    let mut idle = std::pin::pin!(wait_for_idle(receiver));
+    let activity = CircuitActivity::new(Arc::new(tokio::sync::Notify::new()));
+    let mut idle = std::pin::pin!(wait_for_idle(activity.clone()));
     assert!(futures::poll!(&mut idle).is_pending());
 
     // Request-loop churn does not create a new timer or move the deadline.
@@ -31,7 +31,7 @@ async fn circuit_idle_deadline_is_persistent_and_active_forwarding_restarts_it()
     assert!(futures::poll!(&mut idle).is_pending());
 
     // Starting a forward holds the circuit active past its idle deadline.
-    let forwarding = CircuitActivityGuard::new(sender.clone());
+    let forwarding = activity.try_start_request().expect("not evicted");
     tokio::time::advance(Duration::from_secs(2)).await;
     assert!(futures::poll!(&mut idle).is_pending());
 
@@ -48,6 +48,8 @@ async fn circuit_idle_deadline_is_persistent_and_active_forwarding_restarts_it()
 
 use super::*;
 use crate::host::status;
+use std::collections::HashMap;
+use tor_hsservice::StreamRequest;
 
 fn ports(entries: &[(u16, &str)]) -> HashMap<u16, String> {
     entries.iter().map(|(p, t)| (*p, t.to_string())).collect()
@@ -227,9 +229,10 @@ async fn connect_to_target_tries_later_addresses_within_one_budget() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn idle_circuit_handlers_expire_and_reclaim_all_sixteen_slots() {
+async fn idle_circuit_handlers_expire_and_reclaim_all_slots() {
     let mut handlers = tokio::task::JoinSet::new();
     for _ in 0..MAX_CONCURRENT_CIRCUITS {
+        let activity = CircuitActivity::new(Arc::new(tokio::sync::Notify::new()));
         handlers.spawn(serve_stream_requests(
             futures::stream::pending::<StreamRequest>(),
             Arc::new(HashMap::new()),
@@ -237,6 +240,7 @@ async fn idle_circuit_handlers_expire_and_reclaim_all_sixteen_slots() {
             Arc::new(Semaphore::new(1)),
             Arc::new(std::sync::Mutex::new(None)),
             CancellationToken::new(),
+            activity,
             None,
         ));
     }
@@ -273,6 +277,7 @@ async fn an_idle_serving_future_drops_its_request_stream_at_the_fixed_deadline()
         let _ = &receiver;
         std::task::Poll::Pending::<Option<StreamRequest>>
     });
+    let activity = CircuitActivity::new(Arc::new(tokio::sync::Notify::new()));
     let mut serving = std::pin::pin!(serve_stream_requests(
         requests,
         Arc::new(HashMap::new()),
@@ -280,6 +285,7 @@ async fn an_idle_serving_future_drops_its_request_stream_at_the_fixed_deadline()
         Arc::new(Semaphore::new(1)),
         Arc::new(std::sync::Mutex::new(None)),
         CancellationToken::new(),
+        activity,
         None,
     ));
     assert!(!sender.is_closed(), "stream is held before the deadline");
