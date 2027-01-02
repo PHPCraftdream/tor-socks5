@@ -222,55 +222,25 @@ pub(super) async fn phase_validate(ctx: &mut RunContext<'_>) -> Result<()> {
     };
     let upstream_egress = egress.is_some();
 
-    // The shared live route maps are allocated once when the `RunContext` is
-    // built. The validator installed below is immutable, so it holds clones of
-    // the same `Arc`s; before `phase_bootstrap` the maps are empty, so the
-    // retained-scope check sees nothing retained (nothing is retained).
-    let validator_pre_scopes = ctx.pre_scopes_live.clone();
-    let validator_post_pools = ctx.post_pools_live.clone();
-
     let auth_state = if users.users.is_empty() {
         None
     } else {
-        // The publication validator re-checks route compatibility for every
-        // candidate registry before it becomes the live snapshot (initial
-        // publication, periodic reload, TOFU write-back). It is configured
-        // once, immutably, on the persistent state before that state is
-        // published to the runtime; the worker performs no validation of its
-        // own. No candidate content is ever logged.
-        let dns_enabled = cfg.dns_server.enabled && !upstream_egress;
-        let validator_cfg = cfg.clone();
-        let validator_path = ctx.config_path.clone();
-        let validator_pt = ctx.pt_binary.clone();
-        let validator: auth::PublicationValidator = Arc::new(move |users| {
-            tor_socks5_runtime::tor_setup::validate_owner_routes(
-                &validator_cfg,
-                users,
-                &validator_path,
-                &validator_pt,
-            )?;
-            validate_account_routes(
-                users,
-                validator_cfg.pre_proxies.as_ref(),
-                validator_cfg.post_proxies.as_ref(),
-                dns_enabled,
-                upstream_egress,
-            )?;
-            // Live retained-scope check: clones of the same maps the owner
-            // registry and the Tor egress share (not the owners).
-            crate::route::validate_retained_route_pools(
-                users,
-                validator_cfg.pre_proxies.as_ref(),
-                validator_cfg.post_proxies.as_ref(),
-                &validator_pre_scopes,
-                validator_post_pools.scope_map(),
-            )?;
-            Ok(())
-        });
+        // The checks run for every candidate registry before it becomes the
+        // live snapshot (startup, periodic reload, TOFU write-back). They are
+        // installed before the state is published to the runtime.
+        let checks = crate::publication_checks::PublicationChecks {
+            config: cfg.clone(),
+            config_path: ctx.config_path.clone(),
+            pt_binary: ctx.pt_binary.clone(),
+            dns: cfg.dns_server.enabled && !upstream_egress,
+            upstream: upstream_egress,
+            pre_scopes: ctx.pre_scopes_live.clone(),
+            post_pools: ctx.post_pools_live.clone(),
+        };
         let state = AuthState::build_persistent(&users, users_path.clone())
             .context("building auth state")?;
-        let state = state
-            .with_publication_validator(validator)
+        let state = checks
+            .install(state)
             .context("installing publication validator")?;
         info!(
             path = %users_path.display(),

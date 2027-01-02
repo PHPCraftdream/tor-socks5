@@ -39,11 +39,11 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use tokio::sync::{OwnedRwLockReadGuard, RwLock as AsyncRwLock};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use persist_lock::PathLock;
@@ -87,6 +87,17 @@ const DUMMY_PHC: &str = concat!(
     "AAAAAAAAAAAAAAAAAAAAAA$",
     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 );
+
+/// Force a full users-file parse at least this often (about 6 minutes at
+/// the 3 s refresh period); raw bytes are compared exactly on every tick.
+const FULL_PARSE_EVERY_TICKS: u32 = 120;
+
+/// Raw bytes of the users file as of the last full successful parse and
+/// how many refresh ticks have skipped parsing it since.
+struct ProcessedFile {
+    bytes: Vec<u8>,
+    ticks: u32,
+}
 
 // Test-only thread-local counter of dummy PHC verifications issued for
 // unknown or disabled accounts. Lets regression tests prove, without
@@ -266,6 +277,12 @@ pub struct AuthState {
     /// poll/reload, TOFU). `None` for unmanaged states; the server sets
     /// it once at startup, after the effective egress is known.
     publication_validator: Option<PublicationValidator>,
+    /// Raw-bytes memo of the last fully processed users file, so a
+    /// byte-identical refresh skips lock, parse and compare entirely.
+    processed_file: Mutex<Option<ProcessedFile>>,
+    /// Test-only: number of full users-file parses done by refreshes.
+    #[cfg(test)]
+    parse_count: std::sync::atomic::AtomicUsize,
     /// Test-only hook invoked just before the registry save inside
     /// `resolve_init`, letting tests block a save or inject a save
     /// failure to force deterministic interleavings and error paths.
@@ -316,6 +333,9 @@ impl AuthState {
             server_secret,
             users_path,
             publication_validator: None,
+            processed_file: Mutex::new(None),
+            #[cfg(test)]
+            parse_count: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             save_hook: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -565,22 +585,103 @@ impl AuthState {
     /// stay admitted, and nothing waits for them.
     /// Only for blocking threads, like [`reload`](Self::reload).
     pub fn reload_with_validation(&self) -> Result<()> {
+        self.reload_inner(true)
+    }
+
+    /// Periodic background refresh variant of
+    /// [`reload_with_validation`](Self::reload_with_validation): returns as
+    /// soon as the new snapshot is visible without draining. It keeps the
+    /// current admission gate (no replacement), so leases admitted before a
+    /// periodic publication remain counted for a later explicit
+    /// [`reload`](Self::reload)/[`reload_with_validation`](Self::reload_with_validation)
+    /// to wait for. Only for blocking threads, like the others.
+    pub fn reload_with_validation_nowait(&self) -> Result<()> {
+        self.reload_inner(false)
+    }
+
+    /// Reads the raw users file into memory; a missing file is `None`
+    /// (an empty registry, matching [`UsersConfig::load`] semantics).
+    fn read_users_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Replaces the raw-bytes memo; `None` clears it.
+    fn set_processed(&self, processed: Option<ProcessedFile>) {
+        let mut memo = self
+            .processed_file
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *memo = processed;
+    }
+
+    fn reload_inner(&self, wait_for_drain: bool) -> Result<()> {
         let path = self
             .users_path
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("registry path is not set"))?;
+        let raw = Self::read_users_bytes(path)?.unwrap_or_default();
+        {
+            let mut memo = self
+                .processed_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(processed) = memo.as_mut() {
+                if processed.bytes == raw && processed.ticks + 1 < FULL_PARSE_EVERY_TICKS {
+                    processed.ticks += 1;
+                    return Ok(());
+                }
+            }
+            // A full parse is required; drop any stale memo first so a
+            // failed attempt never leaves one that skips restored bytes.
+            *memo = None;
+        }
         let file_lock = PathLock::acquire_bounded(path, persist_lock::CLI_LOCK_WAIT)?;
         let publication = self.publishing();
-        let config = UsersConfig::load(path)?;
+        persist_lock::cleanup_temp_files(path);
+        #[cfg(test)]
+        self.parse_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (config, processed_bytes) = match Self::read_users_bytes(path)? {
+            Some(bytes) => {
+                let config = UsersConfig::parse_raw(&bytes)
+                    .with_context(|| format!("parsing users file {}", path.display()))?;
+                (config, bytes)
+            }
+            None => (UsersConfig::default(), Vec::new()),
+        };
         let unchanged = self.users.read().expect("auth users lock poisoned").users == config.users;
         if unchanged {
+            self.set_processed(Some(ProcessedFile {
+                bytes: processed_bytes,
+                ticks: 0,
+            }));
             return Ok(());
         }
         self.validate_candidate(&config)?;
-        let (_, retired) = self.publish_and_retire(config);
+        let retired = if wait_for_drain {
+            let (_, retired) = self.publish_and_retire(config);
+            Some(retired)
+        } else {
+            // Periodic publication keeps the current gate so leases a later
+            // explicit reload must wait for are never dropped here.
+            self.publish(config);
+            None
+        };
+        // Memoize exactly the bytes that were parsed, before releasing the
+        // locks: no second read can observe a different file version.
+        self.set_processed(Some(ProcessedFile {
+            bytes: processed_bytes,
+            ticks: 0,
+        }));
         drop(publication);
         drop(file_lock);
-        drain(&retired);
+        if let Some(retired) = retired {
+            drain(&retired);
+        }
         Ok(())
     }
 
@@ -660,6 +761,9 @@ impl AuthState {
                 .is_some_and(|u| u.is_enabled && u.hash == entry.hash_snapshot)
         });
         let retired = std::mem::replace(users, snapshot);
+        // Any publication (including TOFU/init and test replacement)
+        // invalidates the raw-bytes memo.
+        self.set_processed(None);
         (generation, retired)
     }
 
@@ -883,5 +987,7 @@ impl AuthState {
 
 #[cfg(test)]
 mod contract_tests;
+#[cfg(test)]
+mod refresh_tests;
 #[cfg(test)]
 mod tests;
