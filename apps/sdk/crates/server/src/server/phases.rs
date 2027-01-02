@@ -18,7 +18,6 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 use crate::dns_wiring::{convert_custom_doh_providers, convert_dns_overrides, dns_cache_path};
-use crate::route::validate_account_routes;
 use crate::startup::{ensure_bridges_file, warn_enabled_onion_services_with_upstream};
 use crate::validation::{load_users, validate, UpstreamOverrides};
 use tor_socks5_runtime::arti_observability::ObservationSink;
