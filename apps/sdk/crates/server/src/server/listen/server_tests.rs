@@ -463,7 +463,8 @@ async fn failed_upstream_connection_counts_once_in_real_accept_loop() {
     let _ = client.read_to_end(&mut rest).await;
     let snapshot = counters.snapshot_and_reset();
     assert_eq!(snapshot.connect_failed, 1);
-    assert_eq!(snapshot.other_errors, 0);
+    // A connect failure is also counted once under its kind.
+    assert_eq!(snapshot.other_errors, 1);
     handle.abort();
     upstream_task.abort();
 }
