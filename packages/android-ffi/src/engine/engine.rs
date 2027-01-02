@@ -781,6 +781,7 @@ async fn engine_async(
             "parallel bridge warm-up started in background"
         );
         tokio::spawn(async move {
+            let epoch = rotation::WARM_GATE.epoch();
             let pool = tokio::select! {
                 biased;
                 _ = warm_stop_rx.changed() => {
@@ -813,7 +814,9 @@ async fn engine_async(
                     .iter()
                     .map(|(bridge, _)| bridge.clone())
                     .collect();
-                crate::set_active_bridges(warm_health.config_path.as_deref(), &warmed);
+                rotation::WARM_GATE.publish_if_current(epoch, || {
+                    crate::set_active_bridges(warm_health.config_path.as_deref(), &warmed)
+                });
             }
             info!(
                 warmed = pool.warmed.len(),
@@ -930,6 +933,8 @@ mod egress;
 mod handoff;
 #[path = "relay/mod.rs"]
 mod relay;
+#[path = "rotation/mod.rs"]
+mod rotation;
 #[path = "engine_source_filter.rs"]
 mod source_filter;
 #[path = "session/verify.rs"]
@@ -983,3 +988,7 @@ mod session_auth_peer_tests;
 #[cfg(test)]
 #[path = "tests/session/pipeline_flush_tests.rs"]
 mod session_pipeline_flush_tests;
+
+#[cfg(test)]
+#[path = "tests/rotation/mod.rs"]
+mod rotation_tests;

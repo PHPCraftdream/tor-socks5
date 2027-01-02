@@ -193,6 +193,8 @@ pub(crate) async fn run(
             Action::Reset => {
                 // DNS answers describe the network we may have left.
                 bridge_probe::flush_dns_cache();
+                // Before the channels close: a warm-up in flight may not publish them.
+                super::super::rotation::WARM_GATE.invalidate();
                 match tunnel.terminate_all_channels() {
                     Ok(()) => info!("channels reset"),
                     Err(error) => warn!(%error, "channel reset failed"),
