@@ -69,7 +69,11 @@ where
             let mut networking = Box::pin(networking);
             let stop_prefetch = CancellationToken::new();
             let mut expiry = Box::pin(pool.expire_idle());
-            tokio::pin!(opening);
+            let open_cancel = CancellationToken::new();
+            let mut opening = Box::pin(crate::query_statistics::with_shutdown(
+                open_cancel.clone(),
+                opening,
+            ));
             // Retain the same open future through shutdown. Late replies go
             // directly to the drain, bypassing publication and prefetch.
             let startup = tokio::select! {
@@ -81,6 +85,7 @@ where
             };
             let mut worker = match startup {
                 Err(result) => {
+                    open_cancel.cancel();
                     drop(networking);
                     drop(expiry);
                     drop(refresh_ctx);

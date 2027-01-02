@@ -52,6 +52,47 @@ fn parse_rejects_malformed_names() {
 }
 
 #[test]
+fn read_existing_treats_only_not_found_as_missing() {
+    let dir = tmp_dir();
+    let missing = dir.join("missing.ktav");
+    assert_eq!(read_existing(&missing).unwrap(), None);
+
+    let present = dir.join("present.ktav");
+    fs::write(&present, "hello").unwrap();
+    assert_eq!(read_existing(&present).unwrap().as_deref(), Some("hello"));
+
+    let invalid = dir.join("invalid.ktav");
+    fs::write(&invalid, [0xff, 0xfe]).unwrap();
+    assert!(
+        read_existing(&invalid).is_err(),
+        "invalid UTF-8 is an error, not a missing file"
+    );
+
+    let folder = dir.join("a-directory");
+    fs::create_dir_all(&folder).unwrap();
+    assert!(
+        read_existing(&folder).is_err(),
+        "a directory is an error, not a missing file"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_atomic_publishes_and_leaves_no_temp() {
+    let dir = tmp_dir();
+    let target = dir.join("store.log");
+    write_atomic(&target, "body").unwrap();
+    assert_eq!(read_existing(&target).unwrap().as_deref(), Some("body"));
+    assert_eq!(
+        fs::read_dir(&dir).unwrap().count(),
+        2,
+        "target and permanent templock only"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn guard_finish_publishes_and_leaves_no_temp() {
     let dir = tmp_dir();
     let target = dir.join("store.log");

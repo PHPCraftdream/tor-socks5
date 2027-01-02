@@ -117,9 +117,25 @@ pub(super) struct Store {
     batch_commits: Option<mpsc::UnboundedSender<usize>>,
 }
 
-fn utc_second() -> i64 {
+pub(super) fn utc_second() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
+
+/// Reopen marker: persisted clock is ahead of UTC; wait, never reset it.
+#[derive(Debug)]
+pub(super) struct FutureHighwater {
+    pub(super) highwater: i64,
+}
+
+impl std::fmt::Display for FutureHighwater {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(
+            "persisted statistics highwater is in the future; restore refused until UTC catches up",
+        )
+    }
+}
+
+impl std::error::Error for FutureHighwater {}
 
 /// Owner-only (0600) statistics database on Unix. New files use `create_new`
 /// with mode 0600, so no wider mode ever exists. An existing regular file is
@@ -231,7 +247,7 @@ impl Store {
         if highwater > now {
             let diagnostic = "persisted statistics highwater is in the future; restore refused until UTC catches up";
             connection.execute("UPDATE meta SET last_error=?1 WHERE id=1", [diagnostic])?;
-            return Err(anyhow!(diagnostic));
+            return Err(FutureHighwater { highwater }.into());
         }
         // v1 saved was cumulative processed batches, including excluded receipts.
         // Historical insertion/expiry cannot be reconstructed after pruning; retain
@@ -719,6 +735,7 @@ fn restored_health(connection: &Connection) -> Result<(u64, u64, u64, u64, u64, 
     Ok((accepted, saved, dropped, unsaved, expired, error))
 }
 
+#[cfg(test)]
 pub(super) fn run(
     paths: StatisticsPaths,
     rx: mpsc::Receiver<Command>,

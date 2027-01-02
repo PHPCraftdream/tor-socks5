@@ -47,6 +47,7 @@ pub use dir::{parent_dir, sync_parent_dir};
 pub use ktav_patch::{render_update, render_update_with_defaults};
 pub use path_lock::{PathLock, CLI_LOCK_WAIT, POOL_LOCK_WAIT};
 pub use temp::{
-    cleanup_temp_files, cleanup_temp_files_with, parse_temp_name, remove_temp_if_unlocked,
-    temp_file_name, temp_path_for, PublishReport, TempFileGuard,
+    cleanup_temp_files, cleanup_temp_files_with, parse_temp_name, read_existing,
+    remove_temp_if_unlocked, temp_file_name, temp_path_for, write_atomic, PublishReport,
+    TempFileGuard,
 };

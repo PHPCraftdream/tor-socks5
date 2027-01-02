@@ -26,7 +26,6 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
 
 use anyhow::{Context, Result};
 use bridge_line::BridgeLine;
@@ -77,7 +76,6 @@ mod config_text;
 mod settings_write;
 pub use config_text::ConfigFile;
 pub use settings_write::SettingUnchanged;
-pub(crate) static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Startup settings. Load with [`Config::load_with_override`], save with
 /// [`Config::write`]. Omitted sections use their defaults.
@@ -909,7 +907,8 @@ impl Config {
     /// An existing file is edited in place (only the changed values), so the
     /// comments the operator wrote in it stay.
     pub(crate) fn write_main(&self, path: &Path) -> Result<()> {
-        let old = fs::read_to_string(path).ok();
+        let old = persist_lock::read_existing(path)
+            .with_context(|| format!("read config {}", path.display()))?;
         let body = persist_lock::render_update(old.as_deref(), self, "")
             .context("serialise config to Ktav")?;
         bridges_file::write_atomic(path, &body)

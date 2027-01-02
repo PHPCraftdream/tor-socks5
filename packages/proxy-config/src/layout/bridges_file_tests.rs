@@ -272,6 +272,40 @@ fn fresh_files_are_owner_only_and_the_header_keeps_comments() {
 }
 
 #[test]
+fn write_bridges_refuses_to_overwrite_an_unreadable_file() {
+    let dir = tmp_dir("unreadable-pool");
+    let path = dir.join("tor-socks5.ktav");
+    let pool_path = Config::bridges_path(&path);
+    fs::write(&pool_path, [0xff, 0xfe]).unwrap();
+
+    let error = format!("{:#}", Config::default().write_bridges(&path).unwrap_err());
+    assert!(error.contains("tor-socks5.bridges.ktav"), "{error}");
+    assert_eq!(
+        fs::read(&pool_path).unwrap(),
+        [0xff, 0xfe],
+        "an unreadable file must not be overwritten"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_write_refuses_to_overwrite_an_unreadable_main_config() {
+    let dir = tmp_dir("unreadable-main");
+    let path = dir.join("tor-socks5.ktav");
+    Config::default().write(&path).unwrap();
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+
+    let error = format!("{:#}", Config::default().write(&path).unwrap_err());
+    assert!(error.contains("read config"), "{error}");
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        [0xff, 0xfe],
+        "an unreadable file must not be overwritten"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_rewrite_of_the_main_config_keeps_the_comments() {
     let dir = tmp_dir("main-comments");
     let path = dir.join("tor-socks5.ktav");

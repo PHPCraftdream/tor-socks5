@@ -393,14 +393,26 @@ fn write_backup(path: &Path, src: &str) -> Result<PathBuf> {
         let mut candidate_name = name.to_os_string();
         candidate_name.push(format!(".bak-{n}"));
         let backup = path.with_file_name(candidate_name);
-        let publication = if is_test_fault("backup-publication") {
-            Err(std::io::Error::other("injected backup-publication failure"))
-        } else {
-            fs::hard_link(&stage, &backup)
-        };
-        match publication {
+        if is_test_fault("backup-publication") {
+            return Err(std::io::Error::other("injected backup-publication failure")).with_context(
+                || {
+                    format!(
+                        "publishing backup {} from staging file {}",
+                        backup.display(),
+                        stage.display()
+                    )
+                },
+            );
+        }
+        match backup_hard_link(&stage, &backup) {
             Ok(()) => return Ok(backup),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // Filesystems without hard links (FAT/exFAT): write the copy itself.
+            Err(_) => {}
+        }
+        match publish_backup_copy(path, src, &backup) {
+            Ok(true) => return Ok(backup),
+            Ok(false) => continue,
             Err(error) => {
                 return Err(error).with_context(|| {
                     format!(
@@ -413,6 +425,72 @@ fn write_backup(path: &Path, src: &str) -> Result<PathBuf> {
         }
     }
     unreachable!("an unbounded range yields a free backup name")
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BACKUP_LINK_FAULT: std::cell::Cell<Option<std::io::ErrorKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn backup_hard_link(stage: &Path, backup: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(kind) = BACKUP_LINK_FAULT.with(|slot| slot.get()) {
+        return Err(std::io::Error::new(kind, "injected hard link failure"));
+    }
+    fs::hard_link(stage, backup)
+}
+
+/// Create `backup` exclusively and write `src` into it, for filesystems that
+/// refuse hard links. `Ok(false)` means `backup` already exists. A failed
+/// write removes the partial file.
+fn publish_backup_copy(path: &Path, src: &str, backup: &Path) -> Result<bool> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(backup) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "creating backup {} next to {}",
+                    backup.display(),
+                    path.display()
+                )
+            })
+        }
+    };
+    let written = write_backup_copy(&mut file, src, backup);
+    drop(file);
+    if let Err(error) = written {
+        let _ = fs::remove_file(backup);
+        return Err(error);
+    }
+    Ok(true)
+}
+
+fn write_backup_copy(file: &mut fs::File, src: &str, backup: &Path) -> Result<()> {
+    if is_test_fault("backup-copy-partial") {
+        file.write_all(&src.as_bytes()[..src.len() / 2])
+            .with_context(|| format!("partially writing backup {}", backup.display()))?;
+        bail!(
+            "injected backup-copy-partial failure at {}",
+            backup.display()
+        );
+    }
+    file.write_all(src.as_bytes())
+        .with_context(|| format!("writing backup {}", backup.display()))?;
+    if is_test_fault("backup-copy-sync") {
+        bail!("injected backup-copy-sync failure at {}", backup.display());
+    }
+    file.sync_all()
+        .with_context(|| format!("syncing backup {}", backup.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

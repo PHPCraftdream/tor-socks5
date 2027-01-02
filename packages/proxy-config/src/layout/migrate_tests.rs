@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{migrate_config, MigrationOutcome, MIGRATE_FAULT, PREFLIGHT};
+use super::{migrate_config, MigrationOutcome, BACKUP_LINK_FAULT, MIGRATE_FAULT, PREFLIGHT};
 use crate::bridges_file::{HEADER as BRIDGES_HEADER, OLD_HEADER as BRIDGES_OLD_HEADER};
 use crate::onion_file::{HEADER as ONION_HEADER, OLD_HEADER as ONION_OLD_HEADER};
 use crate::Config;
@@ -471,6 +471,82 @@ fn backups_never_overwrite_each_other() {
         assert_eq!(mode & 0o777, 0o600, "the backup is private");
     }
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hard_link_failure_copies_the_backup() {
+    use std::io::ErrorKind;
+    for kind in [ErrorKind::Unsupported, ErrorKind::PermissionDenied] {
+        let dir = tmp_dir("link-fallback");
+        let path = dir.join("tor-socks5.ktav");
+        let old = old_config();
+        fs::write(&path, &old).unwrap();
+        BACKUP_LINK_FAULT.with(|slot| slot.set(Some(kind)));
+        let result = migrate_config(&path);
+        BACKUP_LINK_FAULT.with(|slot| slot.set(None));
+        let report = migrated(result.unwrap());
+        assert_eq!(report.backup, dir.join("tor-socks5.ktav.bak-1"));
+        assert_eq!(fs::read_to_string(&report.backup).unwrap(), old);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&report.backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the backup is private");
+        }
+        let names = file_names(&dir);
+        assert!(
+            names.iter().all(|name| !name.contains(".bak-stage-")),
+            "{names:?}"
+        );
+        assert!(Config::from_file(&path).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn hard_link_failure_skips_existing_backup_names() {
+    let dir = tmp_dir("link-fallback-next");
+    let path = dir.join("tor-socks5.ktav");
+    let old = old_config();
+    fs::write(&path, &old).unwrap();
+    fs::write(dir.join("tor-socks5.ktav.bak-1"), "earlier backup").unwrap();
+    BACKUP_LINK_FAULT.with(|slot| slot.set(Some(std::io::ErrorKind::Unsupported)));
+    let result = migrate_config(&path);
+    BACKUP_LINK_FAULT.with(|slot| slot.set(None));
+    let report = migrated(result.unwrap());
+    assert_eq!(report.backup, dir.join("tor-socks5.ktav.bak-2"));
+    assert_eq!(fs::read_to_string(&report.backup).unwrap(), old);
+    assert_eq!(
+        fs::read_to_string(dir.join("tor-socks5.ktav.bak-1")).unwrap(),
+        "earlier backup"
+    );
+    let names = file_names(&dir);
+    assert!(
+        names.iter().all(|name| !name.contains(".bak-stage-")),
+        "{names:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_backup_copy_removes_the_partial_file_and_stage() {
+    for point in ["backup-copy-partial", "backup-copy-sync"] {
+        let dir = tmp_dir(point);
+        let path = dir.join("tor-socks5.ktav");
+        let old = old_config();
+        fs::write(&path, &old).unwrap();
+        BACKUP_LINK_FAULT.with(|slot| slot.set(Some(std::io::ErrorKind::Unsupported)));
+        MIGRATE_FAULT.with(|slot| slot.set(Some(point)));
+        let result = migrate_config(&path);
+        MIGRATE_FAULT.with(|slot| slot.set(None));
+        BACKUP_LINK_FAULT.with(|slot| slot.set(None));
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains(point), "{error}");
+        assert!(error.contains("tor-socks5.ktav.bak-1"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), old.as_bytes());
+        assert_eq!(file_names(&dir), ["tor-socks5.ktav"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// The migrated main file keeps the section header comment that the old
