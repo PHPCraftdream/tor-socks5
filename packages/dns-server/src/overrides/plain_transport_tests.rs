@@ -534,3 +534,88 @@ async fn partial_tcp_frame_deadline_closes_owned_stream() {
     let (result, ()) = tokio::join!(exchange, peer);
     assert!(result.is_err());
 }
+
+#[tokio::test]
+async fn lost_first_udp_datagram_is_retransmitted_and_answered() {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let server = socket.local_addr().unwrap();
+    let q = question(RecordType::A);
+    let upstream = async {
+        let mut buf = [0; 512];
+        let (n, peer) = socket.recv_from(&mut buf).await.unwrap();
+        let dropped = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(dropped.queries, vec![q.clone()]);
+        // Drop the first datagram, then let the retransmit timer fire.
+        tokio::time::pause();
+        tokio::time::advance(UDP_RETRANSMIT_DELAYS[0] + Duration::from_millis(1)).await;
+        // Back to real time: a paused clock can outrun socket readiness.
+        tokio::time::resume();
+        let (n, retried_peer) =
+            tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+                .await
+                .expect("lost UDP datagram was not retransmitted")
+                .unwrap();
+        let retried = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(retried, dropped);
+        assert_eq!(retried_peer, peer);
+        let answer = response(&retried);
+        socket
+            .send_to(&answer.to_vec().unwrap(), retried_peer)
+            .await
+            .unwrap();
+        answer
+    };
+    let (answer, expected) = tokio::join!(resolve_via_dns_server(&q, server, &[]), upstream);
+    assert_eq!(answer.unwrap().message, expected);
+}
+
+#[tokio::test]
+async fn silent_system_servers_leave_budget_for_a_later_live_server() {
+    let q = question(RecordType::A);
+    let silent_first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let live = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let servers = vec![
+        silent_first.local_addr().unwrap(),
+        silent_second.local_addr().unwrap(),
+        live.local_addr().unwrap(),
+    ];
+    let upstream = async {
+        let mut buf = [0; 512];
+        // Observe the first query in real time before pausing: no readiness race.
+        let (n, _) = silent_first.recv_from(&mut buf).await.unwrap();
+        assert_eq!(
+            Message::from_vec(&buf[..n]).unwrap().queries,
+            vec![q.clone()]
+        );
+        tokio::time::pause();
+        // 10s system budget / 3 servers: each silent server may hold only ~3.3s.
+        tokio::time::advance(Duration::from_millis(3400)).await;
+        // Real time while waiting for the socket, see the test above.
+        tokio::time::resume();
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(2), silent_second.recv_from(&mut buf))
+                .await
+                .expect("first silent server consumed the whole shared budget")
+                .unwrap();
+        assert_eq!(
+            Message::from_vec(&buf[..n]).unwrap().queries,
+            vec![q.clone()]
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(3400)).await;
+        tokio::time::resume();
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(2), live.recv_from(&mut buf))
+            .await
+            .expect("second silent server consumed the whole shared budget")
+            .unwrap();
+        let request = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(request.queries, vec![q.clone()]);
+        let answer = response(&request);
+        live.send_to(&answer.to_vec().unwrap(), peer).await.unwrap();
+        answer
+    };
+    let (answer, expected) =
+        tokio::join!(system_with_config(&q, &[], async { Ok(servers) }), upstream);
+    assert_eq!(answer.unwrap().message, expected);
+}

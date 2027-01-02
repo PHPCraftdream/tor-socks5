@@ -282,8 +282,10 @@ simply never win and cost one timed-out attempt each (details in the providers.r
 `dns_server.overrides` is an operator-listed array of hostname masks that skip the
 DoH-over-Tor pool entirely: each entry pairs a list of glob masks (`patterns`) with the resolver
 that handles matching hosts — the operating-system resolver (`resolver: system`, 10s
-timeout) or one plain DNS server (`resolver: dns` + `server: ip:port`, UDP with a
-TCP retry on truncation, 5s timeout). Masks are scanned in list order and the FIRST
+total timeout shared fairly across the configured nameservers, so silent ones cannot
+starve a later live one) or one plain DNS server (`resolver: dns` + `server: ip:port`,
+UDP with retransmission of a lost datagram within the same 5s timeout and a TCP
+retry on truncation). Masks are scanned in list order and the FIRST
 match wins; a host matching no mask keeps the default pool path. Override answers
 share the same TTL cache as ordinary answers.
 
@@ -328,7 +330,7 @@ rewrites every `pattern: X` as `patterns: [X]`.
 
 **Mask syntax:** `*` matches any run of characters including none; matching is
 case-insensitive and always against the WHOLE host, never per-label. A mask with
-no `*` is an exact hostname match. The deliberate edge case: `*.example.com` does
+no `*` is an exact hostname match. International masks are normalized at startup to the ASCII punycode (`xn--...`) form in which international hostnames arrive, so `*.рф` and `*.xn--p1ai` are equivalent. The conversion works on whole labels: a `*` inside a non-ASCII label (`при*.рф`) is not supported. The deliberate edge case: `*.example.com` does
 NOT match the bare `example.com` (the mask's literal `.` must appear in the
 host) — list both entries if you want both covered. The exact edge-case semantics
 live in the `matches()` doc comment in `packages/dns-server/src/overrides/overrides.rs`.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::overrides::matches;
 use hickory_proto::rr::DNSClass;
 use std::cell::Cell;
 
@@ -647,4 +648,44 @@ async fn wildcard_routed_remote_and_explicit_override_retain_cached_answers() {
         .await
         .expect("routed remote/override fixture exceeded bound");
     }
+}
+
+// Regression R-14: `Display` of a hickory `Name` decodes `xn--` labels to
+// Unicode, so the override matcher saw Cyrillic while masks were ASCII
+// punycode. The wire form must always be matched, and Unicode masks must
+// be normalized to it.
+#[test]
+fn unicode_and_punycode_override_masks_match_wire_question() {
+    let mut message = Message::new(7, MessageType::Query, OpCode::Query);
+    message.add_query(Query::query("пример.рф.".parse().unwrap(), RecordType::A));
+    let wire_question = Message::from_vec(&message.to_vec().unwrap())
+        .unwrap()
+        .queries
+        .remove(0);
+    assert_eq!(
+        wire::hostname_of(&wire_question),
+        "xn--e1afmkfd.xn--p1ai",
+        "the host must be the punycode wire form, not Unicode"
+    );
+    let host = wire::hostname_of(&wire_question);
+    for mask in ["*.рф", "*.xn--p1ai"] {
+        let entries = vec![DnsOverride {
+            pattern: mask.to_owned(),
+            resolver: OverrideResolver::System,
+        }];
+        assert_eq!(
+            find_override(&entries, &host).map(|entry| entry.pattern.as_str()),
+            Some(mask),
+            "mask {mask} must match the wire question"
+        );
+    }
+    // Ordinary ASCII names behave exactly as before.
+    let ordinary = question("WWW.Example.COM.", RecordType::A);
+    assert_eq!(wire::hostname_of(&ordinary), "www.example.com");
+    assert!(matches("*.example.com", &wire::hostname_of(&ordinary)));
+    let entries = vec![DnsOverride {
+        pattern: "*.рф".to_owned(),
+        resolver: OverrideResolver::System,
+    }];
+    assert!(find_override(&entries, &wire::hostname_of(&ordinary)).is_none());
 }

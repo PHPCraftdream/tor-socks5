@@ -147,7 +147,7 @@ fn convert_dns_override(entry: &DnsOverrideConfig) -> Vec<DnsOverride> {
     patterns
         .into_iter()
         .map(|pattern| DnsOverride {
-            pattern: pattern.to_owned(),
+            pattern: dns_server::overrides::normalize_pattern(pattern),
             resolver: resolver.clone(),
         })
         .collect()
@@ -307,6 +307,7 @@ mod tests {
     fn expands_every_mask_of_an_entry_in_order_with_the_shared_resolver() {
         let configs = vec![
             DnsOverrideConfig {
+                // unicode mask is normalized to punycode at load
                 patterns: vec!["*.ru".to_owned(), "*.рф".to_owned(), "exact.lan".to_owned()],
                 resolver: DnsOverrideKind::Dns,
                 server: "192.0.2.53:53".to_owned(),
@@ -319,7 +320,7 @@ mod tests {
         ];
         let overrides = convert_dns_overrides(&configs);
         let masks: Vec<&str> = overrides.iter().map(|o| o.pattern.as_str()).collect();
-        assert_eq!(masks, ["*.ru", "*.рф", "exact.lan", "*.lan"]);
+        assert_eq!(masks, ["*.ru", "*.xn--p1ai", "exact.lan", "*.lan"]);
         let shared = OverrideResolver::Dns {
             server: "192.0.2.53:53".parse().unwrap(),
         };
@@ -366,5 +367,17 @@ mod tests {
         let overrides = convert_dns_overrides(&configs);
         assert_eq!(overrides.len(), 1);
         assert_eq!(overrides[0].pattern, "ok.lan");
+    }
+
+    #[test]
+    fn unicode_masks_are_normalized_to_punycode_at_load() {
+        let configs = vec![DnsOverrideConfig {
+            patterns: vec!["*.рф".to_owned(), "*.xn--p1ai".to_owned()],
+            resolver: DnsOverrideKind::System,
+            server: String::new(),
+        }];
+        let overrides = convert_dns_overrides(&configs);
+        let masks: Vec<&str> = overrides.iter().map(|o| o.pattern.as_str()).collect();
+        assert_eq!(masks, ["*.xn--p1ai", "*.xn--p1ai"]);
     }
 }
