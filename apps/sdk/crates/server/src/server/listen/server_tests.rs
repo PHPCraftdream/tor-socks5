@@ -414,6 +414,61 @@ fn same_reset_different_stage_classifies_differently() {
     );
 }
 
+// -- outbound connection failure counters ---------------------------------
+
+#[tokio::test]
+async fn failed_upstream_connection_counts_once_in_real_accept_loop() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // An upstream that closes every connection before answering.
+    let broken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = broken.local_addr().unwrap().to_string();
+    let upstream_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = broken.accept().await {
+            drop(stream);
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let counters = ConnHealthCounters::default();
+    let server_counters = counters.clone();
+    let handle = tokio::spawn(accept_loop(
+        listener,
+        Egress::Upstream(Arc::new(upstream::Upstream::new(upstream_addr, None))),
+        None,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        server_counters,
+        Arc::new(AtomicU64::new(1)),
+        SecurityConfig {
+            block_onion: false,
+            client_access: ClientAccessConfig {
+                allowed_clients: AllowedClients::default(),
+            },
+            ..Default::default()
+        },
+    ));
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    client.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut selection = [0; 2];
+    client.read_exact(&mut selection).await.unwrap();
+    client
+        .write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80])
+        .await
+        .unwrap();
+    let mut reply = [0; 10];
+    client.read_exact(&mut reply).await.unwrap();
+    assert_eq!(reply[1], 0x01);
+    // EOF: the handler has ended, and on this one-thread runtime it has counted.
+    let mut rest = Vec::new();
+    let _ = client.read_to_end(&mut rest).await;
+    let snapshot = counters.snapshot_and_reset();
+    assert_eq!(snapshot.connect_failed, 1);
+    // A connect failure is also counted once under its kind.
+    assert_eq!(snapshot.other_errors, 1);
+    handle.abort();
+    upstream_task.abort();
+}
+
 // -- absolute handshake deadline ------------------------------------------
 
 /// Server-under-test driving the REAL `accept_loop` over a loopback
