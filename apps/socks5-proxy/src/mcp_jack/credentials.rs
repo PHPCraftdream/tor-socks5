@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use mcp_jack::encoding::encode_b64url;
@@ -28,9 +28,16 @@ use crate::config::Config;
 
 mod enable;
 mod import;
+mod lock;
 mod recover;
+
 pub(crate) use enable::Enable;
 pub(crate) use import::import;
+pub(crate) use lock::DeploymentLockBusy;
+use lock::{
+    deployment_lock, deployment_lock_wait_sync, deployment_lock_with_wait,
+    SERVER_LOCK_POLL_INITIAL, SERVER_LOCK_POLL_MAX, SERVER_LOCK_WAIT,
+};
 pub(crate) use recover::recover;
 
 const SEED: &str = "server.seed";
@@ -236,47 +243,6 @@ fn read_key(dir: &Path) -> Result<ServerSigningKey> {
     let mut seed = Zeroizing::new([0u8; 32]);
     file.read_exact(&mut seed[..])?;
     Ok(ServerSigningKey::from_seed(&seed[..])?)
-}
-
-/// Exclusively claims the deployment: a serving process holds it for its
-/// whole epoch and each local management command holds it for one state
-/// read/update, so neither can interleave with the other. The lock file is a
-/// permanent regular file in the verified private directory; this module is
-/// compiled only off-Android, where the std advisory locks it relies on fail
-/// silently (see the workspace clippy.toml).
-fn deployment_lock(dir: &Path) -> Result<File> {
-    let path = dir.join(LOCK);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let file = match options.open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            let existing =
-                fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
-            ensure!(
-                existing.is_file(),
-                "the mcp-jack deployment lock must be a regular file: {}",
-                path.display()
-            );
-            OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .with_context(|| format!("open {}", path.display()))?
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("create {}", path.display()));
-        }
-    };
-    persist_lock::file_lock::try_lock(&file).map_err(|error| {
-        anyhow!(
-            "another mcp-jack process holds the deployment lock {}: {error}; \
-             stop it before managing credentials",
-            path.display()
-        )
-    })?;
-    Ok(file)
 }
 
 /// Refuses while an owner marker of the durable nonce store or of a state
@@ -880,16 +846,22 @@ impl Drop for Epoch {
     }
 }
 
-pub(super) fn layer(cfg: &Config) -> Result<(JackLayer, Arc<super::manage::Audit>)> {
-    layer_with_clock(cfg, now)
+pub(super) async fn layer(cfg: &Config) -> Result<(JackLayer, Arc<super::manage::Audit>)> {
+    layer_with_clock(cfg, now).await
 }
 
-fn layer_with_clock(
+async fn layer_with_clock(
     cfg: &Config,
     clock: fn() -> i64,
 ) -> Result<(JackLayer, Arc<super::manage::Audit>)> {
     let dir = directory(cfg, false)?;
-    let lock = deployment_lock(&dir)?;
+    let lock = deployment_lock_with_wait(
+        &dir,
+        SERVER_LOCK_WAIT,
+        SERVER_LOCK_POLL_INITIAL,
+        SERVER_LOCK_POLL_MAX,
+    )
+    .await?;
     let key = read_key(&dir)?;
     let state_path = dir.join(STATE);
     check_file(&state_path)?;

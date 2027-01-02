@@ -25,8 +25,21 @@ const APPLIED: &str = "applied";
 const ROLLED_BACK: &str = "rolled_back";
 
 impl Apply {
+    /// Only tests need the combined set-and-notify form.
+    #[cfg(test)]
     pub(crate) fn request(&self) {
         self.set(APPLYING);
+        self.0.request.notify_one();
+    }
+
+    /// Marks an accepted apply request at once, so status cannot report the
+    /// previous apply's outcome while the delayed task still waits.
+    pub(crate) fn prepare(&self) {
+        self.set(APPLYING);
+    }
+
+    /// Fires a previously [`prepare`](Self::prepare)d request.
+    pub(crate) fn fire(&self) {
         self.0.request.notify_one();
     }
 
@@ -101,6 +114,14 @@ pub(super) async fn serve_applying<C>(
         }
         let worked = apply.0.running.load(Ordering::SeqCst);
         if requested {
+            // The stop result describes the previous server, not the new
+            // configuration: log it, never treat it as a bad configuration.
+            if let Err(error) = &result {
+                tracing::warn!(
+                    error = super::run::server_detail(error),
+                    "the previous server reported an error while stopping; applying the saved configuration anyway"
+                );
+            }
             apply.0.running.store(false, Ordering::SeqCst);
             match load() {
                 Ok(next) => {
@@ -117,16 +138,24 @@ pub(super) async fn serve_applying<C>(
             }
             continue;
         }
-        match (result, fallback.take()) {
-            (Err(error), Some(last)) if !worked => {
-                tracing::error!(
-                    error = super::run::server_detail(&error),
-                    "the new configuration does not start; going back to the last one"
-                );
-                config = last;
-                apply.set(ROLLED_BACK);
+        match result {
+            Err(error @ ServerError::Recovery(_)) => {
+                // Recovery describes the previous run's leftover worker group,
+                // never the new configuration: never spend the fallback.
+                return Err(error);
             }
-            (result, _) => return result,
+            Err(error) if !worked => match fallback.take() {
+                Some(last) => {
+                    tracing::error!(
+                        error = super::run::server_detail(&error),
+                        "the new configuration does not start; going back to the last one"
+                    );
+                    config = last;
+                    apply.set(ROLLED_BACK);
+                }
+                None => return Err(error),
+            },
+            other => return other,
         }
     }
 }
@@ -266,5 +295,124 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(seen, ["one", "two"]);
+    }
+
+    // Audit #7: once a second apply is accepted, status must read `applying`
+    // immediately, not the previous apply's `applied` outcome.
+    #[test]
+    fn a_prepared_request_reports_applying_before_it_fires() {
+        let apply = Apply::default();
+        apply.request();
+        apply.mark_running();
+        assert_eq!(apply.outcome(), Some(APPLIED));
+        apply.prepare();
+        assert_eq!(apply.outcome(), Some(APPLYING));
+        apply.fire();
+        assert_eq!(apply.outcome(), Some(APPLYING));
+    }
+
+    // Audit #8: an error from stopping the old server under a pending apply
+    // describes the previous run; it must be logged as a warning and must not
+    // roll back the new config.
+    #[tokio::test]
+    async fn an_old_server_stop_error_does_not_rollback_the_apply() {
+        use std::io;
+        use std::sync::Mutex;
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone, Default)]
+        struct WarnBuf(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for WarnBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = WarnBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer({
+                let buf = buf.clone();
+                move || buf.clone()
+            })
+            .finish();
+
+        let apply = Apply::default();
+        let mut seen = Vec::new();
+        let (done, stop) = tokio::sync::oneshot::channel::<()>();
+        let mut done = Some(done);
+        let result = serve_applying(
+            "one",
+            &apply,
+            async {
+                let _ = stop.await;
+            },
+            || Ok("two"),
+            async |config: &&'static str, stop: Pin<&mut dyn Future<Output = ()>>| {
+                seen.push(*config);
+                if *config == "one" {
+                    apply.request();
+                    stop.await;
+                    return Err(broken());
+                }
+                apply.mark_running();
+                if let Some(done) = done.take() {
+                    let _ = done.send(());
+                }
+                stop.await;
+                Ok(())
+            },
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert!(result.is_ok());
+        assert_eq!(seen, ["one", "two"]);
+        assert_eq!(apply.outcome(), Some(APPLIED));
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("WARN")
+                && logged.contains("the previous server reported an error while stopping")
+                && logged.contains("broken"),
+            "expected stop-error warning in logs, got: {logged:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_error_never_spends_fallback() {
+        let apply = Apply::default();
+        let mut load_calls = 0usize;
+        let mut seen = Vec::new();
+        let result = serve_applying(
+            "one",
+            &apply,
+            pending(),
+            || {
+                load_calls += 1;
+                Ok("two")
+            },
+            async |config: &&'static str, stop: Pin<&mut dyn Future<Output = ()>>| {
+                seen.push(*config);
+                apply.mark_running();
+                if *config == "one" {
+                    apply.request();
+                    stop.await;
+                    return Ok(());
+                }
+                Err(ServerError::Recovery(anyhow::anyhow!(
+                    "leftover worker group"
+                )))
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ServerError::Recovery(_))));
+        assert_eq!(seen, ["one", "two"]);
+        assert_eq!(load_calls, 1);
+        assert_eq!(apply.outcome(), Some(APPLIED));
     }
 }

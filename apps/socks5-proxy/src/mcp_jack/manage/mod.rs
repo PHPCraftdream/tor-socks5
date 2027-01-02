@@ -122,6 +122,7 @@ impl AuditSink for Audit {
 pub(super) fn run(
     path: &std::path::Path,
     startup: &crate::config::Config,
+    active_log: &crate::config::LogConfig,
     action: Action,
     args: serde_json::Value,
     active_mcp_jack: std::net::SocketAddr,
@@ -149,6 +150,6 @@ pub(super) fn run(
         | Action::DnsOverridesSet
         | Action::McpJackSettingsSet => settings::run(path, action, args, launch),
         Action::BridgeSettingsSet => bridge_settings::run(path, args, launch),
-        Action::ConfigApply => launch::check_saved(path, startup, args, launch),
+        Action::ConfigApply => launch::check_saved(path, active_log, args, launch),
     }
 }

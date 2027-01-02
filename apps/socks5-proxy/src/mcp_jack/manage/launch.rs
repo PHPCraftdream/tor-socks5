@@ -58,7 +58,7 @@ impl LaunchOverrides {
 /// start. Names what a running process cannot take over.
 pub(super) fn check_saved(
     path: &std::path::Path,
-    startup: &crate::config::Config,
+    active_log: &crate::config::LogConfig,
     args: serde_json::Value,
     launch: &LaunchOverrides,
 ) -> Result<serde_json::Value, &'static str> {
@@ -77,9 +77,11 @@ pub(super) fn check_saved(
     launch
         .validate(&cfg, &users, path)
         .map_err(|_| "The saved configuration is not valid; nothing was applied")?;
-    // Logging is set up once per process.
+    // Logging is set up once per process; compare against the log config
+    // the process actually started with, not the per-attempt startup config.
     let log = |cfg: &crate::config::Config| serde_json::to_value(&cfg.log).ok();
-    let needs_restart: &[&str] = if log(&cfg) == log(startup) {
+    let active_log = serde_json::to_value(active_log).ok();
+    let needs_restart: &[&str] = if log(&cfg) == active_log {
         &[]
     } else {
         &["log"]
@@ -148,6 +150,7 @@ mod tests {
             super::super::run(
                 &path,
                 &crate::config::Config::default(),
+                &crate::config::LogConfig::default(),
                 super::super::Action::UserSetPool,
                 args.clone(),
                 "127.0.0.1:8181".parse().expect("socket addr"),
@@ -161,6 +164,7 @@ mod tests {
         super::super::run(
             &path,
             &crate::config::Config::default(),
+            &crate::config::LogConfig::default(),
             super::super::Action::UserSetPool,
             args,
             "127.0.0.1:8181".parse().expect("socket addr"),

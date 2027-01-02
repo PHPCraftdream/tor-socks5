@@ -107,8 +107,8 @@ fn bootstrap_invite_matches_persisted_admin_and_public_pin() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn restart_requires_clean_epoch_and_existing_files() -> Result<()> {
+#[tokio::test]
+async fn restart_requires_clean_epoch_and_existing_files() -> Result<()> {
     let root = test_root()?;
     let mut cfg = config(root.path());
     cfg.mcp_jack.enabled = true;
@@ -116,19 +116,19 @@ fn restart_requires_clean_epoch_and_existing_files() -> Result<()> {
     init(&cfg)?;
     let dir = cfg.mcp_jack_dir();
     fs::remove_file(dir.join(INVITE))?;
-    let (first, _) = layer(&cfg)?;
+    let (first, _) = layer(&cfg).await?;
     let other = tower::Layer::layer(&first, ());
     drop(first);
-    assert!(layer(&cfg).is_err());
+    assert!(layer(&cfg).await.is_err());
     drop(other);
-    drop(layer(&cfg)?);
+    drop(layer(&cfg).await?);
     check_file(&dir.join(AUDIT))?;
     fs::rename(dir.join(STATE), dir.join("saved"))?;
-    assert!(layer(&cfg).is_err());
+    assert!(layer(&cfg).await.is_err());
     assert!(!dir.join(STATE).try_exists()?);
     fs::rename(dir.join("saved"), dir.join(STATE))?;
     fs::remove_file(dir.join(NONCES))?;
-    assert!(layer(&cfg).is_err());
+    assert!(layer(&cfg).await.is_err());
     assert!(init(&cfg).is_err());
     assert!(!dir.join(NONCES).try_exists()?);
     Ok(())
@@ -145,8 +145,8 @@ fn crash(cfg: &Config) -> Result<PathBuf> {
     Ok(marker)
 }
 
-#[test]
-fn a_start_after_a_crash_waits_until_old_calls_have_expired() -> Result<()> {
+#[tokio::test]
+async fn a_start_after_a_crash_waits_until_old_calls_have_expired() -> Result<()> {
     use super::recover::recover_with_clock;
     use std::time::Duration;
 
@@ -158,39 +158,63 @@ fn a_start_after_a_crash_waits_until_old_calls_have_expired() -> Result<()> {
     let window = Duration::from_secs(2 * DEFAULT_WINDOW_SECONDS as u64 + 1);
 
     // A clean stop needs nothing.
-    assert_eq!(recover_at(SystemTime::now())?, Duration::ZERO);
+    assert_eq!(recover_at(SystemTime::now())?.0, Duration::ZERO);
 
     let marker = crash(&cfg)?;
-    assert!(layer_with_clock(&cfg, || TS).is_err());
+    assert!(layer_with_clock(&cfg, || TS).await.is_err());
     let admitted = fs::metadata(&store)?.modified()?;
     let second = Duration::from_secs(1);
-    assert_eq!(recover_at(admitted + second)?, window - second);
+    let (pause, pending) = recover_at(admitted + second)?;
+    assert_eq!(pause, window - second);
+    assert!(pending.is_some());
     assert!(!marker.exists());
-    drop(layer_with_clock(&cfg, || TS)?);
+
+    // Audit 817 F4: if that start fails before the pause finishes, a second
+    // start must still observe the remaining pause (not zero).
+    let (second_pause, second_pending) = recover_at(admitted + second + Duration::from_secs(10))?;
+    // The stored deadline is rounded up to a whole second.
+    let left = window - second - Duration::from_secs(10);
+    assert!(second_pause >= left && second_pause < left + second);
+    assert!(second_pending.is_some());
+
+    // Once the full pause has been served (marker removed), a third start
+    // sees no pause.
+    fs::remove_file(second_pending.unwrap())?;
+    assert_eq!(recover_at(admitted + window)?.0, Duration::ZERO);
+    drop(layer_with_clock(&cfg, || TS).await?);
 
     // Long after the crash there is nothing to wait for; a clock that went
     // back waits in full.
     crash(&cfg)?;
     let admitted = fs::metadata(&store)?.modified()?;
-    assert_eq!(recover_at(admitted + window)?, Duration::ZERO);
+    assert_eq!(recover_at(admitted + window)?.0, Duration::ZERO);
     crash(&cfg)?;
-    assert_eq!(recover_at(UNIX_EPOCH)?, window);
+    assert_eq!(recover_at(UNIX_EPOCH)?.0, window);
+    // Clean up the pending marker from the UNIX_EPOCH test before the next case.
+    let crashed = cfg.mcp_jack_dir().join("nonces.bin.crashed");
+    if crashed.exists() {
+        fs::remove_file(&crashed)?;
+    }
 
     // Interrupted between putting the old history away and making a new one.
     crash(&cfg)?;
     fs::rename(&store, cfg.mcp_jack_dir().join("nonces.bin.crashed"))?;
-    recover_at(SystemTime::now())?;
-    drop(layer_with_clock(&cfg, || TS)?);
+    let (interrupted_pause, interrupted_marker) = recover_at(SystemTime::now())?;
+    assert!(!interrupted_pause.is_zero());
+    if let Some(path) = interrupted_marker {
+        fs::remove_file(path)?;
+    }
+    drop(layer_with_clock(&cfg, || TS).await?);
 
     // A lost history without a crash is still an error.
     fs::remove_file(&store)?;
-    assert_eq!(recover_at(SystemTime::now())?, Duration::ZERO);
-    assert!(layer_with_clock(&cfg, || TS).is_err());
+    assert_eq!(recover_at(SystemTime::now())?.0, Duration::ZERO);
+    assert!(layer_with_clock(&cfg, || TS).await.is_err());
 
     // A live owner is never taken for a dead one.
     let other = config(&root.path().join("live"));
     init_with_clock(&other, || TS)?;
-    let live = layer_with_clock(&other, || TS)?;
+    let live = layer_with_clock(&other, || TS).await?;
     assert!(recover_with_clock(&other, SystemTime::now(), || TS).is_err());
     drop(live);
     Ok(())
@@ -230,14 +254,15 @@ async fn actual_admin_enrollment_and_replay_after_restart() -> Result<()> {
         .header("Content-Type", "application/json")
         .header("Jack-Auth", signed.header_value)
         .body(Full::new(Bytes::from(body)))?;
-    let service = || -> Result<_> {
-        Ok(layer_with_clock(&cfg, || TS)?
-            .0
-            .layer(service_fn(|_: Request<Full<Bytes>>| async {
-                Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
-            })))
-    };
-    let response = service()?.oneshot(req.clone()).await.unwrap();
+    let response = layer_with_clock(&cfg, || TS)
+        .await?
+        .0
+        .layer(service_fn(|_: Request<Full<Bytes>>| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+        }))
+        .oneshot(req.clone())
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let state = FileState::open(dir.join(STATE))?;
     assert!(state.lookup(signer.kid()).context("not enrolled")?.admin);
@@ -246,7 +271,15 @@ async fn actual_admin_enrollment_and_replay_after_restart() -> Result<()> {
         .context("no invite")?
         .is_used());
     assert!(!std::fs::read(dir.join(AUDIT))?.is_empty());
-    let replay = service()?.oneshot(req).await.unwrap();
+    let replay = layer_with_clock(&cfg, || TS)
+        .await?
+        .0
+        .layer(service_fn(|_: Request<Full<Bytes>>| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Full::new(Bytes::new())))
+        }))
+        .oneshot(req)
+        .await
+        .unwrap();
     assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
     let bytes = replay.into_body().collect().await.unwrap().to_bytes();
     let error: serde_json::Value = serde_json::from_slice(&bytes)?;
@@ -514,23 +547,32 @@ async fn imported_transfer_credentials_work_with_both_encryption_settings() -> R
             .find(|entry| entry.name == "reader")
             .context("reader credential not registered")?;
 
-        let (layer, audit) = layer(&cfg)?;
+        let (layer, audit) = layer(&cfg).await?;
         let status = tokio::sync::watch::channel(tor_socks5_server::ServerStatus::Starting).1;
         let metrics =
             tokio::sync::watch::channel::<Option<tor_socks5_server::ServerMetrics>>(None).1;
+        let active_log = cfg.log.clone();
         let tools = crate::mcp_jack::tools::Tools::new(
             cfg.clone(),
+            active_log,
             status,
             metrics,
             root.path().join("proxy.ktav"),
             audit,
         );
-        let endpoint = crate::mcp_jack::Endpoint {
+        let mut endpoint = crate::mcp_jack::Endpoint::from_service(
             listener,
-            service: crate::mcp_jack::signed_service(layer, tools),
-            quiet: std::time::Duration::ZERO,
-        };
-        let server = tokio::spawn(endpoint.serve());
+            crate::mcp_jack::signed_service(layer, tools),
+        );
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = stop_rx => {}
+                _ = endpoint.serve() => {}
+            }
+            endpoint.shutdown().await;
+        });
 
         let args = vec![
             "whoami".to_owned(),
@@ -544,7 +586,7 @@ async fn imported_transfer_credentials_work_with_both_encryption_settings() -> R
             (status, stdout, stderr)
         })
         .await;
-        server.abort();
+        let _ = stop_tx.send(());
         let _ = server.await;
         let (status, stdout, stderr) = command?;
         assert_eq!(status, 0, "{}", String::from_utf8_lossy(&stderr));
@@ -643,8 +685,8 @@ fn new_public_key() -> Result<String> {
     Ok(encode_b64url(&key.public_key()))
 }
 
-#[test]
-fn one_command_prepares_and_enables_the_management() -> Result<()> {
+#[tokio::test]
+async fn one_command_prepares_and_enables_the_management() -> Result<()> {
     let root = test_root()?;
     let path = root.path().join("tor-socks5.ktav");
     fs::write(&path, "## mine\nlisten: 127.0.0.1:1080\n")?;
@@ -666,7 +708,7 @@ fn one_command_prepares_and_enables_the_management() -> Result<()> {
     assert!(cfg.mcp_jack.enabled && cfg.mcp_jack.encryption);
     assert!(cfg.mcp_jack.allow_non_loopback);
     assert_eq!(cfg.mcp_jack.listen, "0.0.0.0:9000".parse()?);
-    drop(layer(&cfg)?);
+    drop(layer(&cfg).await?);
 
     // The second key finds the management on and keeps its settings.
     let other = "http://203.0.113.7:9443/mcp-jack";
@@ -701,15 +743,15 @@ fn an_onion_service_can_lead_to_the_management() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn add_refuses_live_server_and_owner_markers() -> Result<()> {
+#[tokio::test]
+async fn add_refuses_live_server_and_owner_markers() -> Result<()> {
     // A serving epoch holds the deployment lock; local writes fail fast.
     let root = test_root()?;
     let cfg = config(root.path());
     init_with_clock(&cfg, || TS)?;
     let out = cfg.mcp_jack_dir().join("held");
     // Same clock as at init: the store refuses a clock behind its own.
-    let (layer, _) = layer_with_clock(&cfg, || TS)?;
+    let (layer, _) = layer_with_clock(&cfg, || TS).await?;
     assert!(add(&cfg, "held", &out, false, None).is_err());
     drop(layer);
     add(&cfg, "held", &out, false, None)?;
@@ -742,5 +784,152 @@ fn add_refuses_live_server_and_owner_markers() -> Result<()> {
         &cfg.mcp_jack_dir().join(format!("{STATE}.owner")),
     )?);
     assert!(add(&cfg, "m", &cfg.mcp_jack_dir().join("m"), false, None).is_err());
+    Ok(())
+}
+
+// Audit 821 #9: a rolled-back attempt must wait briefly for the previous
+// epoch's still-finishing connection task to drop its deployment lock instead
+// of failing immediately on a single try_lock.
+#[tokio::test(start_paused = true)]
+async fn server_lock_waits_for_finishing_previous_epoch() -> Result<()> {
+    use std::time::Duration;
+
+    let root = test_root()?;
+    let dir = root.path();
+    let held = deployment_lock(dir)?;
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel::<()>();
+    let dir_owned = dir.to_path_buf();
+    let waiter = tokio::spawn(async move {
+        let lock = deployment_lock_with_wait(
+            &dir_owned,
+            SERVER_LOCK_WAIT,
+            SERVER_LOCK_POLL_INITIAL,
+            SERVER_LOCK_POLL_MAX,
+        )
+        .await?;
+        let _ = acquired_tx.send(());
+        drop(lock);
+        Result::<()>::Ok(())
+    });
+    // Let the waiter observe the held lock and begin waiting.
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    assert!(
+        acquired_rx.try_recv().is_err(),
+        "waiter must not fail immediately while previous epoch holds the lock"
+    );
+    // Release the previous epoch's lock; the waiter acquires it cleanly.
+    drop(held);
+    let _ = release_tx.send(());
+    drop(release_rx);
+    tokio::time::advance(SERVER_LOCK_POLL_INITIAL * 2).await;
+    waiter.await??;
+    assert!(acquired_rx.try_recv().is_ok());
+
+    // If the lock stays held past the bounded wait, DeploymentLockBusy is returned.
+    let _stuck = deployment_lock(dir)?;
+    let err = deployment_lock_with_wait(
+        dir,
+        Duration::from_millis(50),
+        SERVER_LOCK_POLL_INITIAL,
+        SERVER_LOCK_POLL_MAX,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.downcast_ref::<DeploymentLockBusy>().is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn endpoint_shutdown_drains_connection_task_and_frees_deployment_lock() -> Result<()> {
+    use bytes::Bytes;
+    use http::Response;
+    use http_body_util::Full;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+    use tower::service_fn;
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let dir = directory(&cfg, false)?;
+
+    // The connection task takes the lock and never answers.
+    let lock = Arc::new(Mutex::new(Some(deployment_lock(&dir)?)));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let service = tower::util::BoxCloneService::new(service_fn(
+        move |_: http::Request<hyper::body::Incoming>| {
+            let held = lock.lock().unwrap().take();
+            let entered = entered_tx.lock().unwrap().take();
+            async move {
+                let _held = held;
+                if let Some(entered) = entered {
+                    let _ = entered.send(());
+                }
+                std::future::pending::<Result<Response<Full<Bytes>>, std::convert::Infallible>>()
+                    .await
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mut endpoint = crate::mcp_jack::Endpoint::from_service(listener, service);
+    let mut client = tokio::net::TcpStream::connect(addr).await?;
+    client
+        .write_all(
+            format!("POST /mcp-jack HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 0\r\n\r\n")
+                .as_bytes(),
+        )
+        .await?;
+    tokio::select! {
+        _ = endpoint.serve() => anyhow::bail!("the endpoint stopped"),
+        entered = entered_rx => entered?,
+    }
+    assert!(deployment_lock(&dir).is_err());
+
+    endpoint.shutdown().await;
+    assert!(
+        deployment_lock(&dir).is_ok(),
+        "the lock must be free as soon as Endpoint::shutdown returns"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn crash_recovery_deadline_rounds_up_fractional_seconds() -> Result<()> {
+    use super::recover::recover_with_clock;
+    use std::time::Duration;
+
+    let root = test_root()?;
+    let cfg = config(root.path());
+    init_with_clock(&cfg, || TS)?;
+    let store = cfg.mcp_jack_dir().join(NONCES);
+    let recover_at = |at| recover_with_clock(&cfg, at, || TS);
+    let window = Duration::from_secs(2 * DEFAULT_WINDOW_SECONDS as u64 + 1);
+
+    crash(&cfg)?;
+    // A fraction of a second, so that rounding down would show.
+    let admitted = UNIX_EPOCH + Duration::new(TS as u64, 600_000_000);
+    fs::File::options()
+        .write(true)
+        .open(&store)?
+        .set_modified(admitted)?;
+    let (pause, marker) = recover_at(admitted + Duration::from_secs(1))?;
+    assert_eq!(pause, window - Duration::from_secs(1));
+    assert!(marker.is_some());
+
+    let stored: u64 = fs::read_to_string(store.with_extension("bin.crashed"))?
+        .trim()
+        .parse()?;
+    let due = (admitted + window).duration_since(UNIX_EPOCH)?;
+    assert_eq!(stored, due.as_secs() + 1, "the deadline is rounded up");
+
+    // A second start waits at least what is left.
+    let left = Duration::from_millis(100);
+    assert!(recover_at(admitted + window - left)?.0 >= left);
     Ok(())
 }

@@ -68,7 +68,9 @@ pub(super) fn run(
         && value == &Value::Bool(true)
         && cfg.pre_proxies.is_some()
     {
-        return Err("Seed bootstrap and auto-fetch connect directly; refused because a pre route is configured");
+        return Err(
+            "Seed bootstrap and auto-fetch connect directly; refused because a pre route is configured",
+        );
     }
 
     if key == "bridges.sources" {
