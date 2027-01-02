@@ -43,6 +43,10 @@ webtunnel binary, no extra build step.
 
 ## Configuring a webtunnel bridge
 
+With `transport: webtunnel`, the startup pool falls back in order: webtunnel
+bridges if present, else obfs4 bridges, else the whole configured pool — a
+preference that matches nothing never empties the pool.
+
 Webtunnel bridges live in the bridges file (`tor-socks5.bridges.ktav`, next to
 the main config) under `lines`, one standard torrc bridge line each,
 alongside any obfs4 bridges:

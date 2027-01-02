@@ -159,7 +159,7 @@ fn settings_for_config_defaults_service_circuit_hops_without_enabled_services() 
     assert_eq!(settings_for_config(&empty).service_circuit_hops, 4);
 }
 
-fn obfs4_line(addr: &str) -> BridgeLine {
+pub(super) fn obfs4_line(addr: &str) -> BridgeLine {
     format!("obfs4 {addr} ABCDEF0123456789ABCDEF0123456789ABCDEF01 cert=AAA iat-mode=0")
         .parse()
         .expect("valid obfs4 bridge line")
@@ -495,7 +495,7 @@ fn probe_indexes_keep_full_endpoint_identity_and_rank_order() {
 // chain (`build_tor_settings*` -> retry -> probe rounds) with a scripted
 // `probe_measured` seam and tokio virtual time.
 
-fn builder_test_config(bridge: &BridgeLine) -> Config {
+pub(super) fn builder_test_config(bridge: &BridgeLine) -> Config {
     let mut cfg = Config::default();
     cfg.bridges.lines = vec![bridge.to_string()];
     cfg.bridges.use_seeds = false;

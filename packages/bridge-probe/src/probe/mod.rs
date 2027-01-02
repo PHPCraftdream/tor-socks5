@@ -21,8 +21,8 @@ mod webtunnel_upgrade;
 pub use batch::{
     probe_all, probe_all_with_policy, probe_and_sort, probe_and_sort_with_policy, probe_one,
     probe_one_with_policy, probe_public_all_with_policy, probe_public_round_with_policy,
-    probe_round_observed, probe_round_with_policy, probe_until, probe_until_with_policy,
-    ProbeRound,
+    probe_round_early_split_with_policy, probe_round_early_with_policy, probe_round_observed,
+    probe_round_with_policy, probe_until, probe_until_with_policy, ProbeRound,
 };
 pub use dns_resolution::resolve_addrs;
 

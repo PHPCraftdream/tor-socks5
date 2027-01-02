@@ -46,7 +46,9 @@ fn restricted_owner_settings_with_override(
                 .as_deref()
                 .is_some_and(|p| !matches!(p, "obfs4" | "webtunnel"))
             {
-                bail!("pre_proxies does not support pluggable transport bridges with unknown protocols");
+                bail!(
+                    "pre_proxies does not support pluggable transport bridges with unknown protocols"
+                );
             }
         }
     }
@@ -139,30 +141,72 @@ const ANCHOR_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) async fn select_anchor(
     pool: &proxy_config::ProxyPool,
 ) -> Result<&proxy_config::Socks5Endpoint> {
+    select_anchor_with(pool, |member, deadline| {
+        let member = member.clone();
+        async move {
+            let Ok(proxy) = route_pool::proxy_config(&member) else {
+                return arti_wrapper::ProxyProbe::Dead;
+            };
+            arti_wrapper::probe_proxy_direct(&proxy, deadline).await
+        }
+    })
+    .await
+}
+
+async fn select_anchor_with<F, Fut>(
+    pool: &proxy_config::ProxyPool,
+    probe: F,
+) -> Result<&proxy_config::Socks5Endpoint>
+where
+    F: Fn(&proxy_config::Socks5Endpoint, std::time::Instant) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = arti_wrapper::ProxyProbe> + Send,
+{
     if let Some(only) = pool.sole_member() {
         return Ok(only);
     }
-    let deadline = std::time::Instant::now() + ANCHOR_PROBE_TIMEOUT;
-    let answers = futures::future::join_all(pool.members().iter().map(|member| async move {
+    let members = pool.members();
+    let deadline = tokio::time::Instant::now().into_std() + ANCHOR_PROBE_TIMEOUT;
+    let probe = std::sync::Arc::new(probe);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(members.len().max(1));
+    for (index, member) in members.iter().enumerate() {
         match route_pool::proxy_config(member) {
-            Ok(proxy) => {
-                arti_wrapper::probe_proxy_direct(&proxy, deadline).await
-                    == arti_wrapper::ProxyProbe::Alive
+            Ok(_proxy) => {
+                let tx = tx.clone();
+                let member = member.clone();
+                let probe = std::sync::Arc::clone(&probe);
+                tokio::spawn(async move {
+                    let alive = probe(&member, deadline).await == arti_wrapper::ProxyProbe::Alive;
+                    let _ = tx.send((index, alive)).await;
+                });
             }
-            Err(_) => false,
+            Err(_) => {
+                let _ = tx.try_send((index, false));
+            }
         }
-    }))
-    .await;
-    match answers.iter().position(|alive| *alive) {
-        Some(index) => {
+    }
+    drop(tx);
+
+    let mut verdicts = vec![None; members.len()];
+    for target in 0..members.len() {
+        let alive = loop {
+            if let Some(alive) = verdicts[target].take() {
+                break alive;
+            }
+            match rx.recv().await {
+                Some((index, alive)) if index == target => break alive,
+                Some((index, alive)) => verdicts[index] = Some(alive),
+                None => break false,
+            }
+        };
+        if alive {
             info!(
-                member = index,
+                member = target,
                 "main Tor client uses this pre proxy pool member"
             );
-            Ok(&pool.members()[index])
+            return Ok(&members[target]);
         }
-        None => bail!("no pre_proxies member answered the startup handshake check"),
     }
+    bail!("no pre_proxies member answered the startup handshake check")
 }
 
 #[cfg(test)]
@@ -436,6 +480,44 @@ mod tests {
         assert!(
             settings.pre_endpoint
                 == Some(arti_wrapper::Socks5PreEndpoint::from_pool_member(&alive))
+        );
+    }
+
+    /// ROLLBACK THAT FAILS THIS: `join_all` waits for every member, including
+    /// a dead one that only times out at `ANCHOR_PROBE_TIMEOUT`, before
+    /// returning the already-verified first member.
+    #[tokio::test(start_paused = true)]
+    async fn a_fast_first_pool_member_and_a_dead_later_one_select_at_once() {
+        let alive: proxy_config::Socks5Endpoint = "127.0.0.1:1080".parse().unwrap();
+        let dead: proxy_config::Socks5Endpoint = "127.0.0.1:1081".parse().unwrap();
+        let fast_endpoint = alive.clone();
+        let pool = proxy_config::ProxyPool::new(vec![alive.clone(), dead]).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let selected = tokio::time::timeout(
+            Duration::from_secs(1),
+            select_anchor_with(&pool, move |member, _deadline| {
+                let is_fast = *member == fast_endpoint;
+                async move {
+                    if is_fast {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        arti_wrapper::ProxyProbe::Alive
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        arti_wrapper::ProxyProbe::Alive
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("select_anchor_with must not wait for the slow member")
+        .unwrap();
+        assert_eq!(selected, &alive);
+        assert!(
+            started.elapsed() < ANCHOR_PROBE_TIMEOUT,
+            "elapsed {:?} should be below {:?}",
+            started.elapsed(),
+            ANCHOR_PROBE_TIMEOUT
         );
     }
 }
