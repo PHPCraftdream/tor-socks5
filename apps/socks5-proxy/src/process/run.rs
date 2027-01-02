@@ -418,6 +418,7 @@ pub(crate) async fn run_server_process(
     };
 
     let process = init_server_process(&config);
+    let spawn_log_trimmer = tor_socks5::runtime::spawn_log_trimmer_from_env();
     #[cfg(not(target_os = "android"))]
     let launch = crate::mcp_jack::LaunchOverrides::new(
         upstream_addr.clone(),
@@ -522,6 +523,10 @@ pub(crate) async fn run_server_process(
     {
         let _ = stop_tx.send(true);
         let _ = join_command_listener(listener, &hooks.stop_requested).await;
+    }
+
+    if let Some(handle) = spawn_log_trimmer {
+        handle.abort();
     }
 
     // Log the final error while the log guard is still alive, so the failure

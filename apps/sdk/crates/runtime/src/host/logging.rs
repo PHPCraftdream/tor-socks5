@@ -73,13 +73,77 @@ fn log_layer_with_filter(
     (fmt_layer, guard)
 }
 
-/// Build the non-blocking writer for the configured sink. Returns the
+/// Environment variable naming a background log file: when it holds a
+/// non-empty path and the configured sink is stdout/stderr (or
+/// `log.output: file` with an empty `file`), the layer writes there through
+/// the same [`RotatingLogFile`] (10 MiB threshold, 6 archives) instead of the
+/// standard streams. An explicit non-empty `log.output: file` path wins.
+pub const BACKGROUND_LOG_ENV: &str = "TOR_SOCKS5_BACKGROUND_LOG";
+
+/// Build the non-blocking writer for the configured sink, reading the
+/// [`BACKGROUND_LOG_ENV`] override from the process environment. Returns the
 /// writer, its flush guard, and whether ANSI colour should be enabled —
 /// resolved by [`resolve_ansi`] from the configured flag and the *actual*
 /// destination's TTY status. Any failure to open a file degrades to
 /// stderr with a message on the original stderr (the subscriber is not
 /// up yet, so `tracing` is not available here).
 fn make_writer(log: &LogConfig) -> (NonBlocking, WorkerGuard, bool) {
+    let background = std::env::var_os(BACKGROUND_LOG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    make_writer_with(
+        log,
+        background.as_deref(),
+        LOG_ROTATE_THRESHOLD,
+        LOG_ROTATE_ARCHIVES,
+    )
+}
+
+/// Non-blocking writer over stderr, with the stderr TTY colour rule (bytes
+/// land on stderr, whatever the configured sink was).
+fn stderr_writer(
+    log: &LogConfig,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> (NonBlocking, WorkerGuard, bool) {
+    let (nb, guard) = tracing_appender::non_blocking(std::io::stderr());
+    let ansi = resolve_ansi(log.ansi, LogOutput::Stderr, stdout_tty, stderr_tty);
+    (nb, guard, ansi)
+}
+
+/// Open `path` as a rotating log file (colour always off); on failure report
+/// on stderr and fall back to the stderr writer.
+fn rotating_or_stderr(
+    path: &std::path::Path,
+    log: &LogConfig,
+    threshold: u64,
+    max_archives: u32,
+    stdout_tty: bool,
+    stderr_tty: bool,
+) -> (NonBlocking, WorkerGuard, bool) {
+    match RotatingLogFile::open(path.to_path_buf(), threshold, max_archives) {
+        Ok(file) => {
+            let (nb, guard) = tracing_appender::non_blocking(file);
+            // Real file output: colour is always off.
+            let ansi = resolve_ansi(log.ansi, LogOutput::File, stdout_tty, stderr_tty);
+            (nb, guard, ansi)
+        }
+        Err(e) => {
+            eprintln!("could not open log file {path:?}: {e} — falling back to stderr");
+            stderr_writer(log, stdout_tty, stderr_tty)
+        }
+    }
+}
+
+/// Injectable core of [`make_writer`]: `background_log` is the env-derived
+/// fallback path and `threshold`/`max_archives` the rotation parameters, so
+/// tests never touch the process environment or the production sizes.
+fn make_writer_with(
+    log: &LogConfig,
+    background_log: Option<&std::path::Path>,
+    threshold: u64,
+    max_archives: u32,
+) -> (NonBlocking, WorkerGuard, bool) {
     // Probe the real TTY status of each standard stream once. A static
     // config flag cannot tell whether stdout/stderr is an actual terminal
     // or has been redirected to a file/pipe (e.g. `> log.err` or a
@@ -88,47 +152,31 @@ fn make_writer(log: &LogConfig) -> (NonBlocking, WorkerGuard, bool) {
     // truly go to a console.
     let stdout_tty = std::io::stdout().is_terminal();
     let stderr_tty = std::io::stderr().is_terminal();
+    let rotating = |path: &std::path::Path| {
+        rotating_or_stderr(path, log, threshold, max_archives, stdout_tty, stderr_tty)
+    };
     match log.output {
-        LogOutput::Stdout => {
-            let (nb, guard) = tracing_appender::non_blocking(std::io::stdout());
-            let ansi = resolve_ansi(log.ansi, LogOutput::Stdout, stdout_tty, stderr_tty);
-            (nb, guard, ansi)
-        }
-        LogOutput::Stderr => {
-            let (nb, guard) = tracing_appender::non_blocking(std::io::stderr());
-            let ansi = resolve_ansi(log.ansi, LogOutput::Stderr, stdout_tty, stderr_tty);
-            (nb, guard, ansi)
+        LogOutput::Stdout | LogOutput::Stderr => {
+            if let Some(path) = background_log {
+                return rotating(path);
+            }
+            if matches!(log.output, LogOutput::Stdout) {
+                let (nb, guard) = tracing_appender::non_blocking(std::io::stdout());
+                let ansi = resolve_ansi(log.ansi, LogOutput::Stdout, stdout_tty, stderr_tty);
+                (nb, guard, ansi)
+            } else {
+                stderr_writer(log, stdout_tty, stderr_tty)
+            }
         }
         LogOutput::File => {
             if log.file.trim().is_empty() {
+                if let Some(path) = background_log {
+                    return rotating(path);
+                }
                 eprintln!("log.output = file but log.file is empty — falling back to stderr");
-                let (nb, guard) = tracing_appender::non_blocking(std::io::stderr());
-                // Bytes now land on stderr, so the stderr TTY rule applies.
-                let ansi = resolve_ansi(log.ansi, LogOutput::Stderr, stdout_tty, stderr_tty);
-                return (nb, guard, ansi);
+                return stderr_writer(log, stdout_tty, stderr_tty);
             }
-            match RotatingLogFile::open(
-                PathBuf::from(&log.file),
-                LOG_ROTATE_THRESHOLD,
-                LOG_ROTATE_ARCHIVES,
-            ) {
-                Ok(file) => {
-                    let (nb, guard) = tracing_appender::non_blocking(file);
-                    // Real file output: colour is always off.
-                    let ansi = resolve_ansi(log.ansi, LogOutput::File, stdout_tty, stderr_tty);
-                    (nb, guard, ansi)
-                }
-                Err(e) => {
-                    eprintln!(
-                        "could not open log file {:?}: {e} — falling back to stderr",
-                        log.file
-                    );
-                    // Bytes now land on stderr, so the stderr TTY rule applies.
-                    let (nb, guard) = tracing_appender::non_blocking(std::io::stderr());
-                    let ansi = resolve_ansi(log.ansi, LogOutput::Stderr, stdout_tty, stderr_tty);
-                    (nb, guard, ansi)
-                }
-            }
+            rotating(std::path::Path::new(&log.file))
         }
     }
 }
@@ -145,6 +193,93 @@ const LOG_ROTATE_THRESHOLD: u64 = 10 * 1024 * 1024;
 /// oldest slot is overwritten in place. Nothing outside `<log.file>.N`,
 /// `1..=N` is ever touched.
 const LOG_ROTATE_ARCHIVES: u32 = 6;
+
+/// Environment variable naming the detached child's per-launch stdout/stderr
+/// log file (`start-<ms>.log` / `restart-<ms>.log`). The detached instance
+/// checks its size at startup and periodically, truncating it to zero when
+/// it exceeds [`SPAWN_LOG_CAP`].
+pub const SPAWN_LOG_ENV: &str = "TOR_SOCKS5_SPAWN_LOG";
+
+/// Maximum size (bytes) of the detached stdout/stderr log file before the
+/// detached instance truncates it in place.
+pub const SPAWN_LOG_CAP: u64 = LOG_ROTATE_THRESHOLD;
+
+/// How often the detached instance checks [`SPAWN_LOG_ENV`] for truncation
+/// after the initial startup check.
+pub const SPAWN_LOG_TRIM_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// If `path` is a regular file (checked via `symlink_metadata` — never
+/// follows symlinks and never touches directories or special files) and its
+/// length exceeds `cap`, truncate it to zero in place. Because the
+/// process's stdout/stderr handles are opened in append mode, subsequent
+/// writes land at offset 0.
+pub fn trim_log_if_oversized(path: &std::path::Path, cap: u64) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() => return Ok(false),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    }
+    let Some(file) = open_for_trim(path)? else {
+        return Ok(false);
+    };
+    if file.metadata()?.len() <= cap {
+        return Ok(false);
+    }
+    file.set_len(0)?;
+    Ok(true)
+}
+
+/// Open `path` for truncation without reaching another file through a symlink
+/// swapped in after the caller's check: `None` when what was opened is not the
+/// regular file the path names.
+fn open_for_trim(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT: open a link itself, not its target.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // The open follows links: compare with the entry the path names now.
+        let named = std::fs::symlink_metadata(path)?;
+        if !named.is_file() || (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(file))
+}
+
+/// If [`SPAWN_LOG_ENV`] is set to a non-empty path, check it once
+/// immediately and spawn a background Tokio task that re-checks every
+/// [`SPAWN_LOG_TRIM_INTERVAL`]. Returns `None` when the variable is unset
+/// or empty.
+pub fn spawn_log_trimmer_from_env() -> Option<tokio::task::JoinHandle<()>> {
+    let path = std::env::var_os(SPAWN_LOG_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    let _ = trim_log_if_oversized(&path, SPAWN_LOG_CAP);
+    Some(tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SPAWN_LOG_TRIM_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            let p = path.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || trim_log_if_oversized(&p, SPAWN_LOG_CAP)).await;
+        }
+    }))
+}
 
 /// Append-only log file with size-based rotation, the inner writer of the
 /// tracing `non_blocking` sink. The active file always keeps the configured
@@ -290,15 +425,17 @@ impl RotatingLogFile {
         }
     }
 
-    /// Fail the rotation unless the active path is a regular file (checked
-    /// via `symlink_metadata`, so symlinks and special files are refused).
-    fn active_regular(&self) -> std::io::Result<std::fs::Metadata> {
+    /// Classify the active path via `symlink_metadata`: `Ok(Some)` = regular
+    /// file, `Ok(None)` = absent (deleted while open; rotation recreates it),
+    /// `Err` = symlink/special file or other IO error (fail closed).
+    fn active_regular(&self) -> std::io::Result<Option<std::fs::Metadata>> {
         match std::fs::symlink_metadata(&self.path) {
-            Ok(m) if m.is_file() => Ok(m),
+            Ok(m) if m.is_file() => Ok(Some(m)),
             Ok(_) => Err(std::io::Error::other(format!(
                 "log path {:?} is not a regular file; refusing to rotate",
                 self.path
             ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -307,18 +444,28 @@ impl RotatingLogFile {
     /// Missing slots are skipped (a young log has no `.6` yet); each step
     /// advances `next_archive` as soon as it succeeds, so a failure never
     /// discards or redoes completed work, and the pending state is cleared
-    /// only after the fresh active file is open.
+    /// only after the fresh active file is open. An absent active file
+    /// (deleted while open) is not an error: the rename is skipped and the
+    /// fresh active file is recreated in place.
     fn rotate(&mut self) -> std::io::Result<()> {
         let mut slot = match self.next_archive {
             Some(slot) => slot,
             None => return Ok(()), // nothing pending: keep the writer open
         };
+        // Re-sample permissions from the open handle before closing it, so a
+        // chmod tightened since startup still carries forward even if the
+        // active path was subsequently deleted.
+        if let Some(f) = self.file.as_ref() {
+            if let Ok(m) = f.metadata() {
+                self.active_mode = mode_of(&m).or(self.active_mode);
+            }
+        }
         // The owned handle must be closed before any rename (Windows).
         drop(self.file.take());
         // While the active rename is pending (slot > 0), the active path must
-        // still be a regular file; refuse a planted symlink/special file.
+        // not be a planted symlink/special file; a missing file is fine.
         if slot > 0 {
-            self.active_regular()?;
+            let _ = self.active_regular()?;
         }
         while slot > 1 {
             let n = slot - 1;
@@ -334,9 +481,11 @@ impl RotatingLogFile {
             // Re-check the active path just before the rename and sample its
             // mode there: a retried rotation has no open handle, and a chmod
             // tightened meanwhile must carry forward.
-            let meta = self.active_regular()?;
-            self.active_mode = mode_of(&meta).or(self.active_mode);
-            std::fs::rename(&self.path, self.archive_path(1))?;
+            if let Some(meta) = self.active_regular()? {
+                self.active_mode = mode_of(&meta).or(self.active_mode);
+                std::fs::rename(&self.path, self.archive_path(1))?;
+            }
+            // Absent active file: nothing to rename, reopen creates it fresh.
             self.next_archive = Some(0);
         }
         // Fresh active file: the normal end of a rotation, and the recovery

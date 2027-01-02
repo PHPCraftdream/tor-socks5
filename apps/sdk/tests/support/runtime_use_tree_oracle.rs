@@ -29,6 +29,7 @@ const ALLOWED_RUNTIME_ITEMS: &[&str] = &[
     "conn_health::PendingConnectionGuard",
     "host::bind_child_processes_to_self",
     "host::logging::log_layer",
+    "host::logging::spawn_log_trimmer_from_env",
     "pt::PtBinary",
     "tor_setup::arti_base_dir",
     "tor_setup::arti_keystore_dir",

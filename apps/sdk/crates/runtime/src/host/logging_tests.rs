@@ -506,3 +506,225 @@ fn unix_permissions_resampled_when_a_rotation_is_retried() {
     assert_eq!(mode(&dir.path().join("tor-socks5.log.1")), 0o600);
     assert_eq!(mode(&log) & !0o600, 0, "no bits outside 0600");
 }
+
+// --- R-21: recovery when the active log file is deleted while open -------
+
+// Deleting the active file while the writer holds it open must not wedge
+// logging: the rotation skips the rename and recreates the active file.
+#[test]
+fn deleted_active_file_is_recreated_on_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("tor-socks5.log");
+    let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
+    w.write_all(&record('A', 100)).unwrap();
+    w.flush().unwrap();
+
+    // Close the owned handle the way rotation does, then delete the file.
+    drop(w.file.take());
+    std::fs::remove_file(&log).unwrap();
+
+    w.write_all(&record('B', 100)).unwrap();
+    w.flush().unwrap();
+    drop(w);
+
+    assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
+    assert!(!dir.path().join("tor-socks5.log.1").exists());
+}
+
+// A symlink planted at the deleted active path is still refused (fail
+// closed), the target is untouched and nothing is renamed.
+#[cfg(unix)]
+#[test]
+fn symlink_at_deleted_active_path_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("tor-socks5.log");
+    let victim = dir.path().join("victim.txt");
+    std::fs::write(&victim, b"do not touch").unwrap();
+    let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
+    w.write_all(&record('A', 100)).unwrap();
+    w.flush().unwrap();
+
+    drop(w.file.take());
+    std::fs::remove_file(&log).unwrap();
+    std::os::unix::fs::symlink(&victim, &log).unwrap();
+
+    assert!(w.write_all(&record('B', 100)).is_err());
+    assert_eq!(std::fs::read(&victim).unwrap(), b"do not touch");
+    assert!(std::fs::symlink_metadata(&log)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!dir.path().join("tor-socks5.log.1").exists());
+}
+
+// --- R-22: background log override ---------------------------------------
+
+// The background-log path receives the output through the rotating writer,
+// with rotation bounded by the injected threshold/archives, and colour off.
+#[test]
+fn background_log_override_rotates_and_bounds_large_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let bg = dir.path().join("background.log");
+    let cfg = log_cfg();
+
+    let (mut writer, guard, ansi) = make_writer_with(&cfg, Some(&bg), 100, 2);
+    assert!(!ansi);
+
+    for i in 0..20u8 {
+        let r = record((b'A' + i) as char, 100);
+        writer.write_all(&r).unwrap();
+    }
+    drop(guard); // flush + stop the non-blocking writer thread
+    drop(writer);
+
+    let active = dir.path().join("background.log");
+    let slot1 = dir.path().join("background.log.1");
+    let slot2 = dir.path().join("background.log.2");
+    assert!(active.is_file());
+    assert!(slot1.is_file());
+    assert!(slot2.is_file());
+    assert!(!dir.path().join("background.log.3").exists());
+
+    let expected_one = record('T', 100);
+    assert_eq!(expected_one.len(), 101);
+    assert_eq!(std::fs::read(&active).unwrap(), expected_one);
+    assert_eq!(std::fs::read(&slot1).unwrap(), record('S', 100));
+    let total = std::fs::read(&active).unwrap().len()
+        + std::fs::read(&slot1).unwrap().len()
+        + std::fs::read(&slot2).unwrap().len();
+    assert_eq!(total, expected_one.len() * 3);
+}
+
+// An explicit non-empty `log.output: file` path wins over the env override.
+#[test]
+fn explicit_file_output_wins_over_background_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let configured = dir.path().join("configured.log");
+    let bg = dir.path().join("background.log");
+    let cfg = LogConfig {
+        output: LogOutput::File,
+        file: configured.to_string_lossy().into_owned(),
+        ..log_cfg()
+    };
+
+    let (mut writer, guard, ansi) = make_writer_with(&cfg, Some(&bg), 16, 2);
+    assert!(!ansi);
+    writer.write_all(&record('A', 100)).unwrap();
+    drop(guard);
+    drop(writer);
+
+    assert_eq!(std::fs::read(&configured).unwrap(), record('A', 100));
+    assert!(!bg.exists());
+}
+
+// `log.output: file` with an empty `file` uses the background log if set.
+#[test]
+fn background_log_used_when_file_path_is_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let bg = dir.path().join("background.log");
+    let cfg = LogConfig {
+        output: LogOutput::File,
+        file: String::new(),
+        ..log_cfg()
+    };
+
+    let (mut writer, guard, ansi) = make_writer_with(&cfg, Some(&bg), 16, 2);
+    assert!(!ansi);
+    writer.write_all(&record('A', 100)).unwrap();
+    drop(guard);
+    drop(writer);
+
+    assert_eq!(std::fs::read(&bg).unwrap(), record('A', 100));
+}
+
+// Tightening permissions after open and then deleting the active path must
+// still carry the tightened mode into the recreated active file.
+#[cfg(unix)]
+#[test]
+fn unix_permissions_preserved_when_chmod_then_deleted_before_rotation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("tor-socks5.log");
+    std::fs::write(&log, b"").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mut w = RotatingLogFile::open(log.clone(), 16, 6).unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&log).unwrap();
+
+    w.write_all(&record('A', 100)).unwrap();
+    w.flush().unwrap();
+    w.write_all(&record('B', 100)).unwrap();
+    w.flush().unwrap();
+    drop(w);
+
+    assert_eq!(std::fs::read(&log).unwrap(), record('B', 100));
+    assert!(!dir.path().join("tor-socks5.log.1").exists());
+    let fresh = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+    assert_eq!(fresh & !0o600, 0, "no bits outside 0600: {fresh:o}");
+    assert_eq!(fresh & 0o600, 0o600, "owner rw: {fresh:o}");
+}
+
+// --- spawn-log trimming ---------------------------------------------------
+
+#[test]
+fn trim_log_if_oversized_truncates_and_append_handle_writes_at_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("start-1.log");
+    let mut h1 = std::fs::OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&log)
+        .unwrap();
+    let mut h2 = h1.try_clone().unwrap();
+
+    h1.write_all(&[b'a'; 60]).unwrap();
+    h1.flush().unwrap();
+    h2.write_all(&[b'b'; 60]).unwrap();
+    h2.flush().unwrap();
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 120);
+
+    assert!(trim_log_if_oversized(&log, 100).unwrap());
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+
+    h2.write_all(b"after").unwrap();
+    h2.flush().unwrap();
+    drop(h1);
+    drop(h2);
+    assert_eq!(std::fs::read(&log).unwrap(), b"after");
+}
+
+#[test]
+fn trim_log_if_oversized_leaves_under_cap_file_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("start-2.log");
+    std::fs::write(&log, b"short").unwrap();
+
+    assert!(!trim_log_if_oversized(&log, 100).unwrap());
+    assert_eq!(std::fs::read(&log).unwrap(), b"short");
+}
+
+#[test]
+fn trim_log_if_oversized_ignores_directory_and_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir_log = dir.path().join("as-dir");
+    std::fs::create_dir(&dir_log).unwrap();
+    assert!(!trim_log_if_oversized(&dir_log, 10).unwrap());
+    assert!(dir_log.is_dir());
+
+    #[cfg(unix)]
+    {
+        let victim = dir.path().join("victim");
+        let link = dir.path().join("link");
+        std::fs::write(&victim, vec![b'x'; 200]).unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(!trim_log_if_oversized(&link, 10).unwrap());
+        // A link swapped in after the first check is refused by the open too.
+        assert!(open_for_trim(&link).unwrap().is_none());
+        assert!(std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::metadata(&victim).unwrap().len(), 200);
+    }
+}

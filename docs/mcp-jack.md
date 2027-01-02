@@ -154,7 +154,7 @@ User tools use the registry selected by `auth.users_file` at launch (the sibling
 | `bridge_remove` | Remove the bridge with the given `{id}` from the persisted pool (encrypted connection required) |
 | `onion_list` | List onion services |
 | `onion_add` | Add an onion service (persisted) |
-| `onion_remove` | Remove an onion service and its key from the onion services file. The Arti keystore keeps a copy of the key until `tor-socks5 onion remove` on the machine; a new service with the same nickname takes that key |
+| `onion_remove` | Remove an onion service from the onion services file. Only a key already copied into the Arti keystore survives the removal: `tor-socks5 onion remove NAME` on the machine shows that leftover address and erases the key with `--yes`. A key that lived only in the file (a service that never started) is gone with the entry. Until the copy is erased a new service with the same nickname takes the old key and address |
 | `onion_change` | Change an onion service (persisted) |
 | `config_apply` | Start the server again with everything saved, in the same process |
 

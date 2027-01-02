@@ -122,7 +122,10 @@ pub(super) struct OwnerRegistry {
     /// batches and first-use traffic (not the main client or revivals).
     start_permits: Arc<tokio::sync::Semaphore>,
     #[cfg(test)]
-    storage_quarantine: Arc<std::sync::Mutex<Vec<std::fs::File>>>,
+    storage_quarantine: Arc<std::sync::Mutex<storage::Quarantine>>,
+    /// Test seam: number of stock PT pre proxy validations performed.
+    #[cfg(test)]
+    pt_check_count: Arc<std::sync::atomic::AtomicUsize>,
     /// Test seam: incremented exactly at alternate constructor spawn.
     #[cfg(test)]
     test_spawn_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -138,6 +141,9 @@ pub(super) struct OwnerRegistry {
     /// Test-only interval override for the background start retry loop.
     #[cfg(test)]
     retry_interval: Duration,
+    /// Test seam: notified whenever an owner becomes ready.
+    #[cfg(test)]
+    test_ready_notify: Arc<tokio::sync::Notify>,
 }
 
 pub(super) struct Owner {
@@ -176,7 +182,11 @@ impl OwnerRegistry {
             #[cfg(test)]
             retry_interval: START_RETRY_INTERVAL,
             #[cfg(test)]
-            storage_quarantine: Arc::new(std::sync::Mutex::new(Vec::new())),
+            test_ready_notify: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            storage_quarantine: Arc::new(std::sync::Mutex::new(storage::Quarantine::new())),
+            #[cfg(test)]
+            pt_check_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             test_spawn_counter: None,
             #[cfg(test)]
@@ -387,7 +397,7 @@ impl OwnerRegistry {
                     && entry
                         .state
                         .try_lock()
-                        .is_ok_and(|s| s.failed && s.tunnel.is_some())
+                        .is_ok_and(|s| s.failed && s.constructing.is_none())
             }) {
                 continue;
             }
@@ -518,6 +528,13 @@ impl OwnerRegistry {
             return;
         }
         let Some(tunnel) = state.tunnel.clone() else {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            state.attempted = false;
+            state.failed = false;
+            drop(state);
+            let _ = self.select_inner(entry.pre.clone()).await;
             return;
         };
         let deadline = Instant::now() + SETUP_DEADLINE;
@@ -559,36 +576,34 @@ impl OwnerRegistry {
             if pre == self.global_pre {
                 return Ok(None);
             }
+            if let Some(entry) = state.entries.iter().find(|entry| entry.pre == pre) {
+                return Ok(Some(Arc::clone(entry)));
+            }
+            if state.entries.len() >= CAPACITY - 1 {
+                bail!("owner limit reached; restart required");
+            }
             let settings = self
                 .settings
                 .as_ref()
                 .ok_or_else(|| anyhow!("alternate owner template is invalid"))?;
-            settings.validate_stock_pt_proxy()?;
             if settings.state_dir.is_none() {
                 bail!("no state directory for the alternate owner");
             }
-            if let Some(entry) = state.entries.iter().find(|entry| entry.pre == pre) {
-                Ok(Some(Arc::clone(entry)))
-            } else {
-                if state.entries.len() >= CAPACITY - 1 {
-                    bail!("owner limit reached; restart required");
-                }
-                let entry = Arc::new(Entry {
-                    pre,
-                    ready: std::sync::atomic::AtomicBool::new(false),
-                    state: Mutex::new(EntryState {
-                        slot: None,
-                        constructing: None,
-                        teardown: None,
-                        tunnel: None,
-                        attempted: false,
-                        scheduled: false,
-                        failed: false,
-                    }),
-                });
-                state.entries.push(Arc::clone(&entry));
-                Ok(Some(entry))
-            }
+            let entry = Arc::new(Entry {
+                pre,
+                ready: std::sync::atomic::AtomicBool::new(false),
+                state: Mutex::new(EntryState {
+                    slot: None,
+                    constructing: None,
+                    teardown: None,
+                    tunnel: None,
+                    attempted: false,
+                    scheduled: false,
+                    failed: false,
+                }),
+            });
+            state.entries.push(Arc::clone(&entry));
+            Ok(Some(entry))
         }
     }
 
@@ -626,6 +641,8 @@ impl OwnerRegistry {
             let bootstrap_hook = self.bootstrap_hook.clone();
             #[cfg(test)]
             let quarantine = Arc::clone(&self.storage_quarantine);
+            #[cfg(test)]
+            let pt_check_count = Arc::clone(&self.pt_check_count);
             // The registry-wide start limit is taken at the actual constructor
             // spawn, so lazy first-use starts share the same cap as background
             // batches; the permit moves into the blocking closure and is
@@ -659,14 +676,20 @@ impl OwnerRegistry {
                 let _guard = runtime.enter();
                 let deadline = Instant::now() + SETUP_DEADLINE;
                 #[cfg(test)]
+                pt_check_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                settings.validate_stock_pt_proxy()?;
+                #[cfg(test)]
                 let storage = storage::acquire_with_quarantine(&base, &quarantine)?;
                 #[cfg(not(test))]
                 let storage = storage::acquire(&base)?;
-                let _slot = storage.slot;
+                let slot = storage.slot;
                 settings.state_dir = Some(storage.state);
                 settings.cache_dir = Some(storage.cache);
+                // A failed creation drops the hold, releasing the slot; only
+                // a created client keeps it for the process lifetime.
                 let tunnel = TorTunnel::create_unbootstrapped_with(settings)
                     .map_err(|_| anyhow!("failed to create the owner Tor"))?;
+                storage.hold.keep();
                 runtime.block_on(async {
                     let outcome = tokio::select! {
                         biased;
@@ -683,7 +706,7 @@ impl OwnerRegistry {
                     };
                     Ok(Constructed {
                         tunnel,
-                        slot: storage.slot,
+                        slot,
                         outcome,
                     })
                 })
@@ -696,6 +719,10 @@ impl OwnerRegistry {
             let constructed = match result {
                 Ok(Ok(value)) => value,
                 _ => {
+                    if state.tunnel.is_none() {
+                        state.attempted = false;
+                        state.slot = None;
+                    }
                     state.failed = true;
                     entry
                         .ready
@@ -722,6 +749,8 @@ impl OwnerRegistry {
         entry
             .ready
             .store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(test)]
+        self.test_ready_notify.notify_waiters();
         let selected = state.tunnel.clone();
         drop(state);
         Ok(Owner {

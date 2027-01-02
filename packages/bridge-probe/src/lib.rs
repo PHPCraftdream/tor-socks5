@@ -32,6 +32,7 @@ use tokio::time::timeout;
 
 mod dns;
 mod dns_hint;
+mod dns_persist;
 mod probe;
 
 pub use dns::{
